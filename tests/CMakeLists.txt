@@ -11,6 +11,17 @@ add_executable(CarnageScheduleTests TrainingScheduleTests.cpp)
 target_include_directories(CarnageScheduleTests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../src")
 add_test(NAME CarnageScheduleTests COMMAND CarnageScheduleTests)
 
+add_subdirectory(
+    "${CMAKE_CURRENT_LIST_DIR}/../thirdparty/GigaLearnCPP-Leak/GigaLearnCPP/RLGymCPP"
+    "${CMAKE_CURRENT_BINARY_DIR}/RLGymCPP"
+)
+
 add_executable(CarnageRewardMetricsTests RewardEpisodeMetricsTests.cpp)
 target_include_directories(CarnageRewardMetricsTests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../src")
+target_link_libraries(CarnageRewardMetricsTests PRIVATE RLGymCPP)
 add_test(NAME CarnageRewardMetricsTests COMMAND CarnageRewardMetricsTests)
+
+add_executable(CarnageReplayStateTests ReplayStateSetterTests.cpp)
+target_include_directories(CarnageReplayStateTests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../src")
+target_link_libraries(CarnageReplayStateTests PRIVATE RLGymCPP)
+add_test(NAME CarnageReplayStateTests COMMAND CarnageReplayStateTests)

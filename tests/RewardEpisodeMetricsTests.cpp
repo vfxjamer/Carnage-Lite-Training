@@ -1,7 +1,14 @@
+#include "CarnageRewards.h"
 #include "RewardEpisodeMetrics.h"
+#include "TrainingSchedule.h"
 
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
 
 #define CHECK(expression) do { \
 	if (!(expression)) { \
@@ -10,14 +17,75 @@
 	} \
 } while (false)
 
+namespace {
+	struct CsvRow {
+		std::uint64_t totalTimesteps = 0;
+		std::string mode;
+		int phase = 0;
+		std::string team;
+		std::string reward;
+		double meanPerPlayerStep = 0;
+		double episodeTotalPerPlayer = 0;
+		double firePercent = 0;
+		double sharePercent = 0;
+	};
+
+	std::vector<std::string> ReadLines(const std::filesystem::path& path) {
+		std::ifstream input(path);
+		std::vector<std::string> lines;
+		std::string line;
+		while (std::getline(input, line)) {
+			if (!line.empty() && line.back() == '\r')
+				line.pop_back();
+			lines.push_back(line);
+		}
+		return lines;
+	}
+
+	CsvRow ParseCsvRow(const std::string& line) {
+		std::stringstream stream(line);
+		std::string field;
+		std::vector<std::string> fields;
+		while (std::getline(stream, field, ','))
+			fields.push_back(field);
+
+		CsvRow row;
+		if (fields.size() != 9)
+			return row;
+		row.totalTimesteps = std::stoull(fields[0]);
+		row.mode = fields[1];
+		row.phase = std::stoi(fields[2]);
+		row.team = fields[3];
+		row.reward = fields[4];
+		row.meanPerPlayerStep = std::stod(fields[5]);
+		row.episodeTotalPerPlayer = std::stod(fields[6]);
+		row.firePercent = std::stod(fields[7]);
+		row.sharePercent = std::stod(fields[8]);
+		return row;
+	}
+
+	const CsvRow* FindCsvRow(
+		const std::vector<CsvRow>& rows,
+		std::uint64_t timesteps,
+		const std::string& reward,
+		const std::string& team
+	) {
+		for (const auto& row : rows) {
+			if (row.totalTimesteps == timesteps && row.reward == reward && row.team == team)
+				return &row;
+		}
+		return nullptr;
+	}
+}
+
 int main() {
 	using namespace Carnage::Metrics;
 
 	EpisodeRewardStats episode;
-	RecordPlayerReward(episode, 0, 2.5);
-	RecordPlayerReward(episode, 0, 1.5);
-	RecordPlayerReward(episode, 1, -2.5);
-	RecordPlayerReward(episode, 1, -1.5);
+	RecordPlayerReward(episode, 0, 2.5, true);
+	RecordPlayerReward(episode, 0, 1.5, true);
+	RecordPlayerReward(episode, 1, -2.5, true);
+	RecordPlayerReward(episode, 1, -1.5, true);
 	SetEpisodeTeamPlayerCounts(episode, { 2, 2 });
 
 	const auto& blue = episode.teams[0];
@@ -27,5 +95,335 @@ int main() {
 	CHECK(std::abs(blue.EpisodeTotalPerPlayer() - 2.0) < 1e-9);
 	CHECK(std::abs(orange.EpisodeTotalPerPlayer() + 2.0) < 1e-9);
 	CHECK(std::abs(blue.weightedAbsoluteTotal - orange.weightedAbsoluteTotal) < 1e-9);
+
+	RewardIntervalAccumulator interval;
+	EpisodeRewardStats firstEpisode;
+	RecordPlayerReward(firstEpisode, 0, 2.0, true);
+	RecordPlayerReward(firstEpisode, 0, 0.0, false);
+	RecordPlayerReward(firstEpisode, 1, -1.0, true);
+	SetEpisodeTeamPlayerCounts(firstEpisode, { 2, 1 });
+	EpisodeRewardStats secondEpisode;
+	RecordPlayerReward(secondEpisode, 0, 0.0, false);
+	RecordPlayerReward(secondEpisode, 0, 2.0, true);
+	RecordPlayerReward(secondEpisode, 1, -3.0, true);
+	SetEpisodeTeamPlayerCounts(secondEpisode, { 2, 1 });
+	interval.AddEpisode("TouchBall", firstEpisode);
+	interval.AddEpisode("SpeedTowardBall", firstEpisode);
+	interval.AddEpisode("TouchBall", secondEpisode);
+	interval.AddEpisode("SpeedTowardBall", secondEpisode);
+
+	const auto* touchBlue = interval.Find("TouchBall", 0);
+	CHECK(touchBlue != nullptr);
+	CHECK(touchBlue->episodeCount == 2);
+	CHECK(touchBlue->sampleCount == 4);
+	CHECK(touchBlue->firedCount == 2);
+	CHECK(std::abs(touchBlue->MeanPerPlayerStep() - 1.0) < 1e-9);
+	CHECK(std::abs(touchBlue->EpisodeTotalPerPlayer() - 1.0) < 1e-9);
+	CHECK(std::abs(touchBlue->FirePercent() - 50.0) < 1e-9);
+	CHECK(std::abs(touchBlue->weightedTotal - 4.0) < 1e-9);
+	CHECK(touchBlue->playerCount == 4);
+
+	for (int teamIndex = 0; teamIndex < 2; teamIndex++) {
+		double shareTotal = 0;
+		for (const auto& entry : interval.Entries())
+			if (entry.teamIndex == teamIndex)
+				shareTotal += interval.SharePercent(entry);
+		CHECK(std::abs(shareTotal - 100.0) < 1e-9);
+	}
+
+	interval.Reset();
+	CHECK(interval.Entries().empty());
+
+	CHECK(Carnage::Training::CrossedCheckpoint(4'999'999, 5'000'000, 5'000'000));
+	CHECK(!Carnage::Training::CrossedCheckpoint(5'000'000, 5'000'001, 5'000'000));
+	CHECK(Carnage::Training::CrossedCheckpoint(5'000'001, 10'000'000, 5'000'000));
+
+	// Verify CSV summary rows are written at each 5M step boundary and BoostPickup > 0 on boost pickups.
+	const std::filesystem::path testDir = std::filesystem::temp_directory_path() / "carnage_reward_metrics_test";
+	std::filesystem::remove_all(testDir);
+	const std::filesystem::path csvPath = testDir / "reward_episode_metrics.csv";
+
+	{
+		RewardIntervalAccumulator summaryAcc;
+		RLGC::EpisodeMetricReward boostMetric("BoostPickup", new RLGC::PickupBoostReward(), 1.0f);
+
+		auto runBoostEpisode = [&](bool bluePicksBoost, bool orangePicksBoost) {
+			RLGC::GameState initial;
+			boostMetric.Reset(initial);
+
+			RLGC::Player prevBlue;
+			prevBlue.team = Team::BLUE;
+			prevBlue.boost = 33.f;
+			RLGC::Player prevOrange;
+			prevOrange.team = Team::ORANGE;
+			prevOrange.boost = 33.f;
+
+			RLGC::GameState step1;
+			step1.players.push_back(prevBlue);
+			step1.players.push_back(prevOrange);
+			boostMetric.PreStep(step1);
+			boostMetric.GetAllRewards(step1, false);
+
+			RLGC::Player curBlue = prevBlue;
+			curBlue.prev = &prevBlue;
+			curBlue.boost = bluePicksBoost ? 100.f : 33.f;
+
+			RLGC::Player curOrange = prevOrange;
+			curOrange.prev = &prevOrange;
+			curOrange.boost = orangePicksBoost ? 45.f : 33.f;
+
+			RLGC::GameState step2;
+			step2.players.push_back(curBlue);
+			step2.players.push_back(curOrange);
+			boostMetric.PreStep(step2);
+			boostMetric.GetAllRewards(step2, true);
+
+			return boostMetric.TakeEpisodeStats();
+		};
+
+		// Add two episodes before 5M steps; nothing should be written yet.
+		summaryAcc.AddEpisode("BoostPickup", runBoostEpisode(true, false));
+		summaryAcc.AddEpisode("BoostPickup", runBoostEpisode(true, false));
+		EpisodeRewardStats speedEp1;
+		RecordPlayerReward(speedEp1, 0, 1.5, true);
+		RecordPlayerReward(speedEp1, 0, 0.5, true);
+		RecordPlayerReward(speedEp1, 1, 1.0, true);
+		RecordPlayerReward(speedEp1, 1, 1.0, true);
+		SetEpisodeTeamPlayerCounts(speedEp1, { 1, 1 });
+		summaryAcc.AddEpisode("SpeedTowardBall", speedEp1);
+
+		const auto beforeBoundary = FlushCrossedRewardIntervals(
+			csvPath,
+			0,
+			4'999'998,
+			Carnage::Training::kRewardMetricsIntervalTimesteps,
+			"1v1",
+			2,
+			summaryAcc
+		);
+		CHECK(beforeBoundary.empty());
+		CHECK(!std::filesystem::exists(csvPath));
+
+		// Cross first 5M boundary (5,000,000): should write 1 summary row per reward and team.
+		const auto atFiveMillion = FlushCrossedRewardIntervals(
+			csvPath,
+			4'999'998,
+			5'000'000,
+			Carnage::Training::kRewardMetricsIntervalTimesteps,
+			"1v1",
+			2,
+			summaryAcc
+		);
+		CHECK(atFiveMillion.size() == 1 && atFiveMillion[0] == 5'000'000ULL);
+		CHECK(summaryAcc.Entries().empty());
+
+		// Intermediate step after 5M boundary should not write anything.
+		summaryAcc.AddEpisode("BoostPickup", runBoostEpisode(false, true));
+		summaryAcc.AddEpisode("SpeedTowardBall", speedEp1);
+		const auto betweenBoundaries = FlushCrossedRewardIntervals(
+			csvPath,
+			5'000'000,
+			9'999'998,
+			Carnage::Training::kRewardMetricsIntervalTimesteps,
+			"1v1",
+			2,
+			summaryAcc
+		);
+		CHECK(betweenBoundaries.empty());
+
+		// Cross second 5M boundary (10,000,000).
+		const auto atTenMillion = FlushCrossedRewardIntervals(
+			csvPath,
+			9'999'998,
+			10'000'000,
+			Carnage::Training::kRewardMetricsIntervalTimesteps,
+			"1v1",
+			2,
+			summaryAcc
+		);
+		CHECK(atTenMillion.size() == 1 && atTenMillion[0] == 10'000'000ULL);
+	}
+
+	const auto lines = ReadLines(csvPath);
+	// 1 header + 4 rows at 5M (BoostPickup/Blue, BoostPickup/Orange, SpeedTowardBall/Blue, SpeedTowardBall/Orange)
+	// + 4 rows at 10M = 9 lines total.
+	CHECK(lines.size() == 9);
+	CHECK((lines[0] + "\n") == std::string(kRewardMetricsCsvHeader));
+
+	std::vector<CsvRow> rows;
+	for (std::size_t i = 1; i < lines.size(); i++)
+		rows.push_back(ParseCsvRow(lines[i]));
+
+	const CsvRow* boostBlue5M = FindCsvRow(rows, 5'000'000ULL, "BoostPickup", "Blue");
+	const CsvRow* boostOrange5M = FindCsvRow(rows, 5'000'000ULL, "BoostPickup", "Orange");
+	const CsvRow* speedBlue5M = FindCsvRow(rows, 5'000'000ULL, "SpeedTowardBall", "Blue");
+	CHECK(boostBlue5M != nullptr);
+	CHECK(boostOrange5M != nullptr);
+	CHECK(speedBlue5M != nullptr);
+	CHECK(boostBlue5M->meanPerPlayerStep > 0.0);
+	CHECK(boostBlue5M->episodeTotalPerPlayer > 0.0);
+	CHECK(std::abs(boostBlue5M->firePercent - 50.0) < 1e-4);
+	CHECK(std::abs(boostOrange5M->meanPerPlayerStep) < 1e-9);
+	CHECK(std::abs(boostOrange5M->firePercent) < 1e-9);
+	CHECK(std::abs(boostBlue5M->sharePercent + speedBlue5M->sharePercent - 100.0) < 1e-4);
+
+	const CsvRow* boostOrange10M = FindCsvRow(rows, 10'000'000ULL, "BoostPickup", "Orange");
+	const CsvRow* boostBlue10M = FindCsvRow(rows, 10'000'000ULL, "BoostPickup", "Blue");
+	CHECK(boostOrange10M != nullptr);
+	CHECK(boostBlue10M != nullptr);
+	CHECK(boostOrange10M->meanPerPlayerStep > 0.0);
+	CHECK(std::abs(boostBlue10M->meanPerPlayerStep) < 1e-9);
+
+	std::filesystem::remove_all(testDir);
+
+	// Verify SupersonicBurstTickDecayReward scaling and NonSupersonicWavedashReward metrics.
+	{
+		RLGC::SupersonicBurstTickDecayReward burstReward;
+		auto evalStep = [&](
+			std::uint64_t tick,
+			Vec vel,
+			RLGC::Player* prevPlayer,
+			RLGC::Player& outPlayer,
+			bool touchedBall = false
+		) {
+			RLGC::GameState gs;
+			gs.lastTickCount = tick;
+			gs.ball.pos = Vec(3000.f, 0.f, 93.f);
+			outPlayer.carId = 1;
+			outPlayer.team = Team::BLUE;
+			outPlayer.pos = Vec(0.f, 0.f, 17.f);
+			outPlayer.vel = vel;
+			outPlayer.ballTouchedStep = touchedBall;
+			outPlayer.isSupersonic = vel.Length() >= RLGC::CommonValues::SUPERSONIC_THRESHOLD;
+			outPlayer.prev = prevPlayer;
+			gs.players.push_back(outPlayer);
+			return burstReward.GetReward(outPlayer, gs, false);
+		};
+
+		// 1. Standstill (0) -> supersonic (2200) in 0.5s (60 ticks): full 1.0 payout.
+		RLGC::GameState initState;
+		burstReward.Reset(initState);
+		RLGC::Player p0, p1, p2, p3;
+		CHECK(std::abs(evalStep(0, Vec(0.f, 0.f, 0.f), nullptr, p0)) < 1e-6);
+		const float burstHalfSec = evalStep(60, Vec(2200.f, 0.f, 0.f), &p0, p1);
+		CHECK(std::abs(burstHalfSec - 1.0f) < 1e-5);
+		// Continuing supersonic should pay 0.
+		CHECK(std::abs(evalStep(68, Vec(2250.f, 0.f, 0.f), &p1, p2)) < 1e-6);
+
+		// 2. Bursting while rotating/defending away from the ball also pays full burst reward.
+		burstReward.Reset(initState);
+		CHECK(std::abs(evalStep(0, Vec(0.f, 0.f, 0.f), nullptr, p0)) < 1e-6);
+		const float burstDefend = evalStep(60, Vec(-2200.f, 0.f, 0.f), &p0, p1);
+		CHECK(std::abs(burstDefend - 1.0f) < 1e-5);
+
+		// 3. Standstill (0) -> supersonic in 2.0s (240 ticks): lower than 0.5s payout.
+		burstReward.Reset(initState);
+		CHECK(std::abs(evalStep(0, Vec(0.f, 0.f, 0.f), nullptr, p0)) < 1e-6);
+		const float burstTwoSec = evalStep(240, Vec(2200.f, 0.f, 0.f), &p0, p1);
+		CHECK(burstTwoSec > 0.45f && burstTwoSec < burstHalfSec);
+
+		// 4. Starting from 50 KPH (~1388.89 uu/s) -> supersonic in 2.0s: strictly lower than 0 -> supersonic in 2.0s.
+		burstReward.Reset(initState);
+		CHECK(std::abs(evalStep(0, Vec(RLGC::Math::KPHToVel(50.f), 0.f, 0.f), nullptr, p0)) < 1e-6);
+		const float midSpeedTwoSec = evalStep(240, Vec(2200.f, 0.f, 0.f), &p0, p1);
+		CHECK(midSpeedTwoSec > 0.1f && midSpeedTwoSec < burstTwoSec);
+
+		// 5. Repeat burst after dropping speed is not blocked by cooldown or lack of ball touch.
+		burstReward.Reset(initState);
+		CHECK(std::abs(evalStep(0, Vec(0.f, 0.f, 0.f), nullptr, p0)) < 1e-6);
+		CHECK(std::abs(evalStep(60, Vec(2200.f, 0.f, 0.f), &p0, p1) - 1.0f) < 1e-5);
+		CHECK(std::abs(evalStep(120, Vec(0.f, 0.f, 0.f), &p1, p2)) < 1e-6);
+		const float repeatNoCooldown = evalStep(180, Vec(2200.f, 0.f, 0.f), &p2, p3);
+		CHECK(std::abs(repeatNoCooldown - 1.0f) < 1e-5);
+
+		// 5. NonSupersonicWavedashReward wrapped in EpisodeMetricReward fires below supersonic and stops at supersonic.
+		RLGC::EpisodeMetricReward wavedashMetric("Wavedash", new RLGC::NonSupersonicWavedashReward(), 1.0f);
+		wavedashMetric.Reset(initState);
+		RLGC::Player airFlipper;
+		airFlipper.carId = 1;
+		airFlipper.team = Team::BLUE;
+		airFlipper.isOnGround = false;
+		airFlipper.isFlipping = true;
+		airFlipper.vel = Vec(1500.f, 0.f, 0.f);
+		airFlipper.isSupersonic = false;
+		RLGC::Player opponent;
+		opponent.carId = 2;
+		opponent.team = Team::ORANGE;
+		opponent.isOnGround = true;
+
+		RLGC::GameState s1;
+		s1.players = { airFlipper, opponent };
+		wavedashMetric.GetAllRewards(s1, false);
+
+		RLGC::Player landed = airFlipper;
+		landed.prev = &airFlipper;
+		landed.isOnGround = true;
+		landed.isFlipping = false;
+		landed.vel = Vec(1900.f, 0.f, 0.f);
+		landed.isSupersonic = false;
+		RLGC::Player opp2 = opponent;
+		opp2.prev = &opponent;
+		RLGC::GameState s2;
+		s2.players = { landed, opp2 };
+		const auto wdVals = wavedashMetric.GetAllRewards(s2, true);
+		CHECK(std::abs(wdVals[0] - 1.0f) < 1e-6);
+		CHECK(std::abs(wdVals[1]) < 1e-6);
+
+		// Wavedashing while supersonic must return 0.
+		RLGC::Player superFlip = airFlipper;
+		superFlip.vel = Vec(2250.f, 0.f, 0.f);
+		superFlip.isSupersonic = true;
+		RLGC::Player superLand = landed;
+		superLand.prev = &superFlip;
+		superLand.vel = Vec(2250.f, 0.f, 0.f);
+		superLand.isSupersonic = true;
+		RLGC::GameState s3;
+		s3.players = { superLand, opp2 };
+		CHECK(std::abs(wavedashMetric.GetReward(superLand, s3, false)) < 1e-6);
+
+		const auto wdStats = wavedashMetric.TakeEpisodeStats();
+		CHECK(wdStats.teams[0].MeanPerPlayerStep() > 0.0);
+		CHECK(std::abs(wdStats.teams[0].EpisodeTotalPerPlayer() - 1.0) < 1e-6);
+	}
+
+	{
+		RLGC::AirTouchReward airTouch;
+		RLGC::GameState groundState;
+		groundState.ball.pos = Vec(0.f, 0.f, 1000.f);
+		airTouch.Reset(groundState);
+
+		RLGC::Player groundToucher;
+		groundToucher.carId = 1;
+		groundToucher.ballTouchedStep = true;
+		groundToucher.isOnGround = true;
+		groundToucher.airTime = 1.75f;
+		// Ground touches must return 0 and must not consume the episode's first air touch.
+		CHECK(std::abs(airTouch.GetReward(groundToucher, groundState, false)) < 1e-6);
+
+		RLGC::GameState midState;
+		midState.ball.pos = Vec(0.f, 0.f, RLGC::CommonValues::CEILING_Z * 0.5f);
+		RLGC::Player airToucher;
+		airToucher.carId = 1;
+		airToucher.ballTouchedStep = true;
+		airToucher.isOnGround = false;
+		airToucher.airTime = 1.75f * 0.25f;
+		CHECK(std::abs(airTouch.GetReward(airToucher, midState, false) - 0.25f) < 1e-5);
+
+		// Subsequent mid-air touches by the same car in the same episode pay 10%.
+		airToucher.airTime = 2.0f;
+		midState.ball.pos = Vec(0.f, 0.f, RLGC::CommonValues::CEILING_Z + 200.f);
+		CHECK(std::abs(airTouch.GetReward(airToucher, midState, false) - 0.1f) < 1e-5);
+
+		// Another car still gets full payout on its own first mid-air touch.
+		RLGC::Player secondCar = airToucher;
+		secondCar.carId = 2;
+		CHECK(std::abs(airTouch.GetReward(secondCar, midState, false) - 1.0f) < 1e-5);
+		CHECK(std::abs(airTouch.GetReward(secondCar, midState, false) - 0.1f) < 1e-5);
+
+		// Episode reset restores full first-touch payout.
+		airTouch.Reset(midState);
+		CHECK(std::abs(airTouch.GetReward(airToucher, midState, false) - 1.0f) < 1e-5);
+	}
+
 	return 0;
 }

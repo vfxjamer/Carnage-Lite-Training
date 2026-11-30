@@ -2,13 +2,14 @@
 
 #include <RLGymCPP/Rewards/CommonRewards.h>
 #include <RLGymCPP/Rewards/Reward.h>
-#include <RLGymCPP/Rewards/RewardWrapper.h>
-#include <RLGymCPP/Rewards/ZeroSumReward.h>
 
 #include "RewardEpisodeMetrics.h"
 
 #include <cmath>
+#include <cstdint>
+#include <deque>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -21,15 +22,148 @@ namespace RLGC {
 		}
 	};
 
-	class AirTouchReward : public Reward {
+	class TouchBallTickDecayReward : public Reward {
+		std::unordered_map<std::uint32_t, std::uint64_t> previousTouchTicks;
+
 	public:
+		void Reset(const GameState&) override {
+			previousTouchTicks.clear();
+		}
+
+		float GetReward(const Player& player, const GameState&, bool) override {
+			if (!player.ballTouchedStep)
+				return 0.f;
+
+			const std::uint64_t touchTick = player.ballHitInfo.tickCountWhenHit;
+			const auto previousTouch = previousTouchTicks.find(player.carId);
+			if (previousTouch == previousTouchTicks.end()) {
+				previousTouchTicks.emplace(player.carId, touchTick);
+				return 1.f;
+			}
+
+			const auto ticksSincePreviousTouch = touchTick - previousTouch->second;
+			previousTouch->second = touchTick;
+			return RS_CLAMP(static_cast<float>(ticksSincePreviousTouch) / 120.f, 0.f, 1.f);
+		}
+	};
+
+	/**
+	 * Rewards rapid acceleration bursts into supersonic (2200 uu/s) in any direction.
+	 * Grants full 1.0 for 0 -> supersonic within 0.5s, decays up to 3.0s
+	 * and by starting speed, and stops once already supersonic.
+	 */
+	class SupersonicBurstTickDecayReward : public Reward {
+		struct SpeedSample {
+			std::uint64_t tick = 0;
+			float speed = 0.f;
+		};
+
+		static constexpr float kPeakTimeSeconds = 0.5f;
+		static constexpr float kMaxWindowSeconds = 3.0f;
+		static constexpr float kMinTimeFactor = 0.2f;
+		static constexpr float kTicksPerSecond = 120.f;
+		static constexpr std::uint64_t kMaxWindowTicks = 360ULL;
+
+		std::unordered_map<std::uint32_t, std::deque<SpeedSample>> speedHistory;
+		std::unordered_map<std::uint32_t, bool> wasSupersonic;
+
+	public:
+		void Reset(const GameState&) override {
+			speedHistory.clear();
+			wasSupersonic.clear();
+		}
+
+		float GetReward(const Player& player, const GameState& state, bool) override {
+			const std::uint64_t tick = state.lastTickCount;
+			const float curSpeed = player.vel.Length();
+			auto& history = speedHistory[player.carId];
+
+			if (!history.empty() && tick < history.back().tick) {
+				history.clear();
+				wasSupersonic.erase(player.carId);
+			}
+
+			const bool nowSupersonic =
+				player.isSupersonic || curSpeed >= CommonValues::SUPERSONIC_THRESHOLD;
+			bool prevSupersonic = false;
+			if (const auto prevIt = wasSupersonic.find(player.carId); prevIt != wasSupersonic.end()) {
+				prevSupersonic = prevIt->second;
+			} else if (player.prev) {
+				prevSupersonic = player.prev->isSupersonic
+					|| player.prev->vel.Length() >= CommonValues::SUPERSONIC_THRESHOLD;
+			}
+			wasSupersonic[player.carId] = nowSupersonic;
+
+			while (!history.empty() && tick - history.front().tick > kMaxWindowTicks)
+				history.pop_front();
+
+			float reward = 0.f;
+			if (nowSupersonic && !prevSupersonic) {
+				for (const auto& sample : history) {
+					const float elapsedSec = static_cast<float>(tick - sample.tick) / kTicksPerSecond;
+					const float gain = RS_CLAMP(
+						(CommonValues::SUPERSONIC_THRESHOLD - sample.speed) / CommonValues::SUPERSONIC_THRESHOLD,
+						0.f,
+						1.f
+					);
+					float timeFactor = 0.f;
+					if (elapsedSec <= kPeakTimeSeconds) {
+						timeFactor = 1.f;
+					} else if (elapsedSec <= kMaxWindowSeconds) {
+						const float decaySpan = kMaxWindowSeconds - kPeakTimeSeconds;
+						timeFactor = RS_CLAMP(
+							1.f - (1.f - kMinTimeFactor) * ((elapsedSec - kPeakTimeSeconds) / decaySpan),
+							0.f,
+							1.f
+						);
+					}
+					reward = RS_MAX(reward, gain * timeFactor);
+				}
+			}
+
+			history.push_back({ tick, curSpeed });
+			return reward;
+		}
+	};
+
+	/** Awards a wavedash landing only while the player is below supersonic. */
+	class NonSupersonicWavedashReward : public WavedashReward {
+	public:
+		float GetReward(const Player& player, const GameState& state, bool isFinal) override {
+			if (!player.prev || player.isSupersonic || player.prev->isSupersonic
+				|| player.vel.Length() >= CommonValues::SUPERSONIC_THRESHOLD)
+				return 0.f;
+			return WavedashReward::GetReward(player, state, isFinal);
+		}
+	};
+
+	/**
+	 * Rewards mid-air ball touches scaled by airtime and ball height, paying
+	 * full value on the first air touch of an episode and 10% thereafter.
+	 */
+	class AirTouchReward : public Reward {
+		static constexpr float kSubsequentTouchScale = 0.1f;
+		std::unordered_map<std::uint32_t, bool> hadFirstAirTouch;
+
+	public:
+		void Reset(const GameState&) override {
+			hadFirstAirTouch.clear();
+		}
+
 		float GetReward(const Player& player, const GameState& state, bool) override {
 			if (!player.ballTouchedStep || player.isOnGround)
-				return 0;
+				return 0.f;
 
 			const float airTimeFraction = RS_CLAMP(player.airTime / 1.75f, 0.f, 1.f);
 			const float heightFraction = RS_CLAMP(state.ball.pos.z / CommonValues::CEILING_Z, 0.f, 1.f);
-			return RS_MIN(airTimeFraction, heightFraction);
+			const float baseReward = RS_MIN(airTimeFraction, heightFraction);
+			if (baseReward <= 0.f)
+				return 0.f;
+
+			auto& touchedThisEpisode = hadFirstAirTouch[player.carId];
+			const float scale = touchedThisEpisode ? kSubsequentTouchScale : 1.f;
+			touchedThisEpisode = true;
+			return baseReward * scale;
 		}
 	};
 
@@ -74,7 +208,7 @@ namespace RLGC {
 				const int teamIndex = static_cast<int>(state.players[playerIndex].team);
 				const float value = values[playerIndex];
 				const double weightedValue = value * weight;
-				Carnage::Metrics::RecordPlayerReward(episodeStats, teamIndex, weightedValue);
+				Carnage::Metrics::RecordPlayerReward(episodeStats, teamIndex, weightedValue, value != 0);
 				playerCounts.at(static_cast<std::size_t>(teamIndex))++;
 			}
 			Carnage::Metrics::SetEpisodeTeamPlayerCounts(episodeStats, playerCounts);
@@ -83,10 +217,6 @@ namespace RLGC {
 
 		std::string GetName() override {
 			return name;
-		}
-
-		Reward* Child() const {
-			return child;
 		}
 
 		Carnage::Metrics::EpisodeRewardStats TakeEpisodeStats() {

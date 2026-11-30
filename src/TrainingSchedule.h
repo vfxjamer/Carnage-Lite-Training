@@ -13,6 +13,7 @@ namespace Carnage::Training {
 	inline constexpr std::uint64_t kTwoVTwoTimesteps = 20'000'000'000ULL;
 	inline constexpr std::uint64_t kCurrentRunTimesteps = 1'000'000'000ULL;
 	inline constexpr std::uint64_t kCheckpointTimesteps = 5'000'000ULL;
+	inline constexpr std::uint64_t kRewardMetricsIntervalTimesteps = 5'000'000ULL;
 
 	constexpr bool IsEnabledPhase(int phase) {
 		return phase == 1 || phase == 2;
@@ -33,13 +34,14 @@ namespace Carnage::Training {
 		float ballVelocityTowardGoal;
 		float goalWeight;
 		float concedeScale;
+		float airTouch = 0.f;
 	};
 
 	constexpr EarlyPhaseRewardWeights GetEarlyPhaseRewardWeights(int phase) {
 		if (phase == 1)
-			return { 50.f, 5.f, 1.f, 0.15f, 0.f, 0.f, -0.8f };
+			return { 50.f, 5.f, 1.f, 0.15f, 0.f, 0.f, -0.8f, 0.f };
 		if (phase == 2)
-			return { 5.f, 1.f, 0.2f, 0.1f, 3.f, 30.f, -0.8f };
+			return { 0.25f, 0.f, 0.f, 0.3f, 3.f, 30.f, -0.8f, 10.f };
 		return {};
 	}
 
@@ -54,17 +56,6 @@ namespace Carnage::Training {
 
 	constexpr GameMode ModeAt(std::uint64_t totalTimesteps) {
 		return totalTimesteps < kOneVOneTimesteps ? GameMode::OneVOne : GameMode::TwoVTwo;
-	}
-
-	inline float TeamSpiritAt(std::uint64_t totalTimesteps, std::uint64_t twoVTwoStartTimesteps) {
-		if (totalTimesteps <= twoVTwoStartTimesteps)
-			return 0.0f;
-
-		const auto elapsed = totalTimesteps - twoVTwoStartTimesteps;
-		if (elapsed >= kTwoVTwoTimesteps)
-			return 1.0f;
-
-		return static_cast<float>(elapsed) / static_cast<float>(kTwoVTwoTimesteps);
 	}
 
 	constexpr bool CrossedCheckpoint(

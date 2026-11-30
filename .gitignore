@@ -4,6 +4,8 @@ out/
 bin/
 *.log
 checkpoints/
+rlgym_play/policy.pt
+rlgym_play/rlviser.exe
 __pycache__/
 *.user
 .Rhistory

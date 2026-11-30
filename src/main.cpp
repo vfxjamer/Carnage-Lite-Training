@@ -25,6 +25,7 @@
 #include "CarnageAction.h"
 #include "CarnageRewards.h"
 #include "CarnageStateSetters.h"
+#include "ReplayStateSetter.h"
 
 using namespace GGL;
 using namespace RLGC;
@@ -43,6 +44,8 @@ namespace {
 		uint64_t countedTimesteps = 0;
 		int phase = 1;
 		std::filesystem::path rewardMetricsPath;
+		uint64_t rewardMetricsInterval = Carnage::Training::kRewardMetricsIntervalTimesteps;
+		Carnage::Metrics::RewardIntervalAccumulator rewardMetrics;
 	} runtime;
 
 	const char* ModeName(Carnage::Training::GameMode mode) {
@@ -60,65 +63,105 @@ namespace {
 		}
 	}
 
-	std::vector<WeightedReward> MakeRewards(int phase, float teamSpirit) {
+	std::vector<WeightedReward> MakeRewards(int phase) {
 		std::vector<WeightedReward> result;
 		const auto earlyWeights = Carnage::Training::GetEarlyPhaseRewardWeights(phase);
-		auto add = [&](const char* name, Reward* reward, float weight, bool zeroSum = false) {
-			if (zeroSum)
-				reward = new ZeroSumReward(reward, teamSpirit);
+		auto add = [&](const char* name, Reward* reward, float weight) {
 			result.emplace_back(new EpisodeMetricReward(name, reward, weight), weight);
 		};
 
 		if (phase == 1) {
 			add("TouchBall", new TouchBallReward(), earlyWeights.touchBall);
-			add("SpeedTowardBall", new SpeedTowardBallReward(), earlyWeights.speedTowardBall, true);
+			add("SpeedTowardBall", new SpeedTowardBallReward(), earlyWeights.speedTowardBall);
 			add("FaceBall", new FaceBallReward(), earlyWeights.faceBall);
 			add("InAir", new AirReward(), earlyWeights.inAir);
 			return result;
 		}
 
 		if (phase == 2) {
-			add("TouchBall", new TouchBallReward(), earlyWeights.touchBall);
-			add("SpeedTowardBall", new SpeedTowardBallReward(), earlyWeights.speedTowardBall, true);
-			add("FaceBall", new FaceBallReward(), earlyWeights.faceBall);
+			add("TouchBall", new TouchBallTickDecayReward(), earlyWeights.touchBall);
 			add("InAir", new AirReward(), earlyWeights.inAir);
 			add("BallVelocityTowardGoal", new VelocityBallToGoalReward(), earlyWeights.ballVelocityTowardGoal);
 			add("GoalAndConcede", new GoalReward(earlyWeights.concedeScale), earlyWeights.goalWeight);
+			add("BoostPickup", new PickupBoostReward(), 1.0f);
+			add("Wavedash", new NonSupersonicWavedashReward(), 1.0f);
+			add("SupersonicBurst", new SupersonicBurstTickDecayReward(), 2.0f);
+			add("AirTouch", new AirTouchReward(), earlyWeights.airTouch);
 			return result;
 		}
 
 		const bool phase3 = phase == 3;
 		const bool phase4 = phase == 4;
-		add("StrongTouch", new StrongTouchReward(), phase3 ? 15.f : phase4 ? 10.f : 8.f, true);
-		add("SpeedTowardBall", new SpeedTowardBallReward(), phase3 ? 0.3f : 0.2f, true);
+		add("StrongTouch", new StrongTouchReward(), phase3 ? 15.f : phase4 ? 10.f : 8.f);
+		add("SpeedTowardBall", new SpeedTowardBallReward(), phase3 ? 0.3f : 0.2f);
 		add("FaceBall", new FaceBallReward(), phase3 ? 0.03f : 0.02f);
 		add("InAir", new AirReward(), phase3 ? 0.02f : 0.01f);
-		add("BallVelocityTowardGoal", new VelocityBallToGoalReward(), 1.5f, phase4 || phase == 5);
+		add("BallVelocityTowardGoal", new VelocityBallToGoalReward(), 1.5f);
 		add("GoalAndConcede", new GoalReward(-0.8f), 60.f);
 		add("SaveBoost", new SaveBoostReward(0.5f), 0.2f);
-		add("BoostPickup", new PickupBoostReward(), 3.f, true);
+		add("BoostPickup", new PickupBoostReward(), 3.f);
 		add("AirTouch", new AirTouchReward(), phase3 || phase4 ? 25.f : 15.f);
-		add("DemoOrBump", new DemoBumpReward(), 10.f, true);
+		add("DemoOrBump", new DemoBumpReward(), 10.f);
 		return result;
 	}
 
-	StateSetter* MakeStateSetter(int phase) {
+	StateSetter* MakeStateSetter(
+		int phase,
+		const std::shared_ptr<const ReplayDataset>& replayDataset
+	) {
 		auto random = [] { return new RandomState(true, true, false); };
 		auto kickoff = [] { return new KickoffState(); };
+		const bool hasReplays = replayDataset && !replayDataset->Empty();
+		auto replaySetter = [&]() {
+			return new ReplayStateSetter(
+				replayDataset,
+				std::unique_ptr<StateSetter>(new RandomState(true, true, false))
+			);
+		};
+
 		switch (phase) {
 		case 1:
 			return random();
 		case 2:
+			if (hasReplays) {
+				return new CombinedState({
+					{ replaySetter(), 70.f },
+					{ kickoff(), 20.f },
+					{ random(), 10.f }
+				});
+			}
 			return new CombinedState({ { random(), 75.f }, { kickoff(), 25.f } });
 		case 3:
+			if (hasReplays) {
+				return new CombinedState({
+					{ replaySetter(), 50.f },
+					{ kickoff(), 30.f },
+					{ random(), 20.f }
+				});
+			}
 			return new CombinedState({ { random(), 50.f }, { kickoff(), 50.f } });
 		case 4:
+			if (hasReplays) {
+				return new CombinedState({
+					{ replaySetter(), 50.f },
+					{ kickoff(), 30.f },
+					{ new SetPlayState(), 10.f },
+					{ random(), 10.f }
+				});
+			}
 			return new CombinedState({
 				{ kickoff(), 70.f },
 				{ random(), 20.f },
 				{ new SetPlayState(), 10.f }
 			});
 		case 5:
+			if (hasReplays) {
+				return new CombinedState({
+					{ replaySetter(), 50.f },
+					{ kickoff(), 30.f },
+					{ new ProceduralMidGameState(), 20.f }
+				});
+			}
 			return new CombinedState({
 				{ kickoff(), 50.f },
 				{ new ProceduralMidGameState(), 50.f }
@@ -236,19 +279,6 @@ namespace {
 		return startStep;
 	}
 
-	void UpdateTeamSpirit(Learner* learner, float teamSpirit) {
-		for (auto& arenaRewards : learner->envSet->rewards) {
-			for (auto& weighted : arenaRewards) {
-				auto* metricsReward = dynamic_cast<EpisodeMetricReward*>(weighted.reward);
-				if (!metricsReward)
-					continue;
-				auto* zeroSum = dynamic_cast<ZeroSumReward*>(metricsReward->Child());
-				if (zeroSum)
-					zeroSum->teamSpirit = teamSpirit;
-			}
-		}
-	}
-
 	void AppendRewardEpisodeMetrics(
 		Learner* learner,
 		const GameState&,
@@ -258,59 +288,78 @@ namespace {
 		if (learner->envSet->state.terminals[arenaIndex] == TerminalType::NOT_TERMINAL)
 			return;
 
-		struct Row {
+		struct EpisodeMetricSample {
 			std::string name;
-			int teamIndex;
-			Carnage::Metrics::TeamEpisodeRewardStats stats;
+			Carnage::Metrics::EpisodeRewardStats stats;
 		};
-		std::vector<Row> rows;
-		double totalAbsoluteReward = 0;
+		std::vector<EpisodeMetricSample> samples;
+		std::array<double, 2> teamAbsoluteTotals = {};
+
 		for (auto& weighted : learner->envSet->rewards[arenaIndex]) {
 			auto* metric = dynamic_cast<EpisodeMetricReward*>(weighted.reward);
 			if (!metric)
 				continue;
 			auto episodeStats = metric->TakeEpisodeStats();
-			for (int teamIndex = 0; teamIndex < 2; teamIndex++) {
-				const auto& stats = episodeStats.teams[teamIndex];
-				if (!stats.sampleCount)
-					continue;
-				rows.push_back({ metric->GetName(), teamIndex, stats });
-				totalAbsoluteReward += stats.weightedAbsoluteTotal;
-			}
+			runtime.rewardMetrics.AddEpisode(metric->GetName(), episodeStats);
+			for (int teamIndex = 0; teamIndex < 2; teamIndex++)
+				teamAbsoluteTotals[teamIndex] += episodeStats.teams[teamIndex].weightedAbsoluteTotal;
+			samples.push_back({ metric->GetName(), episodeStats });
 		}
 
-		if (rows.empty())
+		for (const auto& sample : samples) {
+			for (int teamIndex = 0; teamIndex < 2; teamIndex++) {
+				const auto& stats = sample.stats.teams[teamIndex];
+				if (!stats.sampleCount)
+					continue;
+				const std::string prefix = "Rewards/" + sample.name + "/" + (teamIndex == 0 ? "Blue" : "Orange") + "/";
+				report.AddAvg(prefix + "MeanPerPlayerStep", stats.MeanPerPlayerStep());
+				report.AddAvg(prefix + "EpisodeTotalPerPlayer", stats.EpisodeTotalPerPlayer());
+				report.AddAvg(prefix + "ShareAbsoluteReward", teamAbsoluteTotals[teamIndex] > 0
+					? stats.weightedAbsoluteTotal / teamAbsoluteTotals[teamIndex]
+					: 0);
+			}
+		}
+	}
+
+	void FlushRewardInterval(uint64_t boundaryTimesteps) {
+		if (runtime.rewardMetrics.Entries().empty())
 			return;
 
-		const auto path = runtime.rewardMetricsPath;
-		std::filesystem::create_directories(path.parent_path());
-		const bool writeHeader = !std::filesystem::exists(path) || std::filesystem::file_size(path) == 0;
-		std::ofstream output(path, std::ios::app);
-		if (writeHeader)
-			output << "total_timesteps,mode,phase,team,reward,mean_per_player_step,episode_total_per_player,share_absolute_reward\n";
-		output << std::fixed << std::setprecision(6);
+		const auto snapshot = runtime.rewardMetrics;
+		if (!Carnage::Metrics::WriteRewardIntervalSummaryCsv(
+				runtime.rewardMetricsPath,
+				boundaryTimesteps,
+				ModeName(runtime.mode),
+				runtime.phase,
+				runtime.rewardMetrics)) {
+			return;
+		}
 
-		for (const auto& row : rows) {
-			const char* teamName = row.teamIndex == 0 ? "Blue" : "Orange";
-			const double share = totalAbsoluteReward > 0
-				? row.stats.weightedAbsoluteTotal / totalAbsoluteReward
-				: 0;
-			const double meanPerStep = row.stats.MeanPerPlayerStep();
-			const double episodeTotal = row.stats.EpisodeTotalPerPlayer();
-			const std::string prefix = "Rewards/" + row.name + "/" + teamName + "/";
-			report.AddAvg(prefix + "MeanPerPlayerStep", meanPerStep);
-			report.AddAvg(prefix + "EpisodeTotalPerPlayer", episodeTotal);
-			report.AddAvg(prefix + "ShareAbsoluteReward", share);
-			output << runtime.countedTimesteps << ',' << ModeName(runtime.mode) << ',' << runtime.phase << ','
-				<< teamName << ',' << row.name << ',' << meanPerStep << ',' << episodeTotal << ',' << share << '\n';
+		RG_LOG("Reward metrics at " << boundaryTimesteps << " timesteps:");
+		for (const auto& entry : snapshot.Entries()) {
+			const char* teamName = entry.teamIndex == 0 ? "Blue" : "Orange";
+			const double sharePercent = snapshot.SharePercent(entry);
+			RG_LOG("  " << entry.rewardName << '/' << teamName
+				<< " mean=" << entry.MeanPerPlayerStep()
+				<< " ep_total=" << entry.EpisodeTotalPerPlayer()
+				<< " fire=" << entry.FirePercent()
+				<< "% share=" << sharePercent << '%');
 		}
 	}
 
 	void StepCallback(Learner* learner, const std::vector<GameState>& states, Report& report) {
 		uint64_t collectedTimesteps = 0;
 		for (size_t i = 0; i < states.size(); i++) {
+			const uint64_t previousTimesteps = runtime.countedTimesteps + collectedTimesteps;
 			collectedTimesteps += states[i].players.size();
 			AppendRewardEpisodeMetrics(learner, states[i], i, report);
+			const uint64_t currentTimesteps = runtime.countedTimesteps + collectedTimesteps;
+			Carnage::Metrics::ForEachCrossedIntervalBoundary(
+				previousTimesteps,
+				currentTimesteps,
+				runtime.rewardMetricsInterval,
+				FlushRewardInterval
+			);
 			if (states[i].goalScored) {
 				report.AddAvg("Game/Goal Scored", 1.f);
 				report.AddAvg("Game/Goal Speed", states[i].ball.vel.Length());
@@ -318,12 +367,6 @@ namespace {
 		}
 
 		runtime.countedTimesteps += collectedTimesteps;
-		if (runtime.mode == Carnage::Training::GameMode::TwoVTwo) {
-			const float teamSpirit = Carnage::Training::TeamSpiritAt(
-				runtime.countedTimesteps, runtime.modeStartTimesteps);
-			UpdateTeamSpirit(learner, teamSpirit);
-			report.AddAvg("Training/TeamSpirit", teamSpirit);
-		}
 	}
 }
 
@@ -336,8 +379,10 @@ int main(int argc, char* argv[]) {
 	int64_t maxTotalTimesteps = 0;
 	int64_t maxIterations = 0;
 	int64_t modeStartTimesteps = -1;
+	int64_t rewardMetricsInterval = static_cast<int64_t>(Carnage::Training::kRewardMetricsIntervalTimesteps);
 	float policyLROverride = 0;
 	std::string saveDir = "checkpoints";
+	std::string replayArg = "auto";
 
 	auto nextArg = [&](int& index, const char* flag) -> std::string {
 		if (index + 1 >= argc)
@@ -353,8 +398,10 @@ int main(int argc, char* argv[]) {
 			else if (arg == "--phase") phase = std::stoi(nextArg(i, "--phase"));
 			else if (arg == "--games") numGames = std::stoi(nextArg(i, "--games"));
 			else if (arg == "--save-dir") saveDir = nextArg(i, "--save-dir");
+			else if (arg == "--replays") replayArg = nextArg(i, "--replays");
 			else if (arg == "--max-steps") maxTotalTimesteps = std::stoll(nextArg(i, "--max-steps"));
 			else if (arg == "--max-iterations") maxIterations = std::stoll(nextArg(i, "--max-iterations"));
+			else if (arg == "--reward-metrics-interval") rewardMetricsInterval = std::stoll(nextArg(i, "--reward-metrics-interval"));
 			else if (arg == "--mode-start-step") modeStartTimesteps = std::stoll(nextArg(i, "--mode-start-step"));
 			else if (arg == "--policy-lr") policyLROverride = std::stof(nextArg(i, "--policy-lr"));
 			else if (!arg.starts_with("--")) meshesPath = arg;
@@ -365,8 +412,8 @@ int main(int argc, char* argv[]) {
 		return EXIT_FAILURE;
 	}
 
-	if (!Carnage::Training::IsEnabledPhase(phase) || numGames <= 0) {
-		RG_LOG("For this training run, --phase must be 1 or 2 and --games must be positive");
+	if (!Carnage::Training::IsEnabledPhase(phase) || numGames <= 0 || rewardMetricsInterval <= 0) {
+		RG_LOG("For this training run, --phase must be 1 or 2, --games and --reward-metrics-interval must be positive");
 		return EXIT_FAILURE;
 	}
 	if (deviceStr != "cpu" && deviceStr != "cuda" && deviceStr != "auto") {
@@ -396,21 +443,49 @@ int main(int argc, char* argv[]) {
 		return EXIT_FAILURE;
 	}
 	runtime.countedTimesteps = latestCheckpoint;
+	runtime.rewardMetricsInterval = static_cast<uint64_t>(rewardMetricsInterval);
 	runtime.rewardMetricsPath = std::filesystem::path(saveDir) / "reward_episode_metrics.csv";
 
-	const float initialTeamSpirit = runtime.mode == Carnage::Training::GameMode::TwoVTwo
-		? Carnage::Training::TeamSpiritAt(latestCheckpoint, runtime.modeStartTimesteps)
-		: 0.f;
 	const int playersPerTeam = runtime.mode == Carnage::Training::GameMode::TwoVTwo ? 2 : 1;
 
-	RG_LOG("Carnage-Lite (1.2M)");
+	std::shared_ptr<const ReplayDataset> replayDataset;
+	if (phase >= 2 && replayArg != "none" && replayArg != "off") {
+		try {
+			const auto resolvedReplayPath = ResolveReplayDatasetPath(replayArg);
+			if (resolvedReplayPath.empty()) {
+				RG_LOG("No replay dataset found; Phase " << phase << " will use procedural state setting.");
+			} else {
+				auto loaded = std::make_shared<ReplayDataset>();
+				RG_LOG("Loading SSL replay dataset: " << resolvedReplayPath.string());
+				if (!loaded->LoadFromFile(resolvedReplayPath)) {
+					RG_LOG("Failed to load replay dataset from: " << resolvedReplayPath.string());
+					return EXIT_FAILURE;
+				}
+				const auto& stats = loaded->Stats();
+				RG_LOG("Loaded " << stats.validFramesLoaded << " / " << stats.totalFramesInFile
+					<< " valid SSL replay frames (skipped zero-car=" << stats.skippedZeroCar
+					<< ", out-of-play=" << stats.skippedOutOfPlay
+					<< ", invalid=" << stats.skippedBadQuatOrNan << ')');
+				replayDataset = std::move(loaded);
+			}
+		} catch (const std::exception& e) {
+			RG_LOG("Invalid --replays dataset: " << e.what());
+			return EXIT_FAILURE;
+		}
+	}
+
+	RG_LOG("Carnage-Lite (8.9M)");
 	RG_LOG("Mode: " << ModeName(runtime.mode) << " | phase: " << phase
-		<< " | checkpoint step: " << latestCheckpoint
-		<< " | initial team spirit: " << initialTeamSpirit);
+		<< " | checkpoint step: " << latestCheckpoint);
+	if (phase == 2) {
+		RG_LOG("State setter: " << (replayDataset && !replayDataset->Empty()
+			? "70% SSL replays / 20% kickoff / 10% random"
+			: "75% random / 25% kickoff"));
+	}
 
 	RocketSim::Init(meshesPath);
 
-	auto envCreateFunc = [phase, playersPerTeam, initialTeamSpirit](int) -> EnvCreateResult {
+	auto envCreateFunc = [phase, playersPerTeam, replayDataset](int) -> EnvCreateResult {
 		EnvCreateResult result = {};
 		result.arena = Arena::Create(GameMode::SOCCAR);
 		for (int i = 0; i < playersPerTeam; i++) {
@@ -419,19 +494,19 @@ int main(int argc, char* argv[]) {
 		}
 		result.actionParser = new CarnageAction();
 		result.obsBuilder = new DefaultObsPadded(2);
-		result.stateSetter = MakeStateSetter(phase);
+		result.stateSetter = MakeStateSetter(phase, replayDataset);
 		result.terminalConditions = {
 			new NoTouchCondition(10),
 			new GoalScoreCondition()
 		};
-		result.rewards = MakeRewards(phase, initialTeamSpirit);
+		result.rewards = MakeRewards(phase);
 		return result;
 	};
 
 	LearnerConfig config = {};
 	config.deviceType = deviceStr == "cpu" ? LearnerDeviceType::CPU
 		: deviceStr == "cuda" ? LearnerDeviceType::GPU_CUDA : LearnerDeviceType::AUTO;
-	config.renderMode = false;
+	config.renderMode = true;
 	config.tickSkip = 8;
 	config.actionDelay = config.tickSkip - 1;
 	config.numGames = numGames;
@@ -461,7 +536,7 @@ int main(int argc, char* argv[]) {
 	config.ppo.tsPerItr = phaseSettings.timestepsPerIteration;
 	config.ppo.batchSize = phaseSettings.timestepsPerIteration;
 	config.ppo.miniBatchSize = phaseSettings.miniBatchSize;
-	config.ppo.epochs = 2;
+	config.ppo.epochs = 1;
 	config.ppo.entropyScale = 0.01f;
 	config.ppo.clipRange = 0.2f;
 	config.ppo.gaeGamma = phaseSettings.gamma;
@@ -469,8 +544,8 @@ int main(int argc, char* argv[]) {
 	config.ppo.policyLR = policyLROverride > 0 ? policyLROverride : phaseSettings.policyLR;
 	config.ppo.criticLR = config.ppo.policyLR;
 	config.ppo.sharedHead = {};
-	config.ppo.policy.layerSizes = { 512, 512, 512 };
-	config.ppo.critic.layerSizes = { 512, 512, 512 };
+	config.ppo.policy.layerSizes = { 2048, 2048, 1024 };
+	config.ppo.critic.layerSizes = { 2048, 2048, 1024 };
 	config.ppo.policy.addLayerNorm = true;
 	config.ppo.critic.addLayerNorm = true;
 	config.ppo.policy.activationType = ModelActivationType::RELU;
@@ -487,5 +562,7 @@ int main(int argc, char* argv[]) {
 	RG_LOG("Reward episode details: " << runtime.rewardMetricsPath.string());
 
 	learner.Start();
+	runtime.countedTimesteps = learner.totalTimesteps;
+	FlushRewardInterval(runtime.countedTimesteps);
 	return EXIT_SUCCESS;
 }

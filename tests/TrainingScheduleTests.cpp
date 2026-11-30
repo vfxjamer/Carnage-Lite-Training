@@ -1,6 +1,5 @@
 #include "TrainingSchedule.h"
 
-#include <cmath>
 #include <iostream>
 
 #define CHECK(expression) do { \
@@ -24,11 +23,16 @@ int main() {
 	const auto phaseOneRewards = GetEarlyPhaseRewardWeights(1);
 	CHECK(phaseOneRewards.touchBall == 50.f);
 	CHECK(phaseOneRewards.goalWeight == 0.f);
+	CHECK(phaseOneRewards.airTouch == 0.f);
 	const auto phaseTwoRewards = GetEarlyPhaseRewardWeights(2);
-	CHECK(phaseTwoRewards.touchBall == 5.f);
+	CHECK(phaseTwoRewards.touchBall == 0.25f);
+	CHECK(phaseTwoRewards.speedTowardBall == 0.f);
+	CHECK(phaseTwoRewards.faceBall == 0.f);
+	CHECK(phaseTwoRewards.inAir == 0.3f);
 	CHECK(phaseTwoRewards.goalWeight == 30.f);
 	CHECK(phaseTwoRewards.concedeScale == -0.8f);
 	CHECK(phaseTwoRewards.goalWeight * phaseTwoRewards.concedeScale == -24.f);
+	CHECK(phaseTwoRewards.airTouch == 10.f);
 
 	CHECK(ModeAt(0) == GameMode::OneVOne);
 	CHECK(ModeAt(kOneVOneTimesteps - 1) == GameMode::OneVOne);
@@ -36,14 +40,6 @@ int main() {
 	CHECK(IsNumericCheckpointName("5000000"));
 	CHECK(!IsNumericCheckpointName("5000000.tmp"));
 	CHECK(!IsNumericCheckpointName(""));
-
-	CHECK(TeamSpiritAt(kOneVOneTimesteps, kOneVOneTimesteps) == 0.0f);
-	CHECK(std::abs(TeamSpiritAt(kOneVOneTimesteps + kTwoVTwoTimesteps / 2,
-		kOneVOneTimesteps) - 0.5f) < 0.0001f);
-	CHECK(TeamSpiritAt(kOneVOneTimesteps + kTwoVTwoTimesteps,
-		kOneVOneTimesteps) == 1.0f);
-	CHECK(TeamSpiritAt(kOneVOneTimesteps + kTwoVTwoTimesteps * 2,
-		kOneVOneTimesteps) == 1.0f);
 
 	CHECK(!CrossedCheckpoint(0, kCheckpointTimesteps - 1, kCheckpointTimesteps));
 	CHECK(CrossedCheckpoint(kCheckpointTimesteps - 1,
