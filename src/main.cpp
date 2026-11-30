@@ -83,9 +83,9 @@ namespace {
 			add("InAir", new AirReward(), earlyWeights.inAir);
 			add("BallVelocityTowardGoal", new VelocityBallToGoalReward(), earlyWeights.ballVelocityTowardGoal);
 			add("GoalAndConcede", new GoalReward(earlyWeights.concedeScale), earlyWeights.goalWeight);
-			add("BoostPickup", new PickupBoostReward(), 1.0f);
-			add("Wavedash", new NonSupersonicWavedashReward(), 1.0f);
-			add("SupersonicBurst", new SupersonicBurstTickDecayReward(), 2.0f);
+			add("BoostPickup", new PickupBoostReward(), 2.5f);
+			add("Wavedash", new NonSupersonicWavedashReward(), 5.0f);
+			add("SupersonicBurst", new SupersonicBurstTickDecayReward(), 10.0f);
 			add("AirTouch", new AirTouchReward(), earlyWeights.airTouch);
 			return result;
 		}
