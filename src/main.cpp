@@ -476,7 +476,7 @@ int main(int argc, char* argv[]) {
 		}
 	}
 
-	RG_LOG("Carnage-Lite (8.9M)");
+	RG_LOG("Carnage-Lite (13.2M)");
 	RG_LOG("Mode: " << ModeName(runtime.mode) << " | phase: " << phase
 		<< " | checkpoint step: " << latestCheckpoint);
 	if (phase == 2) {
