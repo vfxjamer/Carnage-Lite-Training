@@ -21,11 +21,15 @@ The phase reward weights are:
 | Reward | Phase 1 | Phase 2 | Details |
 | --- | ---: | ---: | --- |
 | TouchBall | 50 | 0.25 | Phase 2 uses per-player tick decay (details below). |
-| SpeedTowardBall | 5 | 1 | |
-| FaceBall | 1 | 0.2 | |
+| SpeedTowardBall | 5 | — | Removed from Phase 2. |
+| FaceBall | 1 | — | Removed from Phase 2. |
 | InAir | 0.15 | 0.3 | |
 | BallVelocityTowardGoal | — | 3 | |
 | GoalAndConcede | — | 30 | A goal gives +30 to the scoring team and −24 to the conceding team. |
+| BoostPickup | — | 1 | |
+| NonSupersonicWavedash | — | 1 | Rewards wavedashes performed below supersonic speed. |
+| SupersonicBurstTickDecay | — | 2 | Rewards 0→supersonic bursts with time and starting-speed decay. |
+| AirTouchReward | — | 10 | 100% on first mid-air touch per episode, 10% on subsequent mid-air touches. |
 
 The source contains settings for later phases, but the executable currently rejects phases above 2. This update changes only the Phase 2 TouchBall behavior; Phase 1 TouchBall and the other reward functions retain their configured behavior.
 
@@ -49,7 +53,7 @@ In Phase 2, each player's first touch in an episode awards +0.25. Each later tou
 
 The policy and critic use the same learning rate. The optional `--policy-lr` argument overrides both.
 
-The environment uses `DefaultObsPadded(2)`, tick skip 8, and action delay 7. Phase 1 uses random starting states. Phase 2 uses random states 75% of the time and kickoff states 25% of the time. Episodes end on a goal or `NoTouchCondition(10)`.
+The environment uses `DefaultObsPadded(2)`, tick skip 8, and action delay 7. Phase 1 uses random starting states. Phase 2 uses 70% SSL replay frames (`ReplayStateSetter` with height-weighted sampling from `serialized_replays.bin`), 20% kickoff states, and 10% random states (falling back to procedural states if the replay dataset is unavailable). Episodes end on a goal or `NoTouchCondition(10)`.
 
 The local executable defaults to 256 games and CPU. The Colab notebook overrides these with 2,048 games and CUDA.
 
@@ -70,11 +74,11 @@ build/windows/Release/Carnage.exe collision_meshes --device cpu --mode 1v1 --pha
 
 Choose Phase 2 manually after reviewing the current training results by changing `--phase 1` to `--phase 2`. Use `--policy-lr` only when you want to override the configured learning rate for both policy and critic.
 
-The trainer accepts `--device cpu|cuda|auto`, `--mode auto|1v1`, `--phase 1|2`, `--games N`, `--max-steps N`, `--max-iterations N`, `--policy-lr N`, and `--save-dir PATH`. Checkpoints are stored in numbered subdirectories of the save directory.
+The trainer accepts `--device cpu|cuda|auto`, `--mode auto|1v1`, `--phase 1|2`, `--games N`, `--max-steps N`, `--max-iterations N`, `--policy-lr N`, `--replays PATH|auto`, and `--save-dir PATH`. Checkpoints are stored in numbered subdirectories of the save directory.
 
 ## Google Colab
 
-Use `Carnage_colab.ipynb` with a GPU runtime; the notebook recommends a T4 and stops if CUDA is unavailable. Its first settings cell defaults to Phase 1, 2,048 games, no learning-rate override, and a 5.4-hour session. It clones or fast-forward-pulls this repository, mounts Drive at `MyDrive/Carnage-Lite`, restores saved checkpoints, builds the CUDA trainer, and launches it with `--device cuda` and `--mode auto`.
+Use `Carnage_colab.ipynb` with a GPU runtime; the notebook recommends a T4 and stops if CUDA is unavailable. Its first settings cell defaults to Phase 1, 2,048 games, no learning-rate override, and a 5.4-hour session. It clones or fast-forward-pulls this repository, mounts Drive at `MyDrive/Carnage-Lite`, restores saved checkpoints, builds the CUDA trainer, reassembles `rlgym_play/replay_chunks/chunk_*.bin` into `serialized_replays.zip` and unzips `replays/serialized_replays.bin`, and launches training with `--device cuda` and `--mode auto`.
 
 The notebook syncs complete checkpoints, policy versions, and CSV files to Drive every 60 seconds. Near the session deadline it requests a graceful trainer shutdown and waits up to 120 seconds before forcing an exit. It retries nonzero trainer exits with backoff and creates one daily checkpoint backup.
 
