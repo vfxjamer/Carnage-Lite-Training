@@ -383,6 +383,7 @@ int main(int argc, char* argv[]) {
 	float policyLROverride = 0;
 	std::string saveDir = "checkpoints";
 	std::string replayArg = "auto";
+	bool renderMode = true;
 
 	auto nextArg = [&](int& index, const char* flag) -> std::string {
 		if (index + 1 >= argc)
@@ -404,6 +405,7 @@ int main(int argc, char* argv[]) {
 			else if (arg == "--reward-metrics-interval") rewardMetricsInterval = std::stoll(nextArg(i, "--reward-metrics-interval"));
 			else if (arg == "--mode-start-step") modeStartTimesteps = std::stoll(nextArg(i, "--mode-start-step"));
 			else if (arg == "--policy-lr") policyLROverride = std::stof(nextArg(i, "--policy-lr"));
+			else if (arg == "--no-render") renderMode = false;
 			else if (!arg.starts_with("--")) meshesPath = arg;
 			else throw std::invalid_argument("Unknown option: " + arg);
 		}
@@ -506,7 +508,7 @@ int main(int argc, char* argv[]) {
 	LearnerConfig config = {};
 	config.deviceType = deviceStr == "cpu" ? LearnerDeviceType::CPU
 		: deviceStr == "cuda" ? LearnerDeviceType::GPU_CUDA : LearnerDeviceType::AUTO;
-	config.renderMode = true;
+	config.renderMode = renderMode;
 	config.tickSkip = 8;
 	config.actionDelay = config.tickSkip - 1;
 	config.numGames = numGames;
