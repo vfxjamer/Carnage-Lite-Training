@@ -138,6 +138,128 @@ namespace RLGC {
 	};
 
 	/**
+	 * Shared combo base for "wave dash" and "wall wavedash".
+	 * Multiplies reward from 1x (dash 1) up to 4x (dashes 5-6), drops to 0.002x
+	 * (0.01 at weight 5.0) after the cap to stop farming, and returns 0 at supersonic.
+	 */
+	class ComboDashRewardBase : public Reward {
+	protected:
+		struct ComboState {
+			int count = 0;
+			std::uint64_t lastDashTick = 0;
+			float groundTimeSinceDash = 0.f;
+		};
+
+		static constexpr int kPeakCombo = 5;
+		static constexpr int kMaxRewardedCombo = 6;
+		static constexpr float kMinMultiplier = 1.0f;
+		static constexpr float kMaxMultiplier = 4.0f;
+		static constexpr float kPostCapMultiplier = 0.002f; // 0.002 * 5.0 weight = 0.01 reward
+		static constexpr std::uint64_t kMaxComboGapTicks = 108ULL; // 0.9s at 120Hz
+		static constexpr float kMaxGroundPauseSec = 0.40f;
+		static constexpr float kMaxFlipAgeSec = 0.30f;
+		static constexpr float kMinChainSpeed = 300.f;
+		static constexpr float kFloorNormalZMin = 0.65f;
+
+		std::unordered_map<std::uint32_t, ComboState> combos;
+
+		virtual bool AcceptsDash(const Player& player) const = 0;
+
+		static bool IsSupersonic(const Player& player) {
+			return player.isSupersonic
+				|| (player.prev && player.prev->isSupersonic)
+				|| player.vel.Length() >= CommonValues::SUPERSONIC_THRESHOLD;
+		}
+
+		static float ComboMultiplier(int comboCount) {
+			if (comboCount <= 0)
+				return 0.f;
+			if (comboCount > kMaxRewardedCombo)
+				return kPostCapMultiplier;
+
+			const float step = (kMaxMultiplier - kMinMultiplier) / static_cast<float>(kPeakCombo - 1);
+			return RS_MIN(kMaxMultiplier, kMinMultiplier + step * static_cast<float>(comboCount - 1));
+		}
+
+	public:
+		void Reset(const GameState&) override {
+			combos.clear();
+		}
+
+		float GetReward(const Player& player, const GameState& state, bool) override {
+			if (!player.prev)
+				return 0.f;
+
+			auto& combo = combos[player.carId];
+
+			if (player.isDemoed || player.prev->isDemoed
+				|| player.updateCounter <= player.prev->updateCounter
+				|| state.lastTickCount < combo.lastDashTick) {
+				combo = {};
+				return 0.f;
+			}
+
+			if (IsSupersonic(player)) {
+				combo = {};
+				return 0.f;
+			}
+
+			if (combo.count > 0) {
+				const bool expiredGap = (state.lastTickCount - combo.lastDashTick) > kMaxComboGapTicks;
+				const bool expiredGround = combo.groundTimeSinceDash > kMaxGroundPauseSec;
+				const bool tooSlow = player.vel.Length() < kMinChainSpeed;
+				if (expiredGap || expiredGround || tooSlow)
+					combo = {};
+			}
+
+			const bool isDashLanding = player.isOnGround
+				&& !player.prev->isOnGround
+				&& player.prev->isFlipping
+				&& player.prev->flipTime <= kMaxFlipAgeSec;
+
+			if (isDashLanding) {
+				if (AcceptsDash(player)) {
+					combo.count++;
+					combo.lastDashTick = state.lastTickCount;
+					combo.groundTimeSinceDash = 0.f;
+					return ComboMultiplier(combo.count);
+				}
+
+				combo = {};
+				return 0.f;
+			}
+
+			if (combo.count > 0 && player.isOnGround)
+				combo.groundTimeSinceDash += state.deltaTime;
+
+			return 0.f;
+		}
+	};
+
+	/** "wave dash": floor & lower-curve wavedash combo (1x -> 4x, then 0.01). */
+	class WaveDashReward : public ComboDashRewardBase {
+	protected:
+		bool AcceptsDash(const Player& player) const override {
+			return player.rotMat.up.z >= kFloorNormalZMin;
+		}
+	};
+
+	/** "wall wavedash": boostless wall wavedash combo (1x -> 4x, then 0.01). */
+	class WallWaveDashReward : public ComboDashRewardBase {
+	protected:
+		bool AcceptsDash(const Player& player) const override {
+			const bool onWall = std::abs(player.rotMat.up.z) < kFloorNormalZMin
+				&& player.pos.z > 120.f
+				&& player.pos.z < CommonValues::CEILING_Z - 150.f;
+			const bool usedBoost =
+				(player.boost > 0.f && (player.timeSpentBoosting > 0.f || player.lastControls.boost))
+				|| (player.prev->boost > 0.f && (player.prev->timeSpentBoosting > 0.f || player.prev->lastControls.boost));
+
+			return onWall && !usedBoost;
+		}
+	};
+
+	/**
 	 * Rewards mid-air ball touches scaled by airtime and ball height, paying
 	 * full value on the first air touch of an episode and 10% thereafter.
 	 */
