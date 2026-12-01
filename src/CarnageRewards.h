@@ -296,6 +296,61 @@ namespace RLGC {
 		}
 	};
 
+	/**
+	 * Opti-inspired normalized total car energy (height, speed, boost, jump/flip).
+	 * Fixes Python->C++ boost scaling ([0, 100]), bounds max energy strictly to [0, 1],
+	 * dampens wall-driving height inflation while grounded, and returns 0 when demoed.
+	 * Wrap in ZeroSumReward(..., 0.f, 1.f) to prevent mutual passive energy farming.
+	 */
+	class EnergyReward : public Reward {
+		static constexpr float kCarMass = 180.f;
+		static constexpr float kGravity = 650.f;
+		static constexpr float kJumpSpeed = 292.f;
+		static constexpr float kBoostEnergyPerUnit = 7.87e5f;
+		static constexpr float kWallHeightDampening = 0.25f;
+
+		static constexpr float kMaxHeightEnergy =
+			1.1f * kCarMass * kGravity * (CommonValues::CEILING_Z - 17.f);
+		static constexpr float kMaxKineticEnergy =
+			0.5f * kCarMass * (CommonValues::CAR_MAX_SPEED * CommonValues::CAR_MAX_SPEED);
+		static constexpr float kMaxBoostEnergy = kBoostEnergyPerUnit * 100.f;
+		static constexpr float kJumpEnergy = 0.8f * 0.5f * kCarMass * (kJumpSpeed * kJumpSpeed);
+		static constexpr float kMaxFlipImpulse = 575.f;
+		static constexpr float kMaxFlipEnergy =
+			0.9f * 0.5f * kCarMass * (kMaxFlipImpulse * kMaxFlipImpulse);
+		static constexpr float kMaxTotalEnergy =
+			kMaxHeightEnergy + kMaxKineticEnergy + kMaxBoostEnergy + kJumpEnergy + kMaxFlipEnergy;
+
+	public:
+		float GetReward(const Player& player, const GameState&, bool) override {
+			if (player.isDemoed)
+				return 0.f;
+
+			const float speed = player.vel.Length();
+			const float heightZ = RS_CLAMP(player.pos.z, 0.f, CommonValues::CEILING_Z);
+			const float heightScale = player.isOnGround ? kWallHeightDampening : 1.f;
+			const float boost = RS_CLAMP(player.boost, 0.f, 100.f);
+
+			float energy = 0.f;
+			energy += 1.1f * kCarMass * kGravity * heightZ * heightScale;
+			energy += 0.5f * kCarMass * (speed * speed);
+			energy += kBoostEnergyPerUnit * boost;
+
+			if (!player.hasJumped)
+				energy += kJumpEnergy;
+
+			if (player.HasFlipOrJump()) {
+				float dodgeImpulse = speed <= 1700.f
+					? 500.f + (speed / 17.f)
+					: 600.f - (speed - 1700.f);
+				dodgeImpulse = RS_MAX(dodgeImpulse - 25.f, 0.f);
+				energy += 0.9f * 0.5f * kCarMass * (dodgeImpulse * dodgeImpulse);
+			}
+
+			return RS_CLAMP(energy / kMaxTotalEnergy, 0.f, 1.f);
+		}
+	};
+
 	class EpisodeMetricReward : public Reward {
 		Reward* child;
 		float weight;

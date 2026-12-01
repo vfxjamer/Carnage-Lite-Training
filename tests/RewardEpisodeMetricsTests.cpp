@@ -2,6 +2,8 @@
 #include "RewardEpisodeMetrics.h"
 #include "TrainingSchedule.h"
 
+#include <RLGymCPP/Rewards/ZeroSumReward.h>
+
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -423,6 +425,54 @@ int main() {
 		// Episode reset restores full first-touch payout.
 		airTouch.Reset(midState);
 		CHECK(std::abs(airTouch.GetReward(airToucher, midState, false) - 1.0f) < 1e-5);
+	}
+
+	{
+		RLGC::EnergyReward energy;
+		RLGC::GameState state;
+
+		// Demoed car always gets 0 energy.
+		RLGC::Player demoed;
+		demoed.isDemoed = true;
+		demoed.boost = 100.f;
+		demoed.vel = Vec(2300.f, 0.f, 0.f);
+		CHECK(std::abs(energy.GetReward(demoed, state, false)) < 1e-6);
+
+		// Airborne car at equal height/speed scores higher than wall-grounded car (prevents wall camping).
+		RLGC::Player wallCar;
+		wallCar.team = Team::BLUE;
+		wallCar.pos = Vec(4000.f, 0.f, 1500.f);
+		wallCar.vel = Vec(0.f, 1200.f, 0.f);
+		wallCar.boost = 50.f;
+		wallCar.isOnGround = true;
+
+		RLGC::Player airCar = wallCar;
+		airCar.isOnGround = false;
+		const float wallVal = energy.GetReward(wallCar, state, false);
+		const float airVal = energy.GetReward(airCar, state, false);
+		CHECK(wallVal > 0.f && wallVal < 1.f);
+		CHECK(airVal > wallVal && airVal <= 1.f);
+
+		// ZeroSumReward cancels mutual energy farming between identical players (also tests EpisodeMetricReward integration).
+		RLGC::EpisodeMetricReward zeroSumMetric(
+			"Energy",
+			new RLGC::ZeroSumReward(new RLGC::EnergyReward(), 0.f, 1.f),
+			1.f
+		);
+		RLGC::Player opp = airCar;
+		opp.team = Team::ORANGE;
+		state.players = { airCar, opp };
+		const auto zsEqual = zeroSumMetric.GetAllRewards(state, false);
+		CHECK(zsEqual.size() == 2);
+		CHECK(std::abs(zsEqual[0]) < 1e-6 && std::abs(zsEqual[1]) < 1e-6);
+
+		// Faster/higher-boost car gains positive net energy while slower opponent loses equally.
+		state.players[0].vel = Vec(0.f, 2200.f, 0.f);
+		state.players[0].boost = 100.f;
+		state.players[1].vel = Vec(0.f, 300.f, 0.f);
+		state.players[1].boost = 0.f;
+		const auto zsDiff = zeroSumMetric.GetAllRewards(state, false);
+		CHECK(zsDiff[0] > 0.f && std::abs(zsDiff[0] + zsDiff[1]) < 1e-6);
 	}
 
 	return 0;

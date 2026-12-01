@@ -11,6 +11,8 @@
 #include <torch/nn/modules/loss.h>
 #include <torch/nn/modules/container/sequential.h>
 
+#include <vector>
+
 #include "ExperienceBuffer.h"
 
 namespace GGL {
@@ -20,6 +22,8 @@ namespace GGL {
 	public:
 		ModelSet models = {};
 		ModelSet guidingPolicyModels = {};
+		std::vector<ModelSet> peerModels = {};
+		std::vector<ModelSet> peerGuidingModels = {};
 
 		PPOLearnerConfig config;
 		torch::Device device;
@@ -28,6 +32,7 @@ namespace GGL {
 			int obsSize, int numActions,
 			PPOLearnerConfig config, torch::Device device
 		);
+		~PPOLearner();
 
 		static void MakeModels(
 			bool makeCritic, 
@@ -40,6 +45,10 @@ namespace GGL {
 		// If models is null, this->models will be used
 		void InferActions(torch::Tensor obs, torch::Tensor actionMasks, torch::Tensor* outActions, torch::Tensor* outLogProbs, ModelSet* models = NULL);
 		torch::Tensor InferCritic(torch::Tensor obs);
+		static torch::Tensor InferCriticFromModels(ModelSet& models, torch::Tensor obs, bool halfPrec);
+
+		void SyncPeerModels(size_t activePeerCount);
+		void ReducePeerGradients(size_t activePeerCount);
 
 		// Perhaps they should be somewhere else? Should probably make an inference interface...
 		static torch::Tensor InferPolicyProbsFromModels(

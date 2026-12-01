@@ -3,9 +3,40 @@
 #include <torch/nn/utils/convert_parameters.h>
 #include <torch/nn/utils/clip_grad.h>
 #include <torch/csrc/api/include/torch/serialize.h>
+#include <torch/cuda.h>
 #include <public/GigaLearnCPP/Util/AvgTracker.h>
 
+#ifdef RG_CUDA_SUPPORT
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
+#endif
+
+#include <algorithm>
+#include <exception>
+#include <thread>
+
 using namespace torch;
+
+namespace {
+	void CopyModelSetParams(GGL::ModelSet& src, GGL::ModelSet& dst, torch::Device dstDevice, bool clearDstGrads) {
+		RG_NO_GRAD;
+		for (auto& kv : src.map) {
+			GGL::Model* srcModel = kv.second;
+			GGL::Model* dstModel = dst[kv.first];
+			if (!srcModel || !dstModel)
+				continue;
+
+			auto srcParams = srcModel->parameters();
+			auto dstParams = dstModel->parameters();
+			for (size_t i = 0; i < srcParams.size(); i++) {
+				dstParams[i].copy_(srcParams[i].to(dstDevice));
+				if (clearDstGrads && dstParams[i].grad().defined())
+					dstParams[i].mutable_grad().zero_();
+			}
+			dstModel->_seqHalfOutdated = true;
+		}
+	}
+}
 
 GGL::PPOLearner::PPOLearner(int obsSize, int numActions, PPOLearnerConfig _config, Device _device) : config(_config), device(_device) {
 
@@ -34,6 +65,41 @@ GGL::PPOLearner::PPOLearner(int obsSize, int numActions, PPOLearnerConfig _confi
 		MakeModels(false, obsSize, numActions, config.sharedHead, config.policy, config.critic, device, guidingPolicyModels);
 		guidingPolicyModels.Load(config.guidingPolicyPath, false, false);
 	}
+
+#ifdef RG_CUDA_SUPPORT
+	if (device.is_cuda() && torch::cuda::device_count() > 1) {
+		const int numDevices = static_cast<int>(torch::cuda::device_count());
+		const int primaryIdx = device.has_index() ? static_cast<int>(device.index()) : 0;
+		for (int devIdx = 0; devIdx < numDevices; devIdx++) {
+			if (devIdx == primaryIdx)
+				continue;
+
+			torch::Device peerDevice(torch::kCUDA, static_cast<torch::DeviceIndex>(devIdx));
+			ModelSet peerSet = {};
+			MakeModels(true, obsSize, numActions, config.sharedHead, config.policy, config.critic, peerDevice, peerSet);
+			peerModels.push_back(std::move(peerSet));
+
+			if (config.useGuidingPolicy) {
+				ModelSet peerGuide = {};
+				MakeModels(false, obsSize, numActions, config.sharedHead, config.policy, config.critic, peerDevice, peerGuide);
+				CopyModelSetParams(guidingPolicyModels, peerGuide, peerDevice, false);
+				peerGuidingModels.push_back(std::move(peerGuide));
+			}
+		}
+
+		if (!peerModels.empty()) {
+			RG_LOG("PPOLearner: Multi-GPU minibatch parallelism enabled across "
+				<< (1 + peerModels.size()) << " CUDA devices");
+		}
+	}
+#endif
+}
+
+GGL::PPOLearner::~PPOLearner() {
+	for (auto& peerSet : peerModels)
+		peerSet.Free();
+	for (auto& peerGuide : peerGuidingModels)
+		peerGuide.Free();
 }
 
 void GGL::PPOLearner::MakeModels(
@@ -117,12 +183,49 @@ void GGL::PPOLearner::InferActions(torch::Tensor obs, torch::Tensor actionMasks,
 	InferActionsFromModels(models ? *models : this->models, obs, actionMasks, config.deterministic, config.policyTemperature, config.useHalfPrecision, outActions, outLogProbs);
 }
 
+torch::Tensor GGL::PPOLearner::InferCriticFromModels(ModelSet& targetModels, torch::Tensor obs, bool halfPrec) {
+	if (targetModels["shared_head"])
+		obs = targetModels["shared_head"]->Forward(obs, halfPrec);
+
+	return targetModels["critic"]->Forward(obs, halfPrec).flatten();
+}
+
 torch::Tensor GGL::PPOLearner::InferCritic(torch::Tensor obs) {
+	return InferCriticFromModels(models, obs, config.useHalfPrecision);
+}
 
-	if (models["shared_head"])
-		obs = models["shared_head"]->Forward(obs, config.useHalfPrecision);
+void GGL::PPOLearner::SyncPeerModels(size_t activePeerCount) {
+	for (size_t i = 0; i < activePeerCount && i < peerModels.size(); i++) {
+		auto* peerPolicy = peerModels[i]["policy"];
+		if (!peerPolicy)
+			continue;
+		CopyModelSetParams(models, peerModels[i], peerPolicy->device, true);
+	}
+}
 
-	return models["critic"]->Forward(obs, config.useHalfPrecision).flatten();
+void GGL::PPOLearner::ReducePeerGradients(size_t activePeerCount) {
+	RG_NO_GRAD;
+	for (size_t p = 0; p < activePeerCount && p < peerModels.size(); p++) {
+		for (auto& kv : models.map) {
+			Model* mainModel = kv.second;
+			Model* peerModel = peerModels[p][kv.first];
+			if (!mainModel || !peerModel)
+				continue;
+
+			auto mainParams = mainModel->parameters();
+			auto peerParams = peerModel->parameters();
+			for (size_t i = 0; i < mainParams.size(); i++) {
+				if (!peerParams[i].grad().defined())
+					continue;
+				auto gradOnMain = peerParams[i].grad().to(device);
+				if (mainParams[i].grad().defined())
+					mainParams[i].mutable_grad().add_(gradOnMain);
+				else
+					mainParams[i].mutable_grad() = gradOnMain.clone();
+				peerParams[i].mutable_grad().zero_();
+			}
+		}
+	}
 }
 
 torch::Tensor ComputeEntropy(torch::Tensor probs, torch::Tensor actionMasks, bool maskEntropy) {
@@ -142,8 +245,6 @@ torch::Tensor ComputeEntropy(torch::Tensor probs, torch::Tensor actionMasks, boo
 }
 
 void GGL::PPOLearner::Learn(ExperienceBuffer& experience, Report& report, bool isFirstIteration) {
-	auto mseLoss = torch::nn::MSELoss();
-
 	MutAvgTracker
 		avgEntropy,
 		avgDivergence,
@@ -175,18 +276,18 @@ void GGL::PPOLearner::Learn(ExperienceBuffer& experience, Report& report, bool i
 			auto batchTargetValues = batch.targetValues;
 			auto batchAdvantages = batch.advantages;
 
-			auto fnRunMinibatch = [&](int start, int stop) {
-
+			auto fnRunMinibatchOn = [&](ModelSet& targetModels, ModelSet* targetGuidingModels, torch::Device targetDevice, int start, int stop) {
+				auto mseLoss = torch::nn::MSELoss();
 				float batchSizeRatio = (stop - start) / (float)config.batchSize;
 
-				// Send everything to the device and enforce correct shapes
-				auto acts = batchActs.slice(0, start, stop).to(device, true, true);
-				auto obs = batchObs.slice(0, start, stop).to(device, true, true);
-				auto actionMasks = batchActionMasks.slice(0, start, stop).to(device, true, true);
+				// Send everything to the target device and enforce correct shapes
+				auto acts = batchActs.slice(0, start, stop).to(targetDevice, true, true);
+				auto obs = batchObs.slice(0, start, stop).to(targetDevice, true, true);
+				auto actionMasks = batchActionMasks.slice(0, start, stop).to(targetDevice, true, true);
 				
-				auto advantages = batchAdvantages.slice(0, start, stop).to(device, true, true);
-				auto oldProbs = batchOldProbs.slice(0, start, stop).to(device, true, true);
-				auto targetValues = batchTargetValues.slice(0, start, stop).to(device, true, true);
+				auto advantages = batchAdvantages.slice(0, start, stop).to(targetDevice, true, true);
+				auto oldProbs = batchOldProbs.slice(0, start, stop).to(targetDevice, true, true);
+				auto targetValues = batchTargetValues.slice(0, start, stop).to(targetDevice, true, true);
 
 				torch::Tensor probs, logProbs, entropy, ratio, clipped, policyLoss, ppoLoss;
 				if (trainPolicy) {
@@ -194,7 +295,7 @@ void GGL::PPOLearner::Learn(ExperienceBuffer& experience, Report& report, bool i
 					// Get policy log probs and entropy
 					float curEntropy;
 					{
-						probs = InferPolicyProbsFromModels(models, obs, actionMasks, config.policyTemperature, false);
+						probs = InferPolicyProbsFromModels(targetModels, obs, actionMasks, config.policyTemperature, false);
 						logProbs = probs.log().gather(-1, acts.unsqueeze(-1));
 						entropy = ComputeEntropy(probs, actionMasks, config.maskEntropy);
 						curEntropy = entropy.detach().cpu().item<float>();
@@ -221,11 +322,11 @@ void GGL::PPOLearner::Learn(ExperienceBuffer& experience, Report& report, bool i
 
 					ppoLoss = (policyLoss - entropy * config.entropyScale) * batchSizeRatio;
 
-					if (config.useGuidingPolicy) {
+					if (config.useGuidingPolicy && targetGuidingModels) {
 						torch::Tensor guidingProbs;
 						{
 							RG_NO_GRAD;
-							guidingProbs = InferPolicyProbsFromModels(guidingPolicyModels, obs, actionMasks, config.policyTemperature, config.useHalfPrecision);
+							guidingProbs = InferPolicyProbsFromModels(*targetGuidingModels, obs, actionMasks, config.policyTemperature, config.useHalfPrecision);
 						}
 
 						auto guidingLoss = (guidingProbs - probs).abs().mean();
@@ -237,7 +338,7 @@ void GGL::PPOLearner::Learn(ExperienceBuffer& experience, Report& report, bool i
 
 				torch::Tensor criticLoss;
 				if (trainCritic) {
-					auto vals = InferCritic(obs);
+					auto vals = InferCriticFromModels(targetModels, obs, config.useHalfPrecision);
 
 					// Compute value loss
 					vals = vals.view_as(targetValues);
@@ -270,16 +371,66 @@ void GGL::PPOLearner::Learn(ExperienceBuffer& experience, Report& report, bool i
 				}
 			};
 
-			
 			if (device.is_cpu()) {
 				// Just run one minibatch
-				fnRunMinibatch(0, config.batchSize);
-			} else {
+				fnRunMinibatchOn(models, config.useGuidingPolicy ? &guidingPolicyModels : nullptr, device, 0, config.batchSize);
+			} else if (peerModels.empty() || config.batchSize <= config.miniBatchSize) {
 				for (int mbs = 0; mbs < config.batchSize; mbs += config.miniBatchSize) {
 					int start = mbs;
 					int stop = start + config.miniBatchSize;
-					fnRunMinibatch(start, stop);
+					fnRunMinibatchOn(models, config.useGuidingPolicy ? &guidingPolicyModels : nullptr, device, start, stop);
 				}
+			} else {
+				const size_t numMinibatches = static_cast<size_t>(config.batchSize / config.miniBatchSize);
+				const size_t totalWorkers = std::min<size_t>(1 + peerModels.size(), numMinibatches);
+				const size_t activePeers = totalWorkers - 1;
+
+				SyncPeerModels(activePeers);
+
+				std::vector<std::thread> workers;
+				std::vector<std::exception_ptr> workerErrors(activePeers);
+				workers.reserve(activePeers);
+
+				auto runWorkerSlices = [&](size_t workerIdx, ModelSet& wModels, ModelSet* wGuide, torch::Device wDevice) {
+					for (size_t mb = workerIdx; mb < numMinibatches; mb += totalWorkers) {
+						const int start = static_cast<int>(mb * config.miniBatchSize);
+						const int stop = start + config.miniBatchSize;
+						fnRunMinibatchOn(wModels, wGuide, wDevice, start, stop);
+					}
+				};
+
+				for (size_t p = 0; p < activePeers; p++) {
+					ModelSet* peerGuidePtr = (config.useGuidingPolicy && p < peerGuidingModels.size())
+						? &peerGuidingModels[p]
+						: nullptr;
+					torch::Device peerDevice = peerModels[p]["policy"]->device;
+					workers.emplace_back([&, p, peerGuidePtr, peerDevice]() {
+						try {
+#ifdef RG_CUDA_SUPPORT
+							c10::cuda::CUDAGuard deviceGuard(peerDevice);
+							auto workerStream = c10::cuda::getStreamFromPool(false, peerDevice.index());
+							c10::cuda::CUDAStreamGuard streamGuard(workerStream);
+#endif
+							runWorkerSlices(p + 1, peerModels[p], peerGuidePtr, peerDevice);
+#ifdef RG_CUDA_SUPPORT
+							workerStream.synchronize();
+#endif
+						} catch (...) {
+							workerErrors[p] = std::current_exception();
+						}
+					});
+				}
+
+				runWorkerSlices(0, models, config.useGuidingPolicy ? &guidingPolicyModels : nullptr, device);
+
+				for (auto& w : workers)
+					w.join();
+				for (const auto& err : workerErrors) {
+					if (err)
+						std::rethrow_exception(err);
+				}
+
+				ReducePeerGradients(activePeers);
 			}
 
 			if (trainPolicy)
