@@ -515,5 +515,54 @@ int main() {
 		CHECK(std::abs(wastePenalty.GetReward(curJump, state, false)) < 1e-6);
 	}
 
+	{
+		RLGC::GoalSpeedReward goalSpeed;
+		RLGC::EpisodeMetricReward goalSpeedWeighted(
+			"GoalSpeed",
+			new RLGC::GoalSpeedReward(),
+			10.0f
+		);
+
+		RLGC::Player blueScorer;
+		blueScorer.team = Team::BLUE;
+		RLGC::Player orangeDefender;
+		orangeDefender.team = Team::ORANGE;
+
+		// Non-goal steps return 0 regardless of ball speed.
+		RLGC::GameState noGoal;
+		noGoal.goalScored = false;
+		noGoal.ball.pos = Vec(0.f, 5200.f, 100.f);
+		noGoal.ball.vel = Vec(0.f, RLGC::Math::KPHToVel(216.f), 0.f);
+		CHECK(std::abs(goalSpeed.GetReward(blueScorer, noGoal, false)) < 1e-6);
+
+		// Goal at <= 1 km/h gives 0 reward.
+		RLGC::GameState slowGoal = noGoal;
+		slowGoal.goalScored = true;
+		slowGoal.ball.vel = Vec(0.f, RLGC::Math::KPHToVel(1.f), 0.f);
+		CHECK(std::abs(goalSpeed.GetReward(blueScorer, slowGoal, false)) < 1e-6);
+		slowGoal.ball.vel = Vec(0.f, RLGC::Math::KPHToVel(0.5f), 0.f);
+		CHECK(std::abs(goalSpeed.GetReward(blueScorer, slowGoal, false)) < 1e-6);
+
+		// Midpoint 108.5 km/h gives 0.5 raw (5.0 at weight 10.0) to scorer and 0 to defender.
+		RLGC::GameState midGoal = noGoal;
+		midGoal.goalScored = true;
+		midGoal.ball.vel = Vec(0.f, RLGC::Math::KPHToVel(108.5f), 0.f);
+		midGoal.players = { blueScorer, orangeDefender };
+		CHECK(std::abs(goalSpeed.GetReward(blueScorer, midGoal, false) - 0.5f) < 1e-5);
+		CHECK(std::abs(goalSpeed.GetReward(orangeDefender, midGoal, false)) < 1e-6);
+		const auto midWeighted = goalSpeedWeighted.GetAllRewards(midGoal, false);
+		CHECK(midWeighted.size() == 2);
+		CHECK(std::abs(midWeighted[0] * 10.0f - 5.0f) < 1e-4);
+		CHECK(std::abs(midWeighted[1] * 10.0f) < 1e-6);
+
+		// Goal at 216 km/h (and clamped above 216) gives 1.0 raw (10.0 at weight 10.0).
+		RLGC::GameState fastGoal = noGoal;
+		fastGoal.goalScored = true;
+		fastGoal.ball.vel = Vec(0.f, RLGC::Math::KPHToVel(216.f), 0.f);
+		CHECK(std::abs(goalSpeed.GetReward(blueScorer, fastGoal, false) - 1.0f) < 1e-5);
+		fastGoal.ball.vel = Vec(0.f, RLGC::Math::KPHToVel(250.f), 0.f);
+		CHECK(std::abs(goalSpeed.GetReward(blueScorer, fastGoal, false) - 1.0f) < 1e-5);
+	}
+
 	return 0;
 }

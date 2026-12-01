@@ -165,6 +165,28 @@ namespace RLGC {
 	};
 
 	/**
+	 * Rewards the scoring team linearly interpolated by ball speed at goal time
+	 * between 1 km/h (0.0) and 216 km/h (1.0; yields 10.0 at weight 10.0).
+	 */
+	class GoalSpeedReward : public Reward {
+		static constexpr float kMinSpeedKph = 1.f;
+		static constexpr float kMaxSpeedKph = 216.f;
+
+	public:
+		float GetReward(const Player& player, const GameState& state, bool) override {
+			if (!state.goalScored)
+				return 0.f;
+
+			const bool scored = (player.team != RS_TEAM_FROM_Y(state.ball.pos.y));
+			if (!scored)
+				return 0.f;
+
+			const float speedKph = RLGC::Math::VelToKPH(state.ball.vel.Length());
+			return RS_CLAMP((speedKph - kMinSpeedKph) / (kMaxSpeedKph - kMinSpeedKph), 0.f, 1.f);
+		}
+	};
+
+	/**
 	 * Shared combo base for "wave dash" and "wall wavedash".
 	 * Multiplies reward from 1x (dash 1) up to 4x (dashes 5-6), drops to 0.002x
 	 * (0.01 at weight 5.0) after the cap to stop farming, and returns 0 at supersonic.
