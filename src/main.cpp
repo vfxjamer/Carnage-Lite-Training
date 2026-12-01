@@ -130,9 +130,8 @@ namespace {
 		case 2:
 			if (hasReplays) {
 				return new CombinedState({
-					{ replaySetter(), 70.f },
-					{ kickoff(), 20.f },
-					{ random(), 10.f }
+					{ replaySetter(), 50.f },
+					{ kickoff(), 50.f }
 				});
 			}
 			return new CombinedState({ { random(), 75.f }, { kickoff(), 25.f } });
@@ -486,7 +485,7 @@ int main(int argc, char* argv[]) {
 		<< " | checkpoint step: " << latestCheckpoint);
 	if (phase == 2) {
 		RG_LOG("State setter: " << (replayDataset && !replayDataset->Empty()
-			? "70% SSL replays / 20% kickoff / 10% random"
+			? "50% SSL replays / 50% kickoff"
 			: "75% random / 25% kickoff"));
 	}
 

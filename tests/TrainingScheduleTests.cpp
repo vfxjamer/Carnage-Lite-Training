@@ -34,7 +34,7 @@ int main() {
 	CHECK(phaseTwoRewards.goalWeight == 40.f);
 	CHECK(phaseTwoRewards.concedeScale == -0.8f);
 	CHECK(phaseTwoRewards.goalWeight * phaseTwoRewards.concedeScale == -32.f);
-	CHECK(phaseTwoRewards.airTouch == 20.f);
+	CHECK(phaseTwoRewards.airTouch == 50.f);
 
 	CHECK(ModeAt(0) == GameMode::OneVOne);
 	CHECK(ModeAt(kOneVOneTimesteps - 1) == GameMode::OneVOne);
