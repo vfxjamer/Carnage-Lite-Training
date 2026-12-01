@@ -514,7 +514,7 @@ int main(int argc, char* argv[]) {
 	config.actionDelay = config.tickSkip - 1;
 	config.numGames = numGames;
 	config.checkpointFolder = saveDir;
-	config.checkpointsToKeep = 8;
+	config.checkpointsToKeep = 10;
 	config.tsPerSave = Carnage::Training::kCheckpointTimesteps;
 	config.tsPerVersion = Carnage::Training::kCheckpointTimesteps;
 	config.maxOldVersions = 32;
