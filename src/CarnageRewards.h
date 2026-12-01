@@ -138,6 +138,33 @@ namespace RLGC {
 	};
 
 	/**
+	 * Penalizes wasting boost while already supersonic on both the previous and current step.
+	 * Returns -(boostSpent / 100.f), ignoring demos/respawns and the step that first reaches supersonic.
+	 */
+	class SupersonicBoostWastePenalty : public Reward {
+		static constexpr float kMaxSingleStepBoostDrain = 5.f;
+
+		static bool IsAtSupersonic(const Player& player) {
+			return player.isSupersonic || player.vel.Length() >= CommonValues::SUPERSONIC_THRESHOLD;
+		}
+
+	public:
+		float GetReward(const Player& player, const GameState&, bool) override {
+			if (!player.prev || player.isDemoed || player.prev->isDemoed)
+				return 0.f;
+
+			if (!IsAtSupersonic(*player.prev) || !IsAtSupersonic(player))
+				return 0.f;
+
+			const float boostSpent = player.prev->boost - player.boost;
+			if (boostSpent <= 0.f || boostSpent > kMaxSingleStepBoostDrain)
+				return 0.f;
+
+			return -(boostSpent / 100.f);
+		}
+	};
+
+	/**
 	 * Shared combo base for "wave dash" and "wall wavedash".
 	 * Multiplies reward from 1x (dash 1) up to 4x (dashes 5-6), drops to 0.002x
 	 * (0.01 at weight 5.0) after the cap to stop farming, and returns 0 at supersonic.

@@ -475,5 +475,45 @@ int main() {
 		CHECK(zsDiff[0] > 0.f && std::abs(zsDiff[0] + zsDiff[1]) < 1e-6);
 	}
 
+	{
+		RLGC::SupersonicBoostWastePenalty wastePenalty;
+		RLGC::GameState state;
+
+		// Boosting while reaching supersonic (prev sub-supersonic -> now supersonic) is NOT penalized.
+		RLGC::Player prevSub;
+		prevSub.vel = Vec(1800.f, 0.f, 0.f);
+		prevSub.isSupersonic = false;
+		prevSub.boost = 50.f;
+
+		RLGC::Player curReached = prevSub;
+		curReached.prev = &prevSub;
+		curReached.vel = Vec(2220.f, 0.f, 0.f);
+		curReached.isSupersonic = true;
+		curReached.boost = 48.f;
+		CHECK(std::abs(wastePenalty.GetReward(curReached, state, false)) < 1e-6);
+
+		// Burning boost while already supersonic returns -(boostSpent / 100).
+		RLGC::Player curWaste = curReached;
+		curWaste.prev = &curReached;
+		curWaste.boost = 46.f;
+		CHECK(std::abs(wastePenalty.GetReward(curWaste, state, false) + 0.02f) < 1e-6);
+
+		// Coasting at supersonic without burning boost returns 0.
+		RLGC::Player curCoast = curReached;
+		curCoast.prev = &curReached;
+		curCoast.boost = 48.f;
+		CHECK(std::abs(wastePenalty.GetReward(curCoast, state, false)) < 1e-6);
+
+		// Demoed or discontinuous boost jumps (> 5 in one step) return 0.
+		RLGC::Player curDemo = curWaste;
+		curDemo.isDemoed = true;
+		CHECK(std::abs(wastePenalty.GetReward(curDemo, state, false)) < 1e-6);
+
+		RLGC::Player curJump = curReached;
+		curJump.prev = &curReached;
+		curJump.boost = 0.f;
+		CHECK(std::abs(wastePenalty.GetReward(curJump, state, false)) < 1e-6);
+	}
+
 	return 0;
 }
