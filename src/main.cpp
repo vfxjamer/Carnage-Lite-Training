@@ -80,6 +80,7 @@ namespace {
 
 		if (phase == 2) {
 			add("TouchBall", new TouchBallTickDecayReward(), earlyWeights.touchBall);
+			add("SpeedTowardBall", new SpeedTowardBallReward(), earlyWeights.speedTowardBall);
 			add("InAir", new AirReward(), earlyWeights.inAir);
 			add("BallVelocityTowardGoal", new VelocityBallToGoalReward(), earlyWeights.ballVelocityTowardGoal);
 			add("GoalAndConcede", new GoalReward(earlyWeights.concedeScale), earlyWeights.goalWeight);
@@ -87,9 +88,10 @@ namespace {
 			add("BoostPickup", new PickupBoostReward(), 5.0f);
 			add("wave dash", new WaveDashReward(), 2.5f);
 			add("wall wavedash", new WallWaveDashReward(), 5.0f);
-			add("SupersonicBurst", new SupersonicBurstTickDecayReward(), 15.0f);
+			add("SupersonicBurst", new SupersonicBurstTickDecayReward(), 20.0f);
 			add("SupersonicSpeedup", new SupersonicSpeedupReward(), 5.0f);
 			add("SupersonicBoostWaste", new SupersonicBoostWastePenalty(), 2.0f);
+			add("AirApproach", new AirApproachReward(), 2.0f);
 			add("AirTouch", new AirTouchReward(), earlyWeights.airTouch);
 			return result;
 		}
@@ -107,6 +109,7 @@ namespace {
 		add("BoostPickup", new PickupBoostReward(), 3.f);
 		add("SupersonicSpeedup", new SupersonicSpeedupReward(), 5.0f);
 		add("SupersonicBoostWaste", new SupersonicBoostWastePenalty(), 2.0f);
+		add("AirApproach", new AirApproachReward(), 1.5f);
 		add("AirTouch", new AirTouchReward(), phase3 || phase4 ? 25.f : 15.f);
 		add("DemoOrBump", new DemoBumpReward(), 10.f);
 		return result;

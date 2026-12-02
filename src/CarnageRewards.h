@@ -402,6 +402,27 @@ namespace RLGC {
 		}
 	};
 
+	/**
+	 * Dense aerial bridge: rewards velocity toward the ball while airborne
+	 * and the ball sits strictly above one ball diameter (2 * BALL_RADIUS = 185.5 uu).
+	 */
+	class AirApproachReward : public Reward {
+		static constexpr float kMinBallHeight = CommonValues::BALL_RADIUS * 2.f;
+
+	public:
+		float GetReward(const Player& player, const GameState& state, bool) override {
+			if (player.isDemoed || player.isOnGround || state.ball.pos.z <= kMinBallHeight)
+				return 0.f;
+
+			const Vec toBall = state.ball.pos - player.pos;
+			if (toBall.LengthSq() <= 1e-6f)
+				return 0.f;
+
+			const float approachSpeed = toBall.Normalized().Dot(player.vel);
+			return RS_CLAMP(approachSpeed / CommonValues::CAR_MAX_SPEED, 0.f, 1.f);
+		}
+	};
+
 	class DemoBumpReward : public Reward {
 	public:
 		float GetReward(const Player& player, const GameState&, bool) override {

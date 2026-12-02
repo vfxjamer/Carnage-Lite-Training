@@ -747,5 +747,37 @@ int main() {
 		CHECK(std::abs(speedup.GetReward(fastReach, state, false)) < 1e-6);
 	}
 
+	{
+		RLGC::AirApproachReward airApproach;
+		RLGC::GameState state;
+		state.ball.pos = Vec(0.f, 1000.f, RLGC::CommonValues::BALL_RADIUS * 2.f + 50.f);
+
+		RLGC::Player p;
+		p.pos = Vec(0.f, 0.f, 200.f);
+		p.vel = Vec(0.f, RLGC::CommonValues::CAR_MAX_SPEED * 0.5f, 0.f);
+
+		// Grounded player receives 0.
+		p.isOnGround = true;
+		CHECK(std::abs(airApproach.GetReward(p, state, false)) < 1e-6);
+
+		// Airborne player approaching ball > 1 ball diameter receives normalized approach speed.
+		p.isOnGround = false;
+		CHECK(std::abs(airApproach.GetReward(p, state, false) - (1000.f / std::sqrt(1000.f * 1000.f + (235.5f - 200.f) * (235.5f - 200.f))) * 0.5f) < 1e-3);
+
+		// Ball at or below 1 ball diameter (<= 2 * BALL_RADIUS) returns 0.
+		state.ball.pos.z = RLGC::CommonValues::BALL_RADIUS * 2.f;
+		CHECK(std::abs(airApproach.GetReward(p, state, false)) < 1e-6);
+
+		// Airborne player moving away from a high ball receives 0.
+		state.ball.pos.z = 600.f;
+		p.vel = Vec(0.f, -1000.f, 0.f);
+		CHECK(std::abs(airApproach.GetReward(p, state, false)) < 1e-6);
+
+		// Demoed player returns 0.
+		p.vel = Vec(0.f, 1000.f, 0.f);
+		p.isDemoed = true;
+		CHECK(std::abs(airApproach.GetReward(p, state, false)) < 1e-6);
+	}
+
 	return 0;
 }

@@ -28,7 +28,7 @@ int main() {
 	CHECK(phaseOneRewards.airTouch == 0.f);
 	const auto phaseTwoRewards = GetEarlyPhaseRewardWeights(2);
 	CHECK(phaseTwoRewards.touchBall == 0.25f);
-	CHECK(phaseTwoRewards.speedTowardBall == 0.f);
+	CHECK(phaseTwoRewards.speedTowardBall == 0.4f);
 	CHECK(phaseTwoRewards.faceBall == 0.f);
 	CHECK(phaseTwoRewards.inAir == 0.0001f);
 	CHECK(phaseTwoRewards.goalWeight == 40.f);
