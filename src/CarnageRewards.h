@@ -188,8 +188,9 @@ namespace RLGC {
 
 	/**
 	 * Shared combo base for "wave dash" and "wall wavedash".
-	 * Multiplies reward from 1x (dash 1) up to 4x (dashes 5-6), drops to 0.002x
-	 * (0.01 at weight 5.0) after the cap to stop farming, and returns 0 at supersonic.
+	 * Multiplies reward from 1x (dash 1) up to 4x (dashes 5-6) scaled by net speed gain
+	 * over pre-dash takeoff, drops to 0.05x with no combo credit for stationary/in-place
+	 * dashes, drops to 0.002x after dash 6, and returns 0 at supersonic.
 	 */
 	class ComboDashRewardBase : public Reward {
 	protected:
@@ -197,6 +198,9 @@ namespace RLGC {
 			int count = 0;
 			std::uint64_t lastDashTick = 0;
 			float groundTimeSinceDash = 0.f;
+			bool hasPreDashSample = false;
+			float preDashSpeed = 0.f;
+			Vec preDashPos = {};
 		};
 
 		static constexpr int kPeakCombo = 5;
@@ -204,6 +208,11 @@ namespace RLGC {
 		static constexpr float kMinMultiplier = 1.0f;
 		static constexpr float kMaxMultiplier = 4.0f;
 		static constexpr float kPostCapMultiplier = 0.002f; // 0.002 * 5.0 weight = 0.01 reward
+		static constexpr float kStationaryScale = 0.05f;
+		static constexpr float kMinMeaningfulSpeedGain = 150.f;
+		static constexpr float kPeakSpeedGain = 450.f;
+		static constexpr float kMinSpeedGainScale = 0.35f;
+		static constexpr float kMinTravelDistance = 200.f;
 		static constexpr std::uint64_t kMaxComboGapTicks = 108ULL; // 0.9s at 120Hz
 		static constexpr float kMaxGroundPauseSec = 0.40f;
 		static constexpr float kMaxFlipAgeSec = 0.30f;
@@ -230,21 +239,38 @@ namespace RLGC {
 			return RS_MIN(kMaxMultiplier, kMinMultiplier + step * static_cast<float>(comboCount - 1));
 		}
 
+		static void ClearComboChain(ComboState& combo) {
+			combo.count = 0;
+			combo.lastDashTick = 0;
+			combo.groundTimeSinceDash = 0.f;
+		}
+
+		static void RecordPreDashSample(ComboState& combo, const Player& player) {
+			if (!player.isOnGround || player.isDemoed)
+				return;
+			combo.preDashSpeed = player.vel.Length();
+			combo.preDashPos = player.pos;
+			combo.hasPreDashSample = true;
+		}
+
 	public:
 		void Reset(const GameState&) override {
 			combos.clear();
 		}
 
 		float GetReward(const Player& player, const GameState& state, bool) override {
-			if (!player.prev)
-				return 0.f;
-
 			auto& combo = combos[player.carId];
+
+			if (!player.prev) {
+				RecordPreDashSample(combo, player);
+				return 0.f;
+			}
 
 			if (player.isDemoed || player.prev->isDemoed
 				|| player.updateCounter <= player.prev->updateCounter
 				|| state.lastTickCount < combo.lastDashTick) {
 				combo = {};
+				RecordPreDashSample(combo, player);
 				return 0.f;
 			}
 
@@ -258,7 +284,7 @@ namespace RLGC {
 				const bool expiredGround = combo.groundTimeSinceDash > kMaxGroundPauseSec;
 				const bool tooSlow = player.vel.Length() < kMinChainSpeed;
 				if (expiredGap || expiredGround || tooSlow)
-					combo = {};
+					ClearComboChain(combo);
 			}
 
 			const bool isDashLanding = player.isOnGround
@@ -267,17 +293,33 @@ namespace RLGC {
 				&& player.prev->flipTime <= kMaxFlipAgeSec;
 
 			if (isDashLanding) {
-				if (AcceptsDash(player)) {
-					combo.count++;
-					combo.lastDashTick = state.lastTickCount;
-					combo.groundTimeSinceDash = 0.f;
-					return ComboMultiplier(combo.count);
+				const float landingSpeed = player.vel.Length();
+				const float refSpeed = combo.hasPreDashSample ? combo.preDashSpeed : player.prev->vel.Length();
+				const float speedGain = landingSpeed - refSpeed;
+				const float travelDist = combo.hasPreDashSample
+					? (player.pos - combo.preDashPos).Length()
+					: kMinTravelDistance;
+
+				RecordPreDashSample(combo, player);
+
+				if (!AcceptsDash(player)) {
+					ClearComboChain(combo);
+					return 0.f;
 				}
 
-				combo = {};
-				return 0.f;
+				if (speedGain < kMinMeaningfulSpeedGain || travelDist < kMinTravelDistance) {
+					ClearComboChain(combo);
+					return kStationaryScale;
+				}
+
+				combo.count++;
+				combo.lastDashTick = state.lastTickCount;
+				combo.groundTimeSinceDash = 0.f;
+				const float speedScale = RS_CLAMP(speedGain / kPeakSpeedGain, kMinSpeedGainScale, 1.f);
+				return ComboMultiplier(combo.count) * speedScale;
 			}
 
+			RecordPreDashSample(combo, player);
 			if (combo.count > 0 && player.isOnGround)
 				combo.groundTimeSinceDash += state.deltaTime;
 

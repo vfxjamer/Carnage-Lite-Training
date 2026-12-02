@@ -564,5 +564,131 @@ int main() {
 		CHECK(std::abs(goalSpeed.GetReward(blueScorer, fastGoal, false) - 1.0f) < 1e-5);
 	}
 
+	{
+		RLGC::WaveDashReward floorDash;
+		RLGC::GameState state;
+		state.deltaTime = 1.f / 15.f;
+
+		// Stationary/in-place wavedash pays tiny 0.05 fallback and does not advance combo.
+		RLGC::Player step0;
+		step0.carId = 7;
+		step0.isOnGround = true;
+		step0.pos = Vec(0.f, 0.f, 17.f);
+		step0.vel = Vec(0.f, 500.f, 0.f);
+		step0.rotMat.up = Vec(0.f, 0.f, 1.f);
+		step0.updateCounter = 1;
+		CHECK(std::abs(floorDash.GetReward(step0, state, false)) < 1e-6);
+
+		RLGC::Player airHop = step0;
+		airHop.prev = &step0;
+		airHop.isOnGround = false;
+		airHop.isFlipping = true;
+		airHop.flipTime = 0.08f;
+		airHop.pos = Vec(0.f, 20.f, 40.f);
+		airHop.updateCounter = 2;
+		state.lastTickCount = 8;
+		CHECK(std::abs(floorDash.GetReward(airHop, state, false)) < 1e-6);
+
+		RLGC::Player inPlaceLand = airHop;
+		inPlaceLand.prev = &airHop;
+		inPlaceLand.isOnGround = true;
+		inPlaceLand.isFlipping = false;
+		inPlaceLand.pos = Vec(0.f, 50.f, 17.f); // < 200 uu travel
+		inPlaceLand.vel = Vec(0.f, 520.f, 0.f); // < 150 uu/s gain
+		inPlaceLand.updateCounter = 3;
+		state.lastTickCount = 16;
+		CHECK(std::abs(floorDash.GetReward(inPlaceLand, state, false) - 0.05f) < 1e-6);
+
+		// Moderate speed gain (+225 uu/s) while traveling (>= 200 uu) starts combo at 0.50 (1.0x * 0.5).
+		RLGC::Player airDash1 = inPlaceLand;
+		airDash1.prev = &inPlaceLand;
+		airDash1.isOnGround = false;
+		airDash1.isFlipping = true;
+		airDash1.flipTime = 0.08f;
+		airDash1.updateCounter = 4;
+		state.lastTickCount = 24;
+		CHECK(std::abs(floorDash.GetReward(airDash1, state, false)) < 1e-6);
+
+		RLGC::Player modLand = airDash1;
+		modLand.prev = &airDash1;
+		modLand.isOnGround = true;
+		modLand.isFlipping = false;
+		modLand.pos = Vec(0.f, 320.f, 17.f); // 270 uu travel from 50
+		modLand.vel = Vec(0.f, 745.f, 0.f); // +225 uu/s gain over 520 -> 225/450 = 0.5
+		modLand.updateCounter = 5;
+		state.lastTickCount = 32;
+		CHECK(std::abs(floorDash.GetReward(modLand, state, false) - 0.5f) < 1e-5);
+
+		// Chained full speed gain (+480 uu/s) pays 2nd combo step (1.75x * 1.0 = 1.75).
+		RLGC::Player airDash2 = modLand;
+		airDash2.prev = &modLand;
+		airDash2.isOnGround = false;
+		airDash2.isFlipping = true;
+		airDash2.flipTime = 0.08f;
+		airDash2.updateCounter = 6;
+		state.lastTickCount = 40;
+		CHECK(std::abs(floorDash.GetReward(airDash2, state, false)) < 1e-6);
+
+		RLGC::Player fullChainLand = airDash2;
+		fullChainLand.prev = &airDash2;
+		fullChainLand.isOnGround = true;
+		fullChainLand.isFlipping = false;
+		fullChainLand.pos = Vec(0.f, 620.f, 17.f);
+		fullChainLand.vel = Vec(0.f, 1225.f, 0.f); // +480 uu/s over 745
+		fullChainLand.updateCounter = 7;
+		state.lastTickCount = 48;
+		CHECK(std::abs(floorDash.GetReward(fullChainLand, state, false) - 1.75f) < 1e-5);
+
+		// Wall wavedash behaves identically: stationary wall hop gets 0.05, speed-gaining wall dash gets 1.0.
+		RLGC::WallWaveDashReward wallDash;
+		RLGC::Player wallStart;
+		wallStart.carId = 8;
+		wallStart.isOnGround = true;
+		wallStart.pos = Vec(4096.f, 0.f, 500.f);
+		wallStart.vel = Vec(0.f, 600.f, 0.f);
+		wallStart.rotMat.up = Vec(-1.f, 0.f, 0.f);
+		wallStart.boost = 50.f;
+		wallStart.updateCounter = 1;
+		CHECK(std::abs(wallDash.GetReward(wallStart, state, false)) < 1e-6);
+
+		RLGC::Player wallAir = wallStart;
+		wallAir.prev = &wallStart;
+		wallAir.isOnGround = false;
+		wallAir.isFlipping = true;
+		wallAir.flipTime = 0.08f;
+		wallAir.updateCounter = 2;
+		state.lastTickCount = 56;
+		CHECK(std::abs(wallDash.GetReward(wallAir, state, false)) < 1e-6);
+
+		RLGC::Player wallStationary = wallAir;
+		wallStationary.prev = &wallAir;
+		wallStationary.isOnGround = true;
+		wallStationary.isFlipping = false;
+		wallStationary.pos = Vec(4096.f, 50.f, 500.f);
+		wallStationary.vel = Vec(0.f, 610.f, 0.f);
+		wallStationary.updateCounter = 3;
+		state.lastTickCount = 64;
+		CHECK(std::abs(wallDash.GetReward(wallStationary, state, false) - 0.05f) < 1e-6);
+
+		RLGC::Player wallAir2 = wallStationary;
+		wallAir2.prev = &wallStationary;
+		wallAir2.isOnGround = false;
+		wallAir2.isFlipping = true;
+		wallAir2.flipTime = 0.08f;
+		wallAir2.updateCounter = 4;
+		state.lastTickCount = 72;
+		CHECK(std::abs(wallDash.GetReward(wallAir2, state, false)) < 1e-6);
+
+		RLGC::Player wallFast = wallAir2;
+		wallFast.prev = &wallAir2;
+		wallFast.isOnGround = true;
+		wallFast.isFlipping = false;
+		wallFast.pos = Vec(4096.f, 350.f, 500.f);
+		wallFast.vel = Vec(0.f, 1080.f, 0.f);
+		wallFast.updateCounter = 5;
+		state.lastTickCount = 80;
+		CHECK(std::abs(wallDash.GetReward(wallFast, state, false) - 1.0f) < 1e-5);
+	}
+
 	return 0;
 }
