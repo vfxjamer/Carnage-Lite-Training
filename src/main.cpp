@@ -4,6 +4,7 @@
 
 #include <RLGymCPP/ObsBuilders/DefaultObsPadded.h>
 #include <RLGymCPP/Rewards/CommonRewards.h>
+#include <RLGymCPP/Rewards/ZeroSumReward.h>
 #include <RLGymCPP/StateSetters/CombinedState.h>
 #include <RLGymCPP/StateSetters/KickoffState.h>
 #include <RLGymCPP/StateSetters/RandomState.h>
@@ -55,7 +56,7 @@ namespace {
 	PhaseSettings GetPhaseSettings(int phase) {
 		switch (phase) {
 		case 1: return { 50'000, 25'000, 2e-4f, 0.99f };
-		case 2: return { 100'000, 25'000, 1e-4f, 0.993f };
+		case 2: return { 200'000, 50'000, 1e-4f, 0.995f };
 		case 3: return { 150'000, 50'000, 1e-4f, 0.995f };
 		case 4: return { 300'000, 50'000, 0.8e-4f, 0.998f };
 		case 5: return { 400'000, 50'000, 0.8e-4f, 0.998f };
@@ -66,7 +67,9 @@ namespace {
 	std::vector<WeightedReward> MakeRewards(int phase) {
 		std::vector<WeightedReward> result;
 		const auto earlyWeights = Carnage::Training::GetEarlyPhaseRewardWeights(phase);
-		auto add = [&](const char* name, Reward* reward, float weight) {
+		auto add = [&](const char* name, Reward* reward, float weight, bool zeroSum = false) {
+			if (zeroSum)
+				reward = new ZeroSumReward(reward, 0.f, 1.f);
 			result.emplace_back(new EpisodeMetricReward(name, reward, weight), weight);
 		};
 
@@ -81,19 +84,17 @@ namespace {
 		if (phase == 2) {
 			add("TouchBall", new TouchBallTickDecayReward(), earlyWeights.touchBall);
 			add("InAir", new AirReward(), earlyWeights.inAir);
-			add("BallVelocityTowardGoal", new VelocityBallToGoalReward(), earlyWeights.ballVelocityTowardGoal);
 			add("GoalAndConcede", new GoalReward(earlyWeights.concedeScale), earlyWeights.goalWeight);
 			add("GoalSpeed", new GoalSpeedReward(), 65.0f);
 			add("SaveBoost", new SaveBoostReward(0.5f), 0.15f);
-			add("BoostPickup", new PickupBoostReward(), 5.0f);
-			add("wave dash", new WaveDashReward(), 2.5f);
+			add("BoostPickup", new PickupBoostReward(), 5.0f, true);
+			add("wave dash", new WaveDashReward(), 5.0f);
 			add("wall wavedash", new WallWaveDashReward(), 5.0f);
-			add("SupersonicBurst", new SupersonicBurstTickDecayReward(), 20.0f);
-			add("SupersonicSpeedup", new SupersonicSpeedupReward(), 5.0f);
-			add("SupersonicBoostWaste", new SupersonicBoostWastePenalty(), 2.0f);
+			add("SupersonicBurst", new SupersonicBurstTickDecayReward(), 5.0f);
+			add("SupersonicBoostWaste", new SupersonicBoostWastePenalty(), 0.1f);
 			add("GroundedIdle", new GroundedIdlePenalty(), 0.02f);
 			add("AirApproach", new AirApproachReward(), 2.0f);
-			add("AirTouch", new AirTouchReward(), earlyWeights.airTouch);
+			add("AirTouch", new AirTouchReward(), earlyWeights.airTouch, true);
 			return result;
 		}
 
@@ -109,7 +110,7 @@ namespace {
 		add("SaveBoost", new SaveBoostReward(0.5f), 0.2f);
 		add("BoostPickup", new PickupBoostReward(), 3.f);
 		add("SupersonicSpeedup", new SupersonicSpeedupReward(), 5.0f);
-		add("SupersonicBoostWaste", new SupersonicBoostWastePenalty(), 2.0f);
+		add("SupersonicBoostWaste", new SupersonicBoostWastePenalty(), 0.1f);
 		add("AirApproach", new AirApproachReward(), 1.5f);
 		add("AirTouch", new AirTouchReward(), phase3 || phase4 ? 25.f : 15.f);
 		add("DemoOrBump", new DemoBumpReward(), 10.f);
@@ -549,7 +550,7 @@ int main(int argc, char* argv[]) {
 	config.ppo.batchSize = phaseSettings.timestepsPerIteration;
 	config.ppo.miniBatchSize = phaseSettings.miniBatchSize;
 	config.ppo.epochs = 2;
-	config.ppo.entropyScale = 0.01f;
+	config.ppo.entropyScale = 0.015f;
 	config.ppo.clipRange = 0.2f;
 	config.ppo.gaeGamma = phaseSettings.gamma;
 	config.ppo.gaeLambda = 0.95f;
