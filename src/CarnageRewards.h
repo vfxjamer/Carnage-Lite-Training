@@ -48,9 +48,9 @@ namespace RLGC {
 	};
 
 	/**
-	 * Rewards acceleration transitions into supersonic (2200 uu/s) in any direction.
-	 * Grants full 1.0 for 0 -> supersonic within peakTimeSeconds, decays linearly
-	 * down to minTimeFactor at maxWindowSeconds, and stops once already supersonic.
+	 * Rewards acceleration transitions into supersonic (2200 uu/s = 79.2 kph) in any direction.
+	 * Grants full 1.0 for 0 -> supersonic within peakTimeSeconds (0.5s), decays linearly
+	 * down to minTimeFactor (0.2) at maxWindowSeconds (1.3s), and stops once already supersonic.
 	 */
 	class SupersonicBurstTickDecayReward : public Reward {
 		struct SpeedSample {
@@ -61,9 +61,9 @@ namespace RLGC {
 		static constexpr float kTicksPerSecond = 120.f;
 
 		float peakTimeSeconds = 0.5f;
-		float maxWindowSeconds = 3.0f;
+		float maxWindowSeconds = 1.3f;
 		float minTimeFactor = 0.2f;
-		std::uint64_t maxWindowTicks = 360ULL;
+		std::uint64_t maxWindowTicks = 156ULL;
 
 		std::unordered_map<std::uint32_t, std::deque<SpeedSample>> speedHistory;
 		std::unordered_map<std::uint32_t, bool> wasSupersonic;
@@ -71,7 +71,7 @@ namespace RLGC {
 	public:
 		explicit SupersonicBurstTickDecayReward(
 			float peakTimeSeconds = 0.5f,
-			float maxWindowSeconds = 3.0f,
+			float maxWindowSeconds = 1.3f,
 			float minTimeFactor = 0.2f
 		) : peakTimeSeconds(peakTimeSeconds),
 			maxWindowSeconds(maxWindowSeconds),
@@ -160,8 +160,8 @@ namespace RLGC {
 	};
 
 	/**
-	 * Penalizes wasting boost while already supersonic on both the previous and current step.
-	 * Returns -(boostSpent / 100.f), ignoring demos/respawns and the step that first reaches supersonic.
+	 * Ground-only penalty (-1.0 raw -> -0.1 at weight 0.1) for spending boost while
+	 * already supersonic (>= 2200 uu/s = 79.2 kph) on both the previous and current step.
 	 */
 	class SupersonicBoostWastePenalty : public Reward {
 		static constexpr float kMaxSingleStepBoostDrain = 5.f;
@@ -172,7 +172,7 @@ namespace RLGC {
 
 	public:
 		float GetReward(const Player& player, const GameState&, bool) override {
-			if (!player.prev || player.isDemoed || player.prev->isDemoed)
+			if (!player.prev || player.isDemoed || player.prev->isDemoed || !player.isOnGround)
 				return 0.f;
 
 			if (!IsAtSupersonic(*player.prev) || !IsAtSupersonic(player))
@@ -182,7 +182,7 @@ namespace RLGC {
 			if (boostSpent <= 0.f || boostSpent > kMaxSingleStepBoostDrain)
 				return 0.f;
 
-			return -(boostSpent / 100.f);
+			return -1.f;
 		}
 	};
 
@@ -209,10 +209,11 @@ namespace RLGC {
 	};
 
 	/**
-	 * Shared combo base for "wave dash" and "wall wavedash".
+	 * Shared combo base for "wave dash" (flat floor) and "wall wavedash" (curves & walls).
 	 * Multiplies reward from 1x (dash 1) up to 4x (dashes 5-6) scaled by net speed gain
-	 * over pre-dash takeoff, drops to 0.05x with no combo credit for stationary/in-place
-	 * dashes, drops to 0.002x after dash 6, and returns 0 at supersonic.
+	 * over pre-dash takeoff, pays dashes that cross supersonic on landing before clearing
+	 * the combo, detects same-step low wavedashes at tickSkip = 8, drops to 0.05x for
+	 * stationary dashes, and drops to 0.002x after dash 6.
 	 */
 	class ComboDashRewardBase : public Reward {
 	protected:
@@ -229,9 +230,10 @@ namespace RLGC {
 		static constexpr int kMaxRewardedCombo = 6;
 		static constexpr float kMinMultiplier = 1.0f;
 		static constexpr float kMaxMultiplier = 4.0f;
-		static constexpr float kPostCapMultiplier = 0.002f; // 0.002 * 5.0 weight = 0.01 reward
+		static constexpr float kPostCapMultiplier = 0.002f;
 		static constexpr float kStationaryScale = 0.05f;
 		static constexpr float kMinMeaningfulSpeedGain = 150.f;
+		static constexpr float kSameStepMinFlipGain = 250.f;
 		static constexpr float kPeakSpeedGain = 450.f;
 		static constexpr float kMinSpeedGainScale = 0.35f;
 		static constexpr float kMinTravelDistance = 200.f;
@@ -239,16 +241,23 @@ namespace RLGC {
 		static constexpr float kMaxGroundPauseSec = 0.40f;
 		static constexpr float kMaxFlipAgeSec = 0.30f;
 		static constexpr float kMinChainSpeed = 300.f;
-		static constexpr float kFloorNormalZMin = 0.65f;
+		static constexpr float kFlatFloorNormalZMin = 0.96f;
+		static constexpr float kFlatFloorMaxZ = 45.f;
+		static constexpr float kWallMinZ = 25.f;
+		static constexpr float kWallOrCurveNormalZMin = -0.65f;
 
 		std::unordered_map<std::uint32_t, ComboState> combos;
 
 		virtual bool AcceptsDash(const Player& player) const = 0;
 
-		static bool IsSupersonic(const Player& player) {
-			return player.isSupersonic
-				|| (player.prev && player.prev->isSupersonic)
-				|| player.vel.Length() >= CommonValues::SUPERSONIC_THRESHOLD;
+		static bool IsStateSupersonic(const Player& player) {
+			return player.isSupersonic || player.vel.Length() >= CommonValues::SUPERSONIC_THRESHOLD;
+		}
+
+		template <typename ControlsT>
+		static bool HasDodgeControls(const ControlsT& controls) {
+			return (controls.jump > 0)
+				&& (std::abs(controls.yaw) + std::abs(controls.pitch) + std::abs(controls.roll) >= 0.5f);
 		}
 
 		static float ComboMultiplier(int comboCount) {
@@ -296,7 +305,7 @@ namespace RLGC {
 				return 0.f;
 			}
 
-			if (IsSupersonic(player)) {
+			if (IsStateSupersonic(*player.prev)) {
 				combo = {};
 				return 0.f;
 			}
@@ -309,10 +318,17 @@ namespace RLGC {
 					ClearComboChain(combo);
 			}
 
-			const bool isDashLanding = player.isOnGround
-				&& !player.prev->isOnGround
-				&& player.prev->isFlipping
-				&& player.prev->flipTime <= kMaxFlipAgeSec;
+			const bool landedFromAir = player.isOnGround && !player.prev->isOnGround;
+			const bool crossStepFlip = player.prev->isFlipping && player.prev->flipTime <= kMaxFlipAgeSec;
+			const bool sameStepFlip = !player.prev->isFlipping
+				&& player.prev->HasFlipOrJump()
+				&& !player.eventState.bumped
+				&& !player.prev->eventState.bumped
+				&& (HasDodgeControls(player.lastControls)
+					|| HasDodgeControls(player.prevAction)
+					|| HasDodgeControls(player.prev->prevAction))
+				&& (player.vel.Length() - player.prev->vel.Length()) >= kSameStepMinFlipGain;
+			const bool isDashLanding = landedFromAir && (crossStepFlip || sameStepFlip);
 
 			if (isDashLanding) {
 				const float landingSpeed = player.vel.Length();
@@ -338,7 +354,15 @@ namespace RLGC {
 				combo.lastDashTick = state.lastTickCount;
 				combo.groundTimeSinceDash = 0.f;
 				const float speedScale = RS_CLAMP(speedGain / kPeakSpeedGain, kMinSpeedGainScale, 1.f);
-				return ComboMultiplier(combo.count) * speedScale;
+				const float reward = ComboMultiplier(combo.count) * speedScale;
+				if (IsStateSupersonic(player))
+					ClearComboChain(combo);
+				return reward;
+			}
+
+			if (IsStateSupersonic(player)) {
+				combo = {};
+				return 0.f;
 			}
 
 			RecordPreDashSample(combo, player);
@@ -349,35 +373,40 @@ namespace RLGC {
 		}
 	};
 
-	/** "wave dash": floor & lower-curve wavedash combo (1x -> 4x, then 0.01). */
+	/** "wave dash": flat-floor wavedash combo only (1x -> 4x, then 0.002x). */
 	class WaveDashReward : public ComboDashRewardBase {
 	protected:
 		bool AcceptsDash(const Player& player) const override {
-			return player.rotMat.up.z >= kFloorNormalZMin;
+			return player.rotMat.up.z >= kFlatFloorNormalZMin && player.pos.z <= kFlatFloorMaxZ;
 		}
 	};
 
-	/** "wall wavedash": boostless wall wavedash combo (1x -> 4x, then 0.01). */
+	/** "wall wavedash": boostless curve & wall wavedash combo (1x -> 4x, then 0.002x). */
 	class WallWaveDashReward : public ComboDashRewardBase {
 	protected:
 		bool AcceptsDash(const Player& player) const override {
-			const bool onWall = std::abs(player.rotMat.up.z) < kFloorNormalZMin
-				&& player.pos.z > 120.f
+			const bool onCurveOrWall = player.rotMat.up.z < kFlatFloorNormalZMin
+				&& player.rotMat.up.z >= kWallOrCurveNormalZMin
+				&& player.pos.z > kWallMinZ
 				&& player.pos.z < CommonValues::CEILING_Z - 150.f;
 			const bool usedBoost =
 				(player.boost > 0.f && (player.timeSpentBoosting > 0.f || player.lastControls.boost))
 				|| (player.prev->boost > 0.f && (player.prev->timeSpentBoosting > 0.f || player.prev->lastControls.boost));
 
-			return onWall && !usedBoost;
+			return onCurveOrWall && !usedBoost;
 		}
 	};
 
 	/**
 	 * Rewards mid-air ball touches scaled by airtime and ball height, paying
-	 * full value on the first air touch of an episode and 10% thereafter.
+	 * full value on the first qualifying air touch of an episode and 10% thereafter.
+	 * Low hops below kMinBaseReward pay 0 and do not consume the first-touch bonus.
 	 */
 	class AirTouchReward : public Reward {
 		static constexpr float kSubsequentTouchScale = 0.1f;
+		static constexpr float kFullAirTime = 1.0f;
+		static constexpr float kFullBallHeight = 1000.f;
+		static constexpr float kMinBaseReward = 0.2f;
 		std::unordered_map<std::uint32_t, bool> hadFirstAirTouch;
 
 	public:
@@ -389,10 +418,10 @@ namespace RLGC {
 			if (!player.ballTouchedStep || player.isOnGround)
 				return 0.f;
 
-			const float airTimeFraction = RS_CLAMP(player.airTime / 1.75f, 0.f, 1.f);
-			const float heightFraction = RS_CLAMP(state.ball.pos.z / CommonValues::CEILING_Z, 0.f, 1.f);
+			const float airTimeFraction = RS_CLAMP(player.airTime / kFullAirTime, 0.f, 1.f);
+			const float heightFraction = RS_CLAMP(state.ball.pos.z / kFullBallHeight, 0.f, 1.f);
 			const float baseReward = RS_MIN(airTimeFraction, heightFraction);
-			if (baseReward <= 0.f)
+			if (baseReward < kMinBaseReward)
 				return 0.f;
 
 			auto& touchedThisEpisode = hadFirstAirTouch[player.carId];
@@ -404,10 +433,12 @@ namespace RLGC {
 
 	/**
 	 * Dense aerial bridge: rewards velocity toward the ball while airborne
-	 * and the ball sits strictly above one ball diameter (2 * BALL_RADIUS = 185.5 uu).
+	 * and the ball sits strictly above one ball diameter (185.5 uu), starting
+	 * small (~10.5% at 2 diameters = 371 uu) and scaling to 1.0 at ceiling.
 	 */
 	class AirApproachReward : public Reward {
 		static constexpr float kMinBallHeight = CommonValues::BALL_RADIUS * 2.f;
+		static constexpr float kMaxBallHeight = CommonValues::CEILING_Z - CommonValues::BALL_RADIUS;
 
 	public:
 		float GetReward(const Player& player, const GameState& state, bool) override {
@@ -418,8 +449,17 @@ namespace RLGC {
 			if (toBall.LengthSq() <= 1e-6f)
 				return 0.f;
 
-			const float approachSpeed = toBall.Normalized().Dot(player.vel);
-			return RS_CLAMP(approachSpeed / CommonValues::CAR_MAX_SPEED, 0.f, 1.f);
+			const float approachFrac = RS_CLAMP(
+				toBall.Normalized().Dot(player.vel) / CommonValues::CAR_MAX_SPEED,
+				0.f,
+				1.f
+			);
+			const float heightScale = RS_CLAMP(
+				(state.ball.pos.z - kMinBallHeight) / (kMaxBallHeight - kMinBallHeight),
+				0.f,
+				1.f
+			);
+			return approachFrac * heightScale;
 		}
 	};
 
