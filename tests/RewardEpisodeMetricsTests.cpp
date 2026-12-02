@@ -779,5 +779,31 @@ int main() {
 		CHECK(std::abs(airApproach.GetReward(p, state, false)) < 1e-6);
 	}
 
+	{
+		RLGC::GroundedIdlePenalty idlePenalty;
+		RLGC::GameState state;
+		RLGC::Player prev;
+		RLGC::Player cur;
+		cur.prev = &prev;
+		cur.isOnGround = true;
+		cur.vel = Vec(50.f, 0.f, 0.f); // < 100 uu/s parked
+		CHECK(std::abs(idlePenalty.GetReward(cur, state, false) + 1.f) < 1e-6);
+
+		// Kickoff/spawn step without prev returns 0.
+		cur.prev = nullptr;
+		CHECK(std::abs(idlePenalty.GetReward(cur, state, false)) < 1e-6);
+		cur.prev = &prev;
+
+		// Moving at >= 100 uu/s, airborne, or demoed returns 0.
+		cur.vel = Vec(120.f, 0.f, 0.f);
+		CHECK(std::abs(idlePenalty.GetReward(cur, state, false)) < 1e-6);
+		cur.vel = Vec(0.f, 0.f, 0.f);
+		cur.isOnGround = false;
+		CHECK(std::abs(idlePenalty.GetReward(cur, state, false)) < 1e-6);
+		cur.isOnGround = true;
+		cur.isDemoed = true;
+		CHECK(std::abs(idlePenalty.GetReward(cur, state, false)) < 1e-6);
+	}
+
 	return 0;
 }

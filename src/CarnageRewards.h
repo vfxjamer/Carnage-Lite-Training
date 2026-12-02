@@ -431,6 +431,21 @@ namespace RLGC {
 	};
 
 	/**
+	 * Penalizes true stationary parking on the ground/wall (< 100 uu/s) without
+	 * punishing controlled low-speed dribbles, shadow defense, or kickoff step 0.
+	 */
+	class GroundedIdlePenalty : public Reward {
+		static constexpr float kMaxIdleSpeed = 100.f;
+
+	public:
+		float GetReward(const Player& player, const GameState&, bool) override {
+			if (!player.prev || player.isDemoed || !player.isOnGround)
+				return 0.f;
+			return player.vel.Length() < kMaxIdleSpeed ? -1.f : 0.f;
+		}
+	};
+
+	/**
 	 * Opti-inspired normalized total car energy (height, speed, boost, jump/flip).
 	 * Fixes Python->C++ boost scaling ([0, 100]), bounds max energy strictly to [0, 1],
 	 * dampens wall-driving height inflation while grounded, and returns 0 when demoed.

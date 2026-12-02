@@ -80,7 +80,6 @@ namespace {
 
 		if (phase == 2) {
 			add("TouchBall", new TouchBallTickDecayReward(), earlyWeights.touchBall);
-			add("SpeedTowardBall", new SpeedTowardBallReward(), earlyWeights.speedTowardBall);
 			add("InAir", new AirReward(), earlyWeights.inAir);
 			add("BallVelocityTowardGoal", new VelocityBallToGoalReward(), earlyWeights.ballVelocityTowardGoal);
 			add("GoalAndConcede", new GoalReward(earlyWeights.concedeScale), earlyWeights.goalWeight);
@@ -92,6 +91,7 @@ namespace {
 			add("SupersonicBurst", new SupersonicBurstTickDecayReward(), 20.0f);
 			add("SupersonicSpeedup", new SupersonicSpeedupReward(), 5.0f);
 			add("SupersonicBoostWaste", new SupersonicBoostWastePenalty(), 2.0f);
+			add("GroundedIdle", new GroundedIdlePenalty(), 0.02f);
 			add("AirApproach", new AirApproachReward(), 2.0f);
 			add("AirTouch", new AirTouchReward(), earlyWeights.airTouch);
 			return result;
