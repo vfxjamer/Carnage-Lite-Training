@@ -431,17 +431,54 @@ namespace RLGC {
 	};
 
 	/**
-	 * Penalizes true stationary parking on the ground/wall (< 100 uu/s) without
-	 * punishing controlled low-speed dribbles, shadow defense, or kickoff step 0.
+	 * Penalizes true stationary parking on the ground/wall (< 100 uu/s) after
+	 * holding steady for at least 2 consecutive steps, ignoring reversing and demos.
 	 */
 	class GroundedIdlePenalty : public Reward {
 		static constexpr float kMaxIdleSpeed = 100.f;
+		static constexpr float kReverseThrottleThreshold = -0.1f;
+		static constexpr float kReverseForwardSpeedThreshold = -10.f;
+		static constexpr int kMinIdleSteps = 2;
+
+		struct IdleState {
+			int streak = 0;
+			std::uint64_t lastTick = 0;
+		};
+
+		std::unordered_map<std::uint32_t, IdleState> idleStates;
+
+		static bool IsReversing(const Player& player) {
+			const bool reverseThrottle = player.lastControls.throttle < kReverseThrottleThreshold
+				|| player.prevAction.throttle < kReverseThrottleThreshold;
+			const float forwardSpeed = player.rotMat.forward.Dot(player.vel);
+			return reverseThrottle || forwardSpeed < kReverseForwardSpeedThreshold;
+		}
 
 	public:
-		float GetReward(const Player& player, const GameState&, bool) override {
-			if (!player.prev || player.isDemoed || !player.isOnGround)
+		void Reset(const GameState&) override {
+			idleStates.clear();
+		}
+
+		float GetReward(const Player& player, const GameState& state, bool) override {
+			auto& entry = idleStates[player.carId];
+
+			if (!player.prev
+				|| player.isDemoed
+				|| player.prev->isDemoed
+				|| player.updateCounter <= player.prev->updateCounter
+				|| state.lastTickCount < entry.lastTick) {
+				entry = { 0, state.lastTickCount };
 				return 0.f;
-			return player.vel.Length() < kMaxIdleSpeed ? -1.f : 0.f;
+			}
+			entry.lastTick = state.lastTickCount;
+
+			if (!player.isOnGround || IsReversing(player) || player.vel.Length() >= kMaxIdleSpeed) {
+				entry.streak = 0;
+				return 0.f;
+			}
+
+			entry.streak++;
+			return entry.streak >= kMinIdleSteps ? -1.f : 0.f;
 		}
 	};
 

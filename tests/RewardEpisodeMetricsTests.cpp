@@ -783,25 +783,64 @@ int main() {
 		RLGC::GroundedIdlePenalty idlePenalty;
 		RLGC::GameState state;
 		RLGC::Player prev;
+		prev.updateCounter = 1;
 		RLGC::Player cur;
+		cur.carId = 21;
 		cur.prev = &prev;
 		cur.isOnGround = true;
+		cur.rotMat.forward = Vec(1.f, 0.f, 0.f);
 		cur.vel = Vec(50.f, 0.f, 0.f); // < 100 uu/s parked
-		CHECK(std::abs(idlePenalty.GetReward(cur, state, false) + 1.f) < 1e-6);
 
 		// Kickoff/spawn step without prev returns 0.
 		cur.prev = nullptr;
 		CHECK(std::abs(idlePenalty.GetReward(cur, state, false)) < 1e-6);
+
+		// Steady for 1 step does not trigger yet; firing begins on 2nd consecutive idle step.
 		cur.prev = &prev;
+		cur.updateCounter = 2;
+		state.lastTickCount = 8;
+		CHECK(std::abs(idlePenalty.GetReward(cur, state, false)) < 1e-6);
+
+		cur.updateCounter = 3;
+		state.lastTickCount = 16;
+		CHECK(std::abs(idlePenalty.GetReward(cur, state, false) + 1.f) < 1e-6);
+
+		// Reversing (negative throttle or negative forward velocity) returns 0 and resets streak.
+		cur.lastControls.throttle = -1.f;
+		cur.vel = Vec(0.f, 0.f, 0.f);
+		cur.updateCounter = 4;
+		state.lastTickCount = 24;
+		CHECK(std::abs(idlePenalty.GetReward(cur, state, false)) < 1e-6);
+
+		cur.lastControls.throttle = 0.f;
+		cur.vel = Vec(-50.f, 0.f, 0.f);
+		cur.updateCounter = 5;
+		state.lastTickCount = 32;
+		CHECK(std::abs(idlePenalty.GetReward(cur, state, false)) < 1e-6);
+
+		// After reversing reset, another 2 consecutive steady steps are required before firing.
+		cur.vel = Vec(20.f, 0.f, 0.f);
+		cur.updateCounter = 6;
+		state.lastTickCount = 40;
+		CHECK(std::abs(idlePenalty.GetReward(cur, state, false)) < 1e-6);
+		cur.updateCounter = 7;
+		state.lastTickCount = 48;
+		CHECK(std::abs(idlePenalty.GetReward(cur, state, false) + 1.f) < 1e-6);
 
 		// Moving at >= 100 uu/s, airborne, or demoed returns 0.
 		cur.vel = Vec(120.f, 0.f, 0.f);
+		cur.updateCounter = 8;
+		state.lastTickCount = 56;
 		CHECK(std::abs(idlePenalty.GetReward(cur, state, false)) < 1e-6);
 		cur.vel = Vec(0.f, 0.f, 0.f);
 		cur.isOnGround = false;
+		cur.updateCounter = 9;
+		state.lastTickCount = 64;
 		CHECK(std::abs(idlePenalty.GetReward(cur, state, false)) < 1e-6);
 		cur.isOnGround = true;
 		cur.isDemoed = true;
+		cur.updateCounter = 10;
+		state.lastTickCount = 72;
 		CHECK(std::abs(idlePenalty.GetReward(cur, state, false)) < 1e-6);
 	}
 
