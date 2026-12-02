@@ -88,6 +88,7 @@ namespace {
 			add("wave dash", new WaveDashReward(), 2.5f);
 			add("wall wavedash", new WallWaveDashReward(), 5.0f);
 			add("SupersonicBurst", new SupersonicBurstTickDecayReward(), 15.0f);
+			add("SupersonicSpeedup", new SupersonicSpeedupReward(), 5.0f);
 			add("SupersonicBoostWaste", new SupersonicBoostWastePenalty(), 2.0f);
 			add("AirTouch", new AirTouchReward(), earlyWeights.airTouch);
 			return result;
@@ -104,6 +105,7 @@ namespace {
 		add("GoalSpeed", new GoalSpeedReward(), 10.0f);
 		add("SaveBoost", new SaveBoostReward(0.5f), 0.2f);
 		add("BoostPickup", new PickupBoostReward(), 3.f);
+		add("SupersonicSpeedup", new SupersonicSpeedupReward(), 5.0f);
 		add("SupersonicBoostWaste", new SupersonicBoostWastePenalty(), 2.0f);
 		add("AirTouch", new AirTouchReward(), phase3 || phase4 ? 25.f : 15.f);
 		add("DemoOrBump", new DemoBumpReward(), 10.f);

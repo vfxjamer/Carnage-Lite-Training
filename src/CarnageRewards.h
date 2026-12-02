@@ -48,9 +48,9 @@ namespace RLGC {
 	};
 
 	/**
-	 * Rewards rapid acceleration bursts into supersonic (2200 uu/s) in any direction.
-	 * Grants full 1.0 for 0 -> supersonic within 0.5s, decays up to 3.0s
-	 * and by starting speed, and stops once already supersonic.
+	 * Rewards acceleration transitions into supersonic (2200 uu/s) in any direction.
+	 * Grants full 1.0 for 0 -> supersonic within peakTimeSeconds, decays linearly
+	 * down to minTimeFactor at maxWindowSeconds, and stops once already supersonic.
 	 */
 	class SupersonicBurstTickDecayReward : public Reward {
 		struct SpeedSample {
@@ -58,16 +58,26 @@ namespace RLGC {
 			float speed = 0.f;
 		};
 
-		static constexpr float kPeakTimeSeconds = 0.5f;
-		static constexpr float kMaxWindowSeconds = 3.0f;
-		static constexpr float kMinTimeFactor = 0.2f;
 		static constexpr float kTicksPerSecond = 120.f;
-		static constexpr std::uint64_t kMaxWindowTicks = 360ULL;
+
+		float peakTimeSeconds = 0.5f;
+		float maxWindowSeconds = 3.0f;
+		float minTimeFactor = 0.2f;
+		std::uint64_t maxWindowTicks = 360ULL;
 
 		std::unordered_map<std::uint32_t, std::deque<SpeedSample>> speedHistory;
 		std::unordered_map<std::uint32_t, bool> wasSupersonic;
 
 	public:
+		explicit SupersonicBurstTickDecayReward(
+			float peakTimeSeconds = 0.5f,
+			float maxWindowSeconds = 3.0f,
+			float minTimeFactor = 0.2f
+		) : peakTimeSeconds(peakTimeSeconds),
+			maxWindowSeconds(maxWindowSeconds),
+			minTimeFactor(minTimeFactor),
+			maxWindowTicks(static_cast<std::uint64_t>(std::lround(maxWindowSeconds * kTicksPerSecond))) {}
+
 		void Reset(const GameState&) override {
 			speedHistory.clear();
 			wasSupersonic.clear();
@@ -94,11 +104,12 @@ namespace RLGC {
 			}
 			wasSupersonic[player.carId] = nowSupersonic;
 
-			while (!history.empty() && tick - history.front().tick > kMaxWindowTicks)
+			while (!history.empty() && tick - history.front().tick > maxWindowTicks)
 				history.pop_front();
 
 			float reward = 0.f;
 			if (nowSupersonic && !prevSupersonic) {
+				const float decaySpan = RS_MAX(maxWindowSeconds - peakTimeSeconds, 1e-4f);
 				for (const auto& sample : history) {
 					const float elapsedSec = static_cast<float>(tick - sample.tick) / kTicksPerSecond;
 					const float gain = RS_CLAMP(
@@ -107,12 +118,11 @@ namespace RLGC {
 						1.f
 					);
 					float timeFactor = 0.f;
-					if (elapsedSec <= kPeakTimeSeconds) {
+					if (elapsedSec <= peakTimeSeconds) {
 						timeFactor = 1.f;
-					} else if (elapsedSec <= kMaxWindowSeconds) {
-						const float decaySpan = kMaxWindowSeconds - kPeakTimeSeconds;
+					} else if (elapsedSec <= maxWindowSeconds) {
 						timeFactor = RS_CLAMP(
-							1.f - (1.f - kMinTimeFactor) * ((elapsedSec - kPeakTimeSeconds) / decaySpan),
+							1.f - (1.f - minTimeFactor) * ((elapsedSec - peakTimeSeconds) / decaySpan),
 							0.f,
 							1.f
 						);
@@ -124,6 +134,18 @@ namespace RLGC {
 			history.push_back({ tick, curSpeed });
 			return reward;
 		}
+	};
+
+	/**
+	 * Linear 0 -> 2200 uu/s speedup reward: 1.0 (5.0 at weight 5.0) at <= 0.5s,
+	 * linearly decaying down to 0.0 over 30.0s.
+	 */
+	class SupersonicSpeedupReward : public SupersonicBurstTickDecayReward {
+	public:
+		explicit SupersonicSpeedupReward(
+			float peakTimeSeconds = 0.5f,
+			float maxWindowSeconds = 30.0f
+		) : SupersonicBurstTickDecayReward(peakTimeSeconds, maxWindowSeconds, 0.f) {}
 	};
 
 	/** Awards a wavedash landing only while the player is below supersonic. */

@@ -690,5 +690,62 @@ int main() {
 		CHECK(std::abs(wallDash.GetReward(wallFast, state, false) - 1.0f) < 1e-5);
 	}
 
+	{
+		RLGC::SupersonicSpeedupReward speedup;
+		RLGC::EpisodeMetricReward speedupWeighted(
+			"SupersonicSpeedup",
+			new RLGC::SupersonicSpeedupReward(),
+			5.0f
+		);
+		RLGC::GameState state;
+
+		// 0 -> 2200 uu/s in 0.5s (60 ticks) pays full 1.0 (5.0 at weight 5.0).
+		RLGC::Player zeroStart;
+		zeroStart.carId = 11;
+		zeroStart.vel = Vec(0.f, 0.f, 0.f);
+		state.lastTickCount = 0;
+		state.players = { zeroStart };
+		CHECK(std::abs(speedup.GetReward(zeroStart, state, false)) < 1e-6);
+		speedupWeighted.GetAllRewards(state, false);
+
+		RLGC::Player fastReach = zeroStart;
+		fastReach.vel = Vec(2200.f, 0.f, 0.f);
+		fastReach.isSupersonic = true;
+		state.lastTickCount = 60;
+		state.players = { fastReach };
+		CHECK(std::abs(speedup.GetReward(fastReach, state, false) - 1.0f) < 1e-5);
+		const auto fastOut = speedupWeighted.GetAllRewards(state, false);
+		CHECK(std::abs(fastOut[0] * 5.0f - 5.0f) < 1e-4);
+
+		// 0 -> 2200 uu/s at midpoint 15.25s (1830 ticks) linearly decays to 0.5 (2.5 at weight 5.0).
+		speedup.Reset(state);
+		speedupWeighted.Reset(state);
+		state.lastTickCount = 0;
+		state.players = { zeroStart };
+		CHECK(std::abs(speedup.GetReward(zeroStart, state, false)) < 1e-6);
+		speedupWeighted.GetAllRewards(state, false);
+
+		state.lastTickCount = 1830; // 15.25s
+		state.players = { fastReach };
+		CHECK(std::abs(speedup.GetReward(fastReach, state, false) - 0.5f) < 1e-5);
+		const auto midOut = speedupWeighted.GetAllRewards(state, false);
+		CHECK(std::abs(midOut[0] * 5.0f - 2.5f) < 1e-4);
+
+		// 0 -> 2200 uu/s at 20.0s (2400 ticks) gives ~0.3390 (1.695 at weight 5.0).
+		speedup.Reset(state);
+		state.lastTickCount = 0;
+		CHECK(std::abs(speedup.GetReward(zeroStart, state, false)) < 1e-6);
+		state.lastTickCount = 2400; // 20.0s
+		const float twentySecExpected = 1.f - ((20.f - 0.5f) / (30.f - 0.5f));
+		CHECK(std::abs(speedup.GetReward(fastReach, state, false) - twentySecExpected) < 1e-5);
+
+		// Beyond 30.0s window (31.0s = 3720 ticks) drops to 0.0.
+		speedup.Reset(state);
+		state.lastTickCount = 0;
+		CHECK(std::abs(speedup.GetReward(zeroStart, state, false)) < 1e-6);
+		state.lastTickCount = 3720;
+		CHECK(std::abs(speedup.GetReward(fastReach, state, false)) < 1e-6);
+	}
+
 	return 0;
 }
