@@ -27,10 +27,10 @@ int main() {
 	CHECK(phaseOneRewards.goalWeight == 0.f);
 	CHECK(phaseOneRewards.airTouch == 0.f);
 	const auto phaseTwoRewards = GetEarlyPhaseRewardWeights(2);
-	CHECK(phaseTwoRewards.touchBall == 0.25f);
+	CHECK(phaseTwoRewards.touchBall == 1.f);
 	CHECK(phaseTwoRewards.speedTowardBall == 0.f);
 	CHECK(phaseTwoRewards.faceBall == 0.f);
-	CHECK(phaseTwoRewards.inAir == 0.0001f);
+	CHECK(phaseTwoRewards.inAir == 0.001f);
 	CHECK(phaseTwoRewards.goalWeight == 40.f);
 	CHECK(phaseTwoRewards.concedeScale == -0.8f);
 	CHECK(phaseTwoRewards.goalWeight * phaseTwoRewards.concedeScale == -32.f);
