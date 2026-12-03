@@ -67,9 +67,9 @@ namespace {
 	std::vector<WeightedReward> MakeRewards(int phase) {
 		std::vector<WeightedReward> result;
 		const auto earlyWeights = Carnage::Training::GetEarlyPhaseRewardWeights(phase);
-		auto add = [&](const char* name, Reward* reward, float weight, bool zeroSum = false) {
-			if (zeroSum)
-				reward = new ZeroSumReward(reward, 0.f, 1.f);
+		auto add = [&](const char* name, Reward* reward, float weight, float opponentScale = 0.f) {
+			if (opponentScale > 0.f)
+				reward = new ZeroSumReward(reward, 0.f, opponentScale);
 			result.emplace_back(new EpisodeMetricReward(name, reward, weight), weight);
 		};
 
@@ -87,14 +87,16 @@ namespace {
 			add("GoalAndConcede", new GoalReward(earlyWeights.concedeScale), earlyWeights.goalWeight);
 			add("GoalSpeed", new GoalSpeedReward(), 65.0f);
 			add("SaveBoost", new SaveBoostReward(0.5f), 0.15f);
-			add("BoostPickup", new PickupBoostReward(), 5.0f, true);
+			add("BoostPickup", new PickupBoostReward(), 5.0f, 1.0f);
 			add("wave dash", new WaveDashReward(), 5.0f);
-			add("wall wavedash", new WallWaveDashReward(), 5.0f);
+			add("wall wavedash", new WallWaveDashReward(), 10.0f);
 			add("SupersonicBurst", new SupersonicBurstTickDecayReward(), 5.0f);
 			add("SupersonicBoostWaste", new SupersonicBoostWastePenalty(), 0.1f);
 			add("GroundedIdle", new GroundedIdlePenalty(), 0.02f);
 			add("AirApproach", new AirApproachReward(), 2.0f);
-			add("AirTouch", new AirTouchReward(), earlyWeights.airTouch, true);
+			add("WallAirDribbleSetup", new WallAirDribbleSetupReward(), 12.0f);
+			add("AirDribbleChase", new AirDribbleChaseReward(), 2.0f);
+			add("AirTouch", new AirTouchReward(), earlyWeights.airTouch, 0.8f);
 			return result;
 		}
 

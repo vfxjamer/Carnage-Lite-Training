@@ -399,11 +399,11 @@ namespace RLGC {
 
 	/**
 	 * Rewards mid-air ball touches scaled by airtime and ball height, paying
-	 * full value on the first qualifying air touch of an episode and 10% thereafter.
+	 * full value on the first qualifying air touch of an episode and 25% thereafter.
 	 * Low hops below kMinBaseReward pay 0 and do not consume the first-touch bonus.
 	 */
 	class AirTouchReward : public Reward {
-		static constexpr float kSubsequentTouchScale = 0.1f;
+		static constexpr float kSubsequentTouchScale = 0.25f;
 		static constexpr float kFullAirTime = 1.0f;
 		static constexpr float kFullBallHeight = 1000.f;
 		static constexpr float kMinBaseReward = 0.2f;
@@ -433,11 +433,11 @@ namespace RLGC {
 
 	/**
 	 * Dense aerial bridge: rewards velocity toward the ball while airborne
-	 * and the ball sits strictly above one ball diameter (185.5 uu), starting
-	 * small (~10.5% at 2 diameters = 371 uu) and scaling to 1.0 at ceiling.
+	 * and the ball sits strictly above full goal height (GOAL_HEIGHT = 642.775 uu),
+	 * scaling linearly from 0 at GOAL_HEIGHT to 1.0 at ceiling.
 	 */
 	class AirApproachReward : public Reward {
-		static constexpr float kMinBallHeight = CommonValues::BALL_RADIUS * 2.f;
+		static constexpr float kMinBallHeight = CommonValues::GOAL_HEIGHT;
 		static constexpr float kMaxBallHeight = CommonValues::CEILING_Z - CommonValues::BALL_RADIUS;
 
 	public:
@@ -460,6 +460,277 @@ namespace RLGC {
 				1.f
 			);
 			return approachFrac * heightScale;
+		}
+	};
+
+	namespace detail {
+		struct WallPopCandidate {
+			Vec inwardNormal = Vec(0.f, 0.f, 0.f);
+			bool hasInwardNormal = false;
+		};
+
+		inline bool IsOnWallPopSurface(const Player& player, float minZ, float maxZ) {
+			return player.isOnGround
+				&& player.rotMat.up.z < 0.65f
+				&& player.rotMat.up.z >= -0.65f
+				&& player.pos.z >= minZ
+				&& player.pos.z <= maxZ;
+		}
+
+		inline float EvaluateWallPopSetup(
+			const Player& player,
+			const GameState& state,
+			const Vec& inwardNormal,
+			float minZ,
+			float maxZ,
+			float minInwardSpeed,
+			float peakInwardSpeed
+		) {
+			if (state.ball.pos.z < minZ || state.ball.pos.z > maxZ || state.ball.vel.z < -100.f)
+				return 0.f;
+
+			const float inwardSpeed = state.ball.vel.Dot(inwardNormal);
+			if (inwardSpeed < minInwardSpeed)
+				return 0.f;
+
+			const Vec oppGoalPos = (player.team == Team::BLUE)
+				? CommonValues::ORANGE_GOAL_CENTER
+				: CommonValues::BLUE_GOAL_CENTER;
+			const Vec toOppGoal = oppGoalPos - state.ball.pos;
+			if (toOppGoal.LengthSq() > 1e-4f && state.ball.vel.Dot(toOppGoal.Normalized()) < -150.f)
+				return 0.f;
+
+			const float inwardFrac = RS_CLAMP(
+				(inwardSpeed - minInwardSpeed) / (peakInwardSpeed - minInwardSpeed),
+				0.f,
+				1.f
+			);
+			const float upwardScale = RS_CLAMP((state.ball.vel.z + 100.f) / 600.f, 0.25f, 1.f);
+			const float ballSpeed = state.ball.vel.Length();
+			const float controlScale = ballSpeed <= 1400.f
+				? 1.f
+				: RS_CLAMP(1.f - ((ballSpeed - 1400.f) / 1400.f) * 0.65f, 0.35f, 1.f);
+
+			return inwardFrac * upwardScale * controlScale;
+		}
+	}
+
+	/**
+	 * Rewards wall-to-air-dribble setups: triggers when a car on (or within 0.75s of)
+	 * a wall pops the ball inward into midfield with controlled upward/forward speed.
+	 * Uses a 3.0s per-car cooldown to prevent wall-tap farming.
+	 */
+	class WallAirDribbleSetupReward : public Reward {
+		static constexpr float kMinWallZ = 250.f;
+		static constexpr float kMaxWallZ = CommonValues::CEILING_Z - 150.f;
+		static constexpr std::uint64_t kMaxWallGapTicks = 90ULL;
+		static constexpr std::uint64_t kCooldownTicks = 360ULL;
+		static constexpr float kMinInwardSpeed = 200.f;
+		static constexpr float kPeakInwardSpeed = 900.f;
+
+		struct WallTrack {
+			Vec inwardNormal = Vec(0.f, 0.f, 0.f);
+			std::uint64_t lastWallTick = 0;
+			std::uint64_t lastRewardTick = 0;
+			bool hasWallSample = false;
+			bool hasRewarded = false;
+		};
+
+		std::unordered_map<std::uint32_t, WallTrack> tracks;
+
+	public:
+		void Reset(const GameState&) override {
+			tracks.clear();
+		}
+
+		float GetReward(const Player& player, const GameState& state, bool) override {
+			auto& track = tracks[player.carId];
+
+			if (state.lastTickCount < track.lastWallTick
+				|| (track.hasRewarded && state.lastTickCount < track.lastRewardTick)) {
+				track = {};
+			}
+
+			if (player.isDemoed) {
+				track.hasWallSample = false;
+				return 0.f;
+			}
+
+			if (detail::IsOnWallPopSurface(player, kMinWallZ, kMaxWallZ)) {
+				const Vec horizNormal(player.rotMat.up.x, player.rotMat.up.y, 0.f);
+				if (horizNormal.LengthSq() > 1e-4f) {
+					track.inwardNormal = horizNormal.Normalized();
+					track.lastWallTick = state.lastTickCount;
+					track.hasWallSample = true;
+				}
+			}
+
+			if (!player.ballTouchedStep || !track.hasWallSample)
+				return 0.f;
+
+			if ((state.lastTickCount - track.lastWallTick) > kMaxWallGapTicks)
+				return 0.f;
+
+			if (track.hasRewarded && (state.lastTickCount - track.lastRewardTick) < kCooldownTicks)
+				return 0.f;
+
+			const float reward = detail::EvaluateWallPopSetup(
+				player,
+				state,
+				track.inwardNormal,
+				kMinWallZ,
+				kMaxWallZ,
+				kMinInwardSpeed,
+				kPeakInwardSpeed
+			);
+			if (reward <= 0.f)
+				return 0.f;
+
+			track.hasRewarded = true;
+			track.lastRewardTick = state.lastTickCount;
+			return reward;
+		}
+	};
+
+	/**
+	 * Dense airborne follow-up after a wall pop: rewards closing the distance
+	 * between car and ball (max when glued <= 220 uu) and penalizes widening distance
+	 * for up to 2.5s while airborne, cancelling on ground landing or opponent touch.
+	 */
+	class AirDribbleChaseReward : public Reward {
+		static constexpr float kMinWallZ = 250.f;
+		static constexpr float kMaxWallZ = CommonValues::CEILING_Z - 150.f;
+		static constexpr float kMinBallFloorZ = 200.f;
+		static constexpr std::uint64_t kMaxWallGapTicks = 90ULL;
+		static constexpr std::uint64_t kChaseWindowTicks = 300ULL;
+		static constexpr float kMinInwardSpeed = 200.f;
+		static constexpr float kPeakInwardSpeed = 900.f;
+		static constexpr float kCloseCarryDist = 220.f;
+		static constexpr float kClosenessFalloffDist = 1500.f;
+
+		struct ChaseState {
+			Vec inwardNormal = Vec(0.f, 0.f, 0.f);
+			std::uint64_t lastWallTick = 0;
+			std::uint64_t popTick = 0;
+			std::uint64_t lastTick = 0;
+			float prevDist = 0.f;
+			bool hasWallSample = false;
+			bool chaseActive = false;
+			bool hasPrevDist = false;
+			bool leftSurface = false;
+		};
+
+		std::unordered_map<std::uint32_t, ChaseState> chases;
+
+		static bool OpponentTouchedBall(const Player& player, const GameState& state) {
+			for (const auto& other : state.players) {
+				if (other.carId != player.carId && other.team != player.team && other.ballTouchedStep)
+					return true;
+			}
+			return false;
+		}
+
+	public:
+		void Reset(const GameState&) override {
+			chases.clear();
+		}
+
+		float GetReward(const Player& player, const GameState& state, bool) override {
+			auto& entry = chases[player.carId];
+
+			if (state.lastTickCount < entry.lastTick || state.lastTickCount < entry.lastWallTick)
+				entry = {};
+			entry.lastTick = state.lastTickCount;
+
+			if (player.isDemoed) {
+				entry.hasWallSample = false;
+				entry.chaseActive = false;
+				entry.hasPrevDist = false;
+				return 0.f;
+			}
+
+			if (detail::IsOnWallPopSurface(player, kMinWallZ, kMaxWallZ)) {
+				const Vec horizNormal(player.rotMat.up.x, player.rotMat.up.y, 0.f);
+				if (horizNormal.LengthSq() > 1e-4f) {
+					entry.inwardNormal = horizNormal.Normalized();
+					entry.lastWallTick = state.lastTickCount;
+					entry.hasWallSample = true;
+				}
+			}
+
+			const float distNow = (state.ball.pos - player.pos).Length();
+
+			if (player.ballTouchedStep
+				&& entry.hasWallSample
+				&& (state.lastTickCount - entry.lastWallTick) <= kMaxWallGapTicks) {
+				const float setupScore = detail::EvaluateWallPopSetup(
+					player,
+					state,
+					entry.inwardNormal,
+					kMinWallZ,
+					kMaxWallZ,
+					kMinInwardSpeed,
+					kPeakInwardSpeed
+				);
+				if (setupScore > 0.f) {
+					entry.chaseActive = true;
+					entry.popTick = state.lastTickCount;
+					entry.prevDist = distNow;
+					entry.hasPrevDist = true;
+					entry.leftSurface = !player.isOnGround;
+					return 0.f;
+				}
+			}
+
+			if (!entry.chaseActive)
+				return 0.f;
+
+			if ((state.lastTickCount - entry.popTick) > kChaseWindowTicks
+				|| state.ball.pos.z < kMinBallFloorZ
+				|| OpponentTouchedBall(player, state)) {
+				entry.chaseActive = false;
+				entry.hasPrevDist = false;
+				return 0.f;
+			}
+
+			if (!player.isOnGround)
+				entry.leftSurface = true;
+			else if (entry.leftSurface && player.rotMat.up.z >= 0.85f) {
+				entry.chaseActive = false;
+				entry.hasPrevDist = false;
+				return 0.f;
+			}
+
+			if (player.isOnGround) {
+				entry.prevDist = distNow;
+				entry.hasPrevDist = true;
+				return 0.f;
+			}
+
+			if (!entry.hasPrevDist) {
+				entry.prevDist = distNow;
+				entry.hasPrevDist = true;
+				return 0.f;
+			}
+
+			const float deltaDist = entry.prevDist - distNow;
+			entry.prevDist = distNow;
+
+			if (distNow <= kCloseCarryDist)
+				return 1.f;
+
+			const float dt = state.deltaTime > 1e-4f ? state.deltaTime : (CommonValues::TICK_TIME * 8.f);
+			const float maxStepMove = CommonValues::CAR_MAX_SPEED * dt;
+			const float rate = RS_CLAMP(deltaDist / maxStepMove, -1.f, 1.f);
+			if (deltaDist < 0.f)
+				return rate;
+
+			const float closeness = 1.f - RS_CLAMP(
+				(distNow - kCloseCarryDist) / kClosenessFalloffDist,
+				0.f,
+				1.f
+			);
+			return RS_CLAMP(0.65f * rate + 0.35f * closeness, 0.f, 1.f);
 		}
 	};
 

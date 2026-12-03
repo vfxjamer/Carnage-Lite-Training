@@ -318,17 +318,28 @@ int main() {
 		const float burstDefend = evalStep(60, Vec(-2200.f, 0.f, 0.f), &p0, p1);
 		CHECK(std::abs(burstDefend - 1.0f) < 1e-5);
 
-		// 3. Standstill (0) -> supersonic in 2.0s (240 ticks): lower than 0.5s payout.
+		// 3. Standstill (0) -> supersonic in 1.0s (120 ticks): 0.5 payout inside 1.3s decay window.
+		burstReward.Reset(initState);
+		CHECK(std::abs(evalStep(0, Vec(0.f, 0.f, 0.f), nullptr, p0)) < 1e-6);
+		const float burstOneSec = evalStep(120, Vec(2200.f, 0.f, 0.f), &p0, p1);
+		CHECK(burstOneSec > 0.45f && burstOneSec < burstHalfSec);
+
+		// At 1.3s max window boundary (156 ticks) pays minTimeFactor (0.2); past 1.3s (240 ticks) returns 0.
+		burstReward.Reset(initState);
+		CHECK(std::abs(evalStep(0, Vec(0.f, 0.f, 0.f), nullptr, p0)) < 1e-6);
+		const float burstBoundarySec = evalStep(156, Vec(2200.f, 0.f, 0.f), &p0, p1);
+		CHECK(std::abs(burstBoundarySec - 0.2f) < 1e-5);
+
 		burstReward.Reset(initState);
 		CHECK(std::abs(evalStep(0, Vec(0.f, 0.f, 0.f), nullptr, p0)) < 1e-6);
 		const float burstTwoSec = evalStep(240, Vec(2200.f, 0.f, 0.f), &p0, p1);
-		CHECK(burstTwoSec > 0.45f && burstTwoSec < burstHalfSec);
+		CHECK(std::abs(burstTwoSec) < 1e-6);
 
-		// 4. Starting from 50 KPH (~1388.89 uu/s) -> supersonic in 2.0s: strictly lower than 0 -> supersonic in 2.0s.
+		// 4. Starting from 50 KPH (~1388.89 uu/s) -> supersonic in 1.0s: strictly lower than 0 -> supersonic in 1.0s.
 		burstReward.Reset(initState);
 		CHECK(std::abs(evalStep(0, Vec(RLGC::Math::KPHToVel(50.f), 0.f, 0.f), nullptr, p0)) < 1e-6);
-		const float midSpeedTwoSec = evalStep(240, Vec(2200.f, 0.f, 0.f), &p0, p1);
-		CHECK(midSpeedTwoSec > 0.1f && midSpeedTwoSec < burstTwoSec);
+		const float midSpeedOneSec = evalStep(120, Vec(2200.f, 0.f, 0.f), &p0, p1);
+		CHECK(midSpeedOneSec > 0.1f && midSpeedOneSec < burstOneSec);
 
 		// 5. Repeat burst after dropping speed is not blocked by cooldown or lack of ball touch.
 		burstReward.Reset(initState);
@@ -408,19 +419,23 @@ int main() {
 		airToucher.carId = 1;
 		airToucher.ballTouchedStep = true;
 		airToucher.isOnGround = false;
-		airToucher.airTime = 1.75f * 0.25f;
+		// Low hops below kMinBaseReward (0.2) return 0 and do not consume the first-touch bonus.
+		airToucher.airTime = 0.15f;
+		CHECK(std::abs(airTouch.GetReward(airToucher, midState, false)) < 1e-6);
+
+		airToucher.airTime = 0.25f;
 		CHECK(std::abs(airTouch.GetReward(airToucher, midState, false) - 0.25f) < 1e-5);
 
-		// Subsequent mid-air touches by the same car in the same episode pay 10%.
+		// Subsequent mid-air touches by the same car in the same episode pay 25%.
 		airToucher.airTime = 2.0f;
 		midState.ball.pos = Vec(0.f, 0.f, RLGC::CommonValues::CEILING_Z + 200.f);
-		CHECK(std::abs(airTouch.GetReward(airToucher, midState, false) - 0.1f) < 1e-5);
+		CHECK(std::abs(airTouch.GetReward(airToucher, midState, false) - 0.25f) < 1e-5);
 
 		// Another car still gets full payout on its own first mid-air touch.
 		RLGC::Player secondCar = airToucher;
 		secondCar.carId = 2;
 		CHECK(std::abs(airTouch.GetReward(secondCar, midState, false) - 1.0f) < 1e-5);
-		CHECK(std::abs(airTouch.GetReward(secondCar, midState, false) - 0.1f) < 1e-5);
+		CHECK(std::abs(airTouch.GetReward(secondCar, midState, false) - 0.25f) < 1e-5);
 
 		// Episode reset restores full first-touch payout.
 		airTouch.Reset(midState);
@@ -481,6 +496,7 @@ int main() {
 
 		// Boosting while reaching supersonic (prev sub-supersonic -> now supersonic) is NOT penalized.
 		RLGC::Player prevSub;
+		prevSub.isOnGround = true;
 		prevSub.vel = Vec(1800.f, 0.f, 0.f);
 		prevSub.isSupersonic = false;
 		prevSub.boost = 50.f;
@@ -492,11 +508,16 @@ int main() {
 		curReached.boost = 48.f;
 		CHECK(std::abs(wastePenalty.GetReward(curReached, state, false)) < 1e-6);
 
-		// Burning boost while already supersonic returns -(boostSpent / 100).
+		// Burning boost on the ground while already supersonic returns -1.f.
 		RLGC::Player curWaste = curReached;
 		curWaste.prev = &curReached;
 		curWaste.boost = 46.f;
-		CHECK(std::abs(wastePenalty.GetReward(curWaste, state, false) + 0.02f) < 1e-6);
+		CHECK(std::abs(wastePenalty.GetReward(curWaste, state, false) + 1.f) < 1e-6);
+
+		// Burning boost while airborne at supersonic returns 0 (ground-only).
+		RLGC::Player curAir = curWaste;
+		curAir.isOnGround = false;
+		CHECK(std::abs(wastePenalty.GetReward(curAir, state, false)) < 1e-6);
 
 		// Coasting at supersonic without burning boost returns 0.
 		RLGC::Player curCoast = curReached;
@@ -750,7 +771,7 @@ int main() {
 	{
 		RLGC::AirApproachReward airApproach;
 		RLGC::GameState state;
-		state.ball.pos = Vec(0.f, 1000.f, RLGC::CommonValues::BALL_RADIUS * 2.f + 50.f);
+		state.ball.pos = Vec(0.f, 1000.f, RLGC::CommonValues::GOAL_HEIGHT + 50.f);
 
 		RLGC::Player p;
 		p.pos = Vec(0.f, 0.f, 200.f);
@@ -760,16 +781,20 @@ int main() {
 		p.isOnGround = true;
 		CHECK(std::abs(airApproach.GetReward(p, state, false)) < 1e-6);
 
-		// Airborne player approaching ball > 1 ball diameter receives normalized approach speed.
+		// Airborne player approaching ball strictly above GOAL_HEIGHT receives approachFrac * heightScale.
 		p.isOnGround = false;
-		CHECK(std::abs(airApproach.GetReward(p, state, false) - (1000.f / std::sqrt(1000.f * 1000.f + (235.5f - 200.f) * (235.5f - 200.f))) * 0.5f) < 1e-3);
+		const float dz = state.ball.pos.z - p.pos.z;
+		const float expectedApproach = (1000.f / std::sqrt(1000.f * 1000.f + dz * dz)) * 0.5f;
+		const float expectedHeightScale = 50.f
+			/ (RLGC::CommonValues::CEILING_Z - RLGC::CommonValues::BALL_RADIUS - RLGC::CommonValues::GOAL_HEIGHT);
+		CHECK(std::abs(airApproach.GetReward(p, state, false) - expectedApproach * expectedHeightScale) < 1e-5);
 
-		// Ball at or below 1 ball diameter (<= 2 * BALL_RADIUS) returns 0.
-		state.ball.pos.z = RLGC::CommonValues::BALL_RADIUS * 2.f;
+		// Ball at or below full goal height (<= GOAL_HEIGHT) returns 0.
+		state.ball.pos.z = RLGC::CommonValues::GOAL_HEIGHT;
 		CHECK(std::abs(airApproach.GetReward(p, state, false)) < 1e-6);
 
 		// Airborne player moving away from a high ball receives 0.
-		state.ball.pos.z = 600.f;
+		state.ball.pos.z = 800.f;
 		p.vel = Vec(0.f, -1000.f, 0.f);
 		CHECK(std::abs(airApproach.GetReward(p, state, false)) < 1e-6);
 
@@ -842,6 +867,62 @@ int main() {
 		cur.updateCounter = 10;
 		state.lastTickCount = 72;
 		CHECK(std::abs(idlePenalty.GetReward(cur, state, false)) < 1e-6);
+	}
+
+	{
+		RLGC::WallAirDribbleSetupReward wallSetup;
+		RLGC::AirDribbleChaseReward airChase;
+		RLGC::GameState state;
+		state.deltaTime = 8.f / 120.f;
+
+		RLGC::Player p;
+		p.carId = 1;
+		p.team = Team::BLUE;
+		p.isOnGround = true;
+		p.pos = Vec(4050.f, 0.f, 700.f);
+		p.rotMat.up = Vec(-1.f, 0.f, 0.f);
+		state.ball.pos = Vec(3950.f, 0.f, 750.f);
+		state.ball.vel = Vec(-900.f, 200.f, 550.f);
+		state.lastTickCount = 8;
+		wallSetup.Reset(state);
+		airChase.Reset(state);
+
+		// Popping off wall inward and toward midfield pays setup bonus and arms chase.
+		p.ballTouchedStep = true;
+		const float setupReward = wallSetup.GetReward(p, state, false);
+		CHECK(setupReward > 0.9f);
+		CHECK(std::abs(airChase.GetReward(p, state, false)) < 1e-6);
+
+		// Immediate second tap within 3.0s cooldown returns 0 on setup reward.
+		state.lastTickCount = 16;
+		CHECK(std::abs(wallSetup.GetReward(p, state, false)) < 1e-6);
+
+		// Widening distance right after pop (111.8 uu -> 500 uu) gives negative penalty.
+		p.ballTouchedStep = false;
+		p.isOnGround = false;
+		p.pos = Vec(3950.f, 0.f, 750.f);
+		state.ball.pos = Vec(3450.f, 0.f, 800.f);
+		state.lastTickCount = 24;
+		CHECK(airChase.GetReward(p, state, false) < 0.f);
+
+		// Airborne chase reducing distance (500+ uu -> 240 uu) gives positive reward.
+		p.pos = Vec(3690.f, 0.f, 800.f);
+		state.lastTickCount = 32;
+		CHECK(airChase.GetReward(p, state, false) > 0.5f);
+
+		// Close air-dribble carry (<= 220 uu) gives full +1.0.
+		p.pos = Vec(3590.f, 0.f, 800.f);
+		state.lastTickCount = 40;
+		CHECK(std::abs(airChase.GetReward(p, state, false) - 1.f) < 1e-6);
+
+		// Opponent touch cancels active chase window.
+		RLGC::Player opp;
+		opp.carId = 2;
+		opp.team = Team::ORANGE;
+		opp.ballTouchedStep = true;
+		state.players = { p, opp };
+		state.lastTickCount = 48;
+		CHECK(std::abs(airChase.GetReward(p, state, false)) < 1e-6);
 	}
 
 	return 0;
