@@ -41,7 +41,7 @@ namespace Carnage::Training {
 		if (phase == 1)
 			return { 50.f, 5.f, 1.f, 0.15f, 0.f, 0.f, -0.8f, 0.f };
 		if (phase == 2)
-			return { 1.f, 0.f, 0.f, 0.001f, 0.f, 40.f, -0.8f, 20.0f };
+			return { 1.f, 0.f, 0.f, 0.01f, 0.f, 40.f, -0.8f, 20.0f };
 		return {};
 	}
 
