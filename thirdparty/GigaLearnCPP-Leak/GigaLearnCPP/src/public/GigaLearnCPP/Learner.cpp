@@ -831,8 +831,10 @@ void GGL::Learner::Start() {
 						if (isLastStep)
 							std::memcpy(pinned[g].lastObs.data_ptr<float>(), pinned[g].ptrs.obsPtr, (size_t)groupPlayers[g] * obsSize * sizeof(float));
 
-						envSet->ResetGroup(g, pinned[g].ptrs, false);
-						envSet->StepGroupFirstHalf(g, isLastStep);
+						if (!stepCallback) {
+							envSet->ResetGroup(g, pinned[g].ptrs, false);
+							envSet->StepGroupFirstHalf(g, isLastStep);
+						}
 					}
 
 					if (config.addRewardsToMetrics && (Math::RandInt(0, config.rewardSampleRandInterval) == 0)) {
@@ -882,24 +884,43 @@ void GGL::Learner::Start() {
 						);
 					}
 
-					advanceGroupCPU(0, t, isLastStep);
-
-					if (!isLastStep) {
+					auto launchGroup0NextInfer = [&](int64_t stepIdx) {
 						updateObsNormForGroup(0);
 						ppo->LaunchGroupInferAsync(
-							0, t + 1,
+							0, stepIdx + 1,
 							pinned[0].obs, pinned[0].actionMasks, pinned[0].actions,
 							experience,
 							oldVersion ? &oldVersion->models : nullptr,
 							groupOldMask[0], groupNewLocalIdx[0], 0
 						);
-					}
+					};
+
+					advanceGroupCPU(0, t, isLastStep);
+
+					if (!stepCallback && !isLastStep)
+						launchGroup0NextInfer(t);
 
 					if (hasGroup1)
 						advanceGroupCPU(1, t, isLastStep);
 
-					if (stepCallback)
+					if (stepCallback) {
 						stepCallback(this, callbackStates, report);
+
+						Timer resetTimer = {};
+						envSet->ResetGroup(0, pinned[0].ptrs, false);
+						envSet->StepGroupFirstHalf(0, isLastStep);
+						cpuStepTime += resetTimer.Elapsed();
+
+						if (!isLastStep)
+							launchGroup0NextInfer(t);
+
+						if (hasGroup1) {
+							Timer resetTimer1 = {};
+							envSet->ResetGroup(1, pinned[1].ptrs, false);
+							envSet->StepGroupFirstHalf(1, isLastStep);
+							cpuStepTime += resetTimer1.Elapsed();
+						}
+					}
 				}
 
 				// Defer envSet->Sync() to top of next iteration so StepGroupFirstHalf overlaps GAE & Learn
