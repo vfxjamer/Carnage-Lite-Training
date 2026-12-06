@@ -3595,7 +3595,11 @@ ROCKETGPU_HD void CopyCarWorldRow(T& dst, const T& src) {
         return;
     }
 #if defined(__CUDA_ARCH__)
-    memcpy(__builtin_assume_aligned(&dst, 16), __builtin_assume_aligned(&src, 16), sizeof(T));
+    unsigned char* const dst_bytes =
+        static_cast<unsigned char*>(__builtin_assume_aligned(reinterpret_cast<unsigned char*>(&dst), 16));
+    const unsigned char* const src_bytes =
+        static_cast<const unsigned char*>(__builtin_assume_aligned(reinterpret_cast<const unsigned char*>(&src), 16));
+    memcpy(dst_bytes, src_bytes, sizeof(T));
 #else
     memcpy(&dst, &src, sizeof(T));
 #endif

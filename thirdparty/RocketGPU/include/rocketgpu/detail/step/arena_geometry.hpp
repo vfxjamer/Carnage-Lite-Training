@@ -4109,8 +4109,10 @@ ROCKETGPU_HD void BulletSweepCopyStatics(BulletSweepHistory& h, const BulletSwee
         constexpr int words = static_cast<int>(end / sizeof(Words));
         static_assert(words * sizeof(Words) >= offsetof(BulletSweepHistory, sap_static_id), "tail is static ids");
 #if defined(__CUDA_ARCH__)
-        const auto* src = static_cast<const unsigned char*>(__builtin_assume_aligned(&s, 16));
-        auto* dst = static_cast<unsigned char*>(__builtin_assume_aligned(&h, 16));
+        const auto* s_bytes = reinterpret_cast<const unsigned char*>(&s);
+        auto* h_bytes = reinterpret_cast<unsigned char*>(&h);
+        const auto* src = static_cast<const unsigned char*>(__builtin_assume_aligned(s_bytes, 16));
+        auto* dst = static_cast<unsigned char*>(__builtin_assume_aligned(h_bytes, 16));
 #else
         const auto* src = reinterpret_cast<const unsigned char*>(&s);
         auto* dst = reinterpret_cast<unsigned char*>(&h);
