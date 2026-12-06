@@ -86,15 +86,19 @@ namespace {
 			add("InAir", new AirReward(), earlyWeights.inAir);
 			add("GoalAndConcede", new GoalReward(earlyWeights.concedeScale), earlyWeights.goalWeight);
 			add("GoalSpeed", new GoalSpeedReward(), 65.0f);
+			add("AirDribbleGoal", new AirDribbleGoalReward(-0.8f), 50.0f);
 			add("BoostPickup", new PickupBoostReward(), 5.0f, 1.0f);
 			add("wave dash", new WaveDashReward(), 5.0f);
 			add("wall wavedash", new WallWaveDashReward(), 10.0f);
 			add("SupersonicBurst", new SupersonicBurstTickDecayReward(), 5.0f);
 			add("SupersonicBoostWaste", new SupersonicBoostWastePenalty(), 0.1f);
 			add("GroundedIdle", new GroundedIdlePenalty(), 0.02f);
+			add("WallClimbCarry", new WallClimbCarryReward(), 1.5f);
 			add("AirApproach", new AirApproachReward(), 2.0f);
 			add("WallAirDribbleSetup", new WallAirDribbleSetupReward(), 12.0f);
-			add("AirDribbleChase", new AirDribbleChaseReward(), 2.0f);
+			add("AirDribbleChase", new AirDribbleChaseReward(), 3.0f);
+			add("FlipReset", new FlipResetReward(), 12.0f);
+			add("FlipResetStrike", new FlipResetStrikeReward(), 25.0f);
 			add("AirTouch", new AirTouchReward(), earlyWeights.airTouch, 0.8f);
 			return result;
 		}
@@ -108,10 +112,13 @@ namespace {
 		add("BallVelocityTowardGoal", new VelocityBallToGoalReward(), 1.5f);
 		add("GoalAndConcede", new GoalReward(-0.8f), 60.f);
 		add("GoalSpeed", new GoalSpeedReward(), 10.0f);
+		add("AirDribbleGoal", new AirDribbleGoalReward(-0.8f), 25.0f);
 		add("BoostPickup", new PickupBoostReward(), 3.f);
 		add("SupersonicSpeedup", new SupersonicSpeedupReward(), 5.0f);
 		add("SupersonicBoostWaste", new SupersonicBoostWastePenalty(), 0.1f);
 		add("AirApproach", new AirApproachReward(), 1.5f);
+		add("FlipReset", new FlipResetReward(), 6.0f);
+		add("FlipResetStrike", new FlipResetStrikeReward(), 15.0f);
 		add("AirTouch", new AirTouchReward(), phase3 || phase4 ? 25.f : 15.f);
 		add("DemoOrBump", new DemoBumpReward(), 10.f);
 		return result;
