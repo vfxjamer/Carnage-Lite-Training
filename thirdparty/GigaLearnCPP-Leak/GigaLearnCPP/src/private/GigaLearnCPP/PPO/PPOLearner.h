@@ -21,6 +21,8 @@ namespace GGL {
 	public:
 		ModelSet models = {};
 		ModelSet guidingPolicyModels = {};
+		std::vector<ModelSet> peerModels = {};
+		std::vector<ModelSet> peerGuidingModels = {};
 
 		PPOLearnerConfig config;
 		torch::Device device;
@@ -32,6 +34,8 @@ namespace GGL {
 			PPOLearnerConfig config, torch::Device device
 		);
 		~PPOLearner();
+		void SyncPeerModels(size_t activePeerCount);
+		void ReducePeerGradients(size_t activePeerCount);
 
 		static void MakeModels(
 			bool makeCritic,
