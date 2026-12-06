@@ -32,14 +32,14 @@ namespace GGL {
 					if (graph)
 						graph->reset();
 					graph.reset();
-					staticDeltas = {};
-					staticGaeDisc = {};
-					staticRetDisc = {};
-					staticRewards = {};
-					staticAdvOut = {};
-					staticRetOut = {};
-					gaeCarry = {};
-					retCarry = {};
+					staticDeltas = torch::Tensor();
+					staticGaeDisc = torch::Tensor();
+					staticRetDisc = torch::Tensor();
+					staticRewards = torch::Tensor();
+					staticAdvOut = torch::Tensor();
+					staticRetOut = torch::Tensor();
+					gaeCarry = torch::Tensor();
+					retCarry = torch::Tensor();
 					captured = false;
 				}
 			};
