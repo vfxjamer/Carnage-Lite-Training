@@ -4,9 +4,49 @@
 RS_NS_START
 
 struct LinearPieceCurve {
-	std::map<float, float> valueMappings;
+	static constexpr int MAX_POINTS = 8;
+	struct Point {
+		float first = 0;
+		float second = 0;
+	};
+	Point pts[MAX_POINTS] = {};
+	int count = 0;
 
-	RSAPI float GetOutput(float input, float defaultOutput = 1) const;
+	constexpr LinearPieceCurve() = default;
+	constexpr LinearPieceCurve(std::initializer_list<std::pair<float, float>> init) {
+		for (const auto& kv : init) {
+			if (count >= MAX_POINTS)
+				break;
+			int pos = count;
+			while (pos > 0 && pts[pos - 1].first > kv.first) {
+				pts[pos] = pts[pos - 1];
+				pos--;
+			}
+			pts[pos] = { kv.first, kv.second };
+			count++;
+		}
+	}
+
+	inline float GetOutput(float input, float defaultOutput = 1) const {
+		if (count <= 0)
+			return defaultOutput;
+
+		if (input <= pts[0].first)
+			return pts[0].second;
+
+		for (int i = 1; i < count; i++) {
+			if (pts[i].first > input) {
+				const Point& afterPair = pts[i];
+				const Point& beforePair = pts[i - 1];
+				float rangeBetween = afterPair.first - beforePair.first;
+				float valDiffBetween = afterPair.second - beforePair.second;
+				float linearInterpFactor = (input - beforePair.first) / rangeBetween;
+				return beforePair.second + valDiffBetween * linearInterpFactor;
+			}
+		}
+
+		return pts[count - 1].second;
+	}
 };
 
 namespace Math {

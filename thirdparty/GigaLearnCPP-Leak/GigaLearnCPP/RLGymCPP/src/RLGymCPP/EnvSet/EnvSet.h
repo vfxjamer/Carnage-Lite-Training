@@ -3,11 +3,12 @@
 #include "../BasicTypes/Action.h"
 #include "../TerminalConditions/TerminalCondition.h"
 #include "../Rewards/Reward.h"
-#include "../ObsBuilders/ObsBuilder.h"
+#include "../OBSBuilders/OBSBuilder.h"
 #include "../ActionParsers/ActionParser.h"
 #include "../StateSetters/StateSetter.h"
 #include "../ThreadPool.h"
-#include <RLGymCPP/Rewards/Reward.h>
+#include <atomic>
+#include <unordered_set>
 
 namespace RLGC {
 
@@ -19,7 +20,7 @@ namespace RLGC {
 		ActionParser* actionParser;
 		StateSetter* stateSetter;
 
-		void* userInfo; // Optional userinfo pointer if you want to track some data per-env
+		void* userInfo;
 	};
 	typedef std::function<EnvCreateResult(int index)> EnvCreateFn;
 
@@ -33,30 +34,50 @@ namespace RLGC {
 	};
 
 	struct EnvState {
-		int numPlayers;
+		int numPlayers = 0;
 		std::vector<GameState> gameStates;
 		std::vector<GameState> prevGameStates;
 		DimList2<float> obs;
 		DimList2<uint8_t> actionMasks;
 		std::vector<float> rewards;
-		std::vector<std::vector<float>> lastRewards; // Only from the first arena
+		std::vector<std::vector<float>> lastRewards;
 		std::vector<uint8_t> terminals;
 
 		std::vector<int> arenaPlayerStartIdx = {};
 
 		void Resize(std::vector<Arena*>& arenas) {
 			numPlayers = 0;
-			for (int i = 0; i < arenas.size(); i++) {
+			arenaPlayerStartIdx.clear();
+			arenaPlayerStartIdx.reserve(arenas.size());
+			for (int i = 0; i < (int)arenas.size(); i++) {
 				arenaPlayerStartIdx.push_back(numPlayers);
-				numPlayers += arenas[i]->_cars.size();
+				numPlayers += (int)arenas[i]->_cars.size();
 			}
 
 			gameStates.resize(arenas.size());
 			prevGameStates.resize(arenas.size());
 			rewards.resize(numPlayers);
 			lastRewards.resize(arenas.size());
-			terminals.resize(arenas.size());
+			terminals.resize(arenas.size(), 0);
 		}
+	};
+
+	struct EnvGroup {
+		int arenaStart = 0;
+		int arenaEnd = 0;
+		int playerStart = 0;
+		int playerEnd = 0;
+
+		int NumArenas() const { return arenaEnd - arenaStart; }
+		int NumPlayers() const { return playerEnd - playerStart; }
+	};
+
+	struct GroupStepBuffers {
+		float* obsPtr = nullptr;             // [groupPlayers, obsSize]
+		uint8_t* actionMaskPtr = nullptr;    // [groupPlayers, numActions]
+		float* rewardPtr = nullptr;          // [groupPlayers]
+		uint8_t* terminalPtr = nullptr;      // [groupPlayers]
+		const int32_t* actionPtr = nullptr;  // [groupPlayers]
 	};
 
 	struct EnvSet {
@@ -75,8 +96,9 @@ namespace RLGC {
 
 		EnvSetConfig config;
 
-		int obsSize;
-		int numActions;
+		int obsSize = 0;
+		int numActions = 0;
+		EnvGroup groups[2];
 
 		std::vector<std::vector<WeightedReward>> rewards;
 		std::vector<std::vector<TerminalCondition*>> terminalConditions;
@@ -85,6 +107,11 @@ namespace RLGC {
 		std::vector<StateSetter*> stateSetters;
 
 		EnvState state = {};
+
+		std::vector<std::vector<Action>> _arenaActionScratch;
+		std::vector<FList> _arenaRewardScratch;
+		std::vector<FList> _arenaSubRewardScratch;
+		std::vector<std::vector<class ZeroSumReward*>> _rewardZeroSumCache;
 
 		EnvSet(const EnvSetConfig& config);
 
@@ -98,14 +125,87 @@ namespace RLGC {
 				delete eventTracker;
 			for (auto& eventCallbackInfo : eventCallbackInfos)
 				delete eventCallbackInfo;
+
+			std::unordered_set<void*> freed;
+			for (ObsBuilder* b : obsBuilders) {
+				if (b && freed.insert(b).second)
+					delete b;
+			}
+			for (ActionParser* p : actionParsers) {
+				if (p && freed.insert(p).second)
+					delete p;
+			}
+			for (StateSetter* s : stateSetters) {
+				if (s && freed.insert(s).second)
+					delete s;
+			}
+			for (auto& condVec : terminalConditions) {
+				for (TerminalCondition* tc : condVec) {
+					if (tc && freed.insert(tc).second)
+						delete tc;
+				}
+			}
+			for (auto& rewVec : rewards) {
+				for (WeightedReward& wr : rewVec) {
+					if (wr.reward && freed.insert(wr.reward).second)
+						delete wr.reward;
+				}
+			}
 		}
 
-		////////////////////
-		
+		// Legacy API (used by SkillTracker / StartTransferLearn / RenderMode)
 		void StepFirstHalf(bool async);
 		void StepSecondHalf(const IList& actionIndices, bool async);
 		void Sync() { g_ThreadPool.WaitUntilDone(); }
 		void ResetArena(int index);
 		void Reset();
+
+		// Zero-allocation, 2-group pipelined & fused-barrier API
+		void WriteGroupInitialObs(int groupIdx, const GroupStepBuffers& bufs);
+		void StepGroupFirstHalf(int groupIdx, bool async);
+		void StepGroupSecondHalf(int groupIdx, const GroupStepBuffers& bufs, bool writePostObsOnTerminal, bool async);
+		void ResetGroup(int groupIdx, const GroupStepBuffers& bufs, bool async);
+		void ResetAndStepFirstHalf(const GroupStepBuffers& bufs, bool async);
+
+		void AdvanceGroupFused(
+			int groupIdx,
+			const GroupStepBuffers& bufs,
+			int64_t stepIdx,
+			int64_t activePlayers,
+			int maxEpisodeLength,
+			const int* playerToRealSlot,
+			int32_t* episodeStepCounts,
+			float* truncObsPtr,
+			int64_t* truncIdxPtr,
+			std::atomic<int64_t>& truncCount,
+			int64_t maxTruncSlots,
+			bool stepFirstHalfAfter,
+			bool async
+		);
+
+		void AdvanceRangeFused(
+			int arenaStart,
+			int arenaCount,
+			int playerOffset,
+			const GroupStepBuffers& bufs,
+			int64_t stepIdx,
+			int64_t activePlayers,
+			int maxEpisodeLength,
+			const int* playerToRealSlot,
+			int32_t* episodeStepCounts,
+			float* truncObsPtr,
+			int64_t* truncIdxPtr,
+			std::atomic<int64_t>& truncCount,
+			int64_t maxTruncSlots,
+			bool writePostObsOnTerminal,
+			bool resetTerminals,
+			bool stepFirstHalfAfter,
+			bool async
+		);
+
+	private:
+		void StepArenaFirstHalf(int arenaIdx);
+		void StepArenaSecondHalf(int arenaIdx, int groupPlayerOffset, const GroupStepBuffers* bufs, const int* legacyActions, bool writePostObsOnTerminal);
+		void ResetArenaInternal(int arenaIdx, int groupPlayerOffset, const GroupStepBuffers* bufs);
 	};
 }

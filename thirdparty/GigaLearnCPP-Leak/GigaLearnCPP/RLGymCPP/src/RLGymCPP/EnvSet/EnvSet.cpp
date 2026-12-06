@@ -1,5 +1,7 @@
 #include "EnvSet.h"
-#include  "../Rewards/ZeroSumReward.h"
+#include "../Rewards/ZeroSumReward.h"
+#include <cmath>
+#include <cstring>
 
 template<bool RLGC::PlayerEventState::* DATA_VAR>
 void IncPlayerCounter(Car* car, void* userInfoPtr) {
@@ -41,257 +43,481 @@ void _BumpCallback(Arena* arena, Car* bumper, Car* victim, bool isDemo, void* us
 	}
 }
 
-/////////////////////////////
-
 RLGC::EnvSet::EnvSet(const EnvSetConfig& config) : config(config) {
 
 	RG_ASSERT(config.tickSkip > 0);
 	RG_ASSERT(config.actionDelay >= 0 && config.actionDelay <= config.tickSkip);
+	RG_ASSERT(config.numArenas > 0);
 
-	std::mutex appendMutex = {};
+	arenas.resize(config.numArenas, nullptr);
+	eventTrackers.resize(config.numArenas, nullptr);
+	eventCallbackInfos.resize(config.numArenas, nullptr);
+	userInfos.resize(config.numArenas, nullptr);
+	rewards.resize(config.numArenas);
+	terminalConditions.resize(config.numArenas);
+	obsBuilders.resize(config.numArenas, nullptr);
+	actionParsers.resize(config.numArenas, nullptr);
+	stateSetters.resize(config.numArenas, nullptr);
+
 	auto fnCreateArenas = [&](int idx) {
 		auto createResult = config.envCreateFn(idx);
 		auto arena = createResult.arena;
 
-		appendMutex.lock();
-		{
-			arenas.push_back(arena);
+		arenas[idx] = arena;
 
-			auto userInfo = new CallbackUserInfo();
-			userInfo->arena = arena;
-			userInfo->arenaIdx = idx;
-			userInfo->envSet = this;
-			eventCallbackInfos.push_back(userInfo);
-			arena->SetCarBumpCallback(_BumpCallback, userInfo);
+		auto userInfo = new CallbackUserInfo();
+		userInfo->arena = arena;
+		userInfo->arenaIdx = idx;
+		userInfo->envSet = this;
+		eventCallbackInfos[idx] = userInfo;
+		arena->SetCarBumpCallback(_BumpCallback, userInfo);
 
-			if (arena->gameMode != GameMode::HEATSEEKER) {
-				GameEventTracker* tracker = new GameEventTracker({});
-				eventTrackers.push_back(tracker);
+		if (arena->gameMode != GameMode::HEATSEEKER) {
+			GameEventTracker* tracker = new GameEventTracker({});
+			eventTrackers[idx] = tracker;
 
-				tracker->SetShotCallback(_ShotEventCallback, userInfo);
-				tracker->SetGoalCallback(_GoalEventCallback, userInfo);
-				tracker->SetSaveCallback(_SaveEventCallback, userInfo);
-			} else {
-				eventTrackers.push_back(NULL);
-				eventCallbackInfos.push_back(NULL);
-			}
-
-			userInfos.push_back(createResult.userInfo);
-
-			rewards.push_back(createResult.rewards);
-			terminalConditions.push_back(createResult.terminalConditions);
-			obsBuilders.push_back(createResult.obsBuilder);
-			actionParsers.push_back(createResult.actionParser);
-			stateSetters.push_back(createResult.stateSetter);
+			tracker->SetShotCallback(_ShotEventCallback, userInfo);
+			tracker->SetGoalCallback(_GoalEventCallback, userInfo);
+			tracker->SetSaveCallback(_SaveEventCallback, userInfo);
 		}
-		appendMutex.unlock();
+
+		userInfos[idx] = createResult.userInfo;
+		rewards[idx] = std::move(createResult.rewards);
+		terminalConditions[idx] = std::move(createResult.terminalConditions);
+		obsBuilders[idx] = createResult.obsBuilder;
+		actionParsers[idx] = createResult.actionParser;
+		stateSetters[idx] = createResult.stateSetter;
 	};
 	g_ThreadPool.StartBatchedJobs(fnCreateArenas, config.numArenas, false);
 
 	state.Resize(arenas);
-	
-	// Determine obs size and action amount, initialize arrays accordingly
+
+	_arenaActionScratch.resize(config.numArenas);
+	_arenaRewardScratch.resize(config.numArenas);
+	_arenaSubRewardScratch.resize(config.numArenas);
+	_rewardZeroSumCache.resize(config.numArenas);
+	for (int i = 0; i < config.numArenas; i++) {
+		size_t numCars = arenas[i]->_carsVec.size();
+		_arenaActionScratch[i].resize(numCars);
+		_arenaRewardScratch[i].resize(numCars, 0.0f);
+		_arenaSubRewardScratch[i].resize(numCars, 0.0f);
+		_rewardZeroSumCache[i].resize(rewards[i].size(), nullptr);
+		for (size_t j = 0; j < rewards[i].size(); j++)
+			_rewardZeroSumCache[i][j] = dynamic_cast<ZeroSumReward*>(rewards[i][j].reward);
+		if (config.saveRewards)
+			state.lastRewards[i].resize(rewards[i].size(), 0.0f);
+	}
+
+	if (config.numArenas >= 2) {
+		const int halfPlayers = state.numPlayers / 2;
+		int splitArena = config.numArenas / 2;
+		int bestDiff = abs(state.arenaPlayerStartIdx[splitArena] - halfPlayers);
+		for (int a = 1; a < config.numArenas; a++) {
+			int diff = abs(state.arenaPlayerStartIdx[a] - halfPlayers);
+			if (diff < bestDiff) {
+				bestDiff = diff;
+				splitArena = a;
+			}
+		}
+		int splitPlayer = state.arenaPlayerStartIdx[splitArena];
+		groups[0] = { 0, splitArena, 0, splitPlayer };
+		groups[1] = { splitArena, config.numArenas, splitPlayer, state.numPlayers };
+	} else {
+		groups[0] = { 0, config.numArenas, 0, state.numPlayers };
+		groups[1] = { config.numArenas, config.numArenas, state.numPlayers, state.numPlayers };
+	}
+
 	{
 		stateSetters[0]->ResetArena(arenas[0]);
 		GameState testState = GameState(arenas[0]);
 		testState.userInfo = userInfos[0];
 		obsBuilders[0]->Reset(testState);
-		obsSize = obsBuilders[0]->BuildObs(testState.players[0], testState).size();
-		state.obs = DimList2<float>(state.numPlayers, obsSize);
+		obsSize = (int)obsBuilders[0]->BuildObs(testState.players[0], testState).size();
+		numActions = actionParsers[0]->GetActionAmount();
 
-		state.actionMasks = DimList2<uint8_t>(state.numPlayers, actionParsers[0]->GetActionAmount());
+		state.obs = DimList2<float>(state.numPlayers, obsSize);
+		state.actionMasks = DimList2<uint8_t>(state.numPlayers, numActions);
 	}
 
-	// Reset all arenas initially
 	g_ThreadPool.StartBatchedJobs(
-		std::bind(&RLGC::EnvSet::ResetArena, this, std::placeholders::_1),
+		[this](int idx) { ResetArenaInternal(idx, 0, nullptr); },
 		config.numArenas, false
 	);
-	
 }
 
-void RLGC::EnvSet::StepFirstHalf(bool async) {
+void RLGC::EnvSet::StepArenaFirstHalf(int arenaIdx) {
+	Arena* arena = arenas[arenaIdx];
+	auto& gs = state.gameStates[arenaIdx];
 
-	auto fnStepArena = [&](int arenaIdx) {
-		Arena* arena = arenas[arenaIdx];
-		auto& gs = state.gameStates[arenaIdx];
+	state.prevGameStates[arenaIdx] = gs;
+	gs.ResetBeforeStep();
 
-		{
-			// Set previous gamestates
-			state.prevGameStates[arenaIdx] = gs;
-		}
-
-		gs.ResetBeforeStep();
-
-		// Step arena with old actions
-		arena->Step(config.actionDelay);
-	};
-
-	g_ThreadPool.StartBatchedJobs(fnStepArena, arenas.size(), async);
+	arena->Step(config.actionDelay);
 }
 
-void RLGC::EnvSet::StepSecondHalf(const IList& actionIndices, bool async) {
+void RLGC::EnvSet::StepArenaSecondHalf(
+	int arenaIdx,
+	int groupPlayerOffset,
+	const GroupStepBuffers* bufs,
+	const int* legacyActions,
+	bool writePostObsOnTerminal
+) {
+	Arena* arena = arenas[arenaIdx];
+	auto& gs = state.gameStates[arenaIdx];
+	const int playerStartIdx = state.arenaPlayerStartIdx[arenaIdx];
+	const int localPlayerStart = playerStartIdx - groupPlayerOffset;
+	const int numArenaPlayers = (int)gs.players.size();
 
-	auto fnStepArenas = [&](int arenaIdx) {
+	auto& actions = _arenaActionScratch[arenaIdx];
+	actions.resize(numArenaPlayers);
+	const auto& carsVec = arena->_carsVec;
+	for (int i = 0; i < numArenaPlayers; i++) {
+		auto& player = gs.players[i];
+		Car* car = carsVec[i];
+		int actionIdx = bufs ? (int)bufs->actionPtr[localPlayerStart + i] : legacyActions[playerStartIdx + i];
+		Action action = actionParsers[arenaIdx]->ParseAction(actionIdx, player, gs);
+		car->controls = (CarControls)action;
+		actions[i] = action;
+	}
 
-		Arena* arena = arenas[arenaIdx];
-		auto& gs = state.gameStates[arenaIdx];
-		int playerStartIdx = state.arenaPlayerStartIdx[arenaIdx];
-			
-		// Parse and set actions
-		auto actions = std::vector<Action>(gs.players.size());
-		auto carItr = arena->_cars.begin();
-		for (int i = 0; i < gs.players.size(); i++, carItr++) {
-			auto& player = gs.players[i];
-			Car* car = *carItr;
-			Action action = actionParsers[arenaIdx]->ParseAction(actionIndices[playerStartIdx + i], player, gs);
-			car->controls = (CarControls)action;
-			actions[i] = action;
+	{
+		arena->Step(config.tickSkip - config.actionDelay);
+
+		if (eventTrackers[arenaIdx])
+			eventTrackers[arenaIdx]->Update(arena);
+
+		GameState* gsPrev = &state.prevGameStates[arenaIdx];
+		if (gsPrev->IsEmpty())
+			gsPrev = NULL;
+
+		gs.UpdateFromArena(arena, actions, gsPrev);
+	}
+
+	uint8_t terminalType = TerminalType::NOT_TERMINAL;
+	{
+		for (auto cond : terminalConditions[arenaIdx]) {
+			if (cond->IsTerminal(gs)) {
+				bool isTrunc = cond->IsTruncation();
+				uint8_t curTerminalType = isTrunc ? TerminalType::TRUNCATED : TerminalType::NORMAL;
+				if (terminalType == TerminalType::NOT_TERMINAL || curTerminalType == TerminalType::NORMAL)
+					terminalType = curTerminalType;
+			}
 		}
-
-		// Step arena with new actions we got from observing the last state
-		// Update the gamestate after
-		{
-			arena->Step(config.tickSkip - config.actionDelay);
-
-			if (eventTrackers[arenaIdx])
-				eventTrackers[arenaIdx]->Update(arena);
-
-			GameState* gsPrev = &state.prevGameStates[arenaIdx];
-			if (gsPrev->IsEmpty())
-				gsPrev = NULL;
-
-			gs.UpdateFromArena(arena, actions, gsPrev);
+		state.terminals[arenaIdx] = terminalType;
+		if (bufs && bufs->terminalPtr) {
+			for (int i = 0; i < numArenaPlayers; i++)
+				bufs->terminalPtr[localPlayerStart + i] = terminalType;
 		}
+	}
 
-		// Update terminal
-		uint8_t terminalType = TerminalType::NOT_TERMINAL;
-		{
-			for (auto cond : terminalConditions[arenaIdx]) {
-				if (cond->IsTerminal(gs)) {
-					bool isTrunc = cond->IsTruncation();
-					uint8_t curTerminalType = isTrunc ? TerminalType::TRUNCATED : TerminalType::NORMAL;
-					if (terminalType == TerminalType::NOT_TERMINAL) {
-						terminalType = curTerminalType;
-					} else {
-						// We already know this state is terminal
-						// However, if we only know it is a truncated terminal, we should let normal terminals take priority
-						// (Normal terminals are better information than truncations)
-						if (curTerminalType == TerminalType::NORMAL)
-							terminalType = curTerminalType;
+	for (auto& weighted : rewards[arenaIdx])
+		weighted.reward->PreStep(gs);
+
+	{
+		auto& allRewards = _arenaRewardScratch[arenaIdx];
+		auto& output = _arenaSubRewardScratch[arenaIdx];
+		allRewards.resize(numArenaPlayers);
+		output.resize(numArenaPlayers);
+		const int numRewards = (int)rewards[arenaIdx].size();
+		int sampledPlayerIndex = 0;
+		if (config.saveRewards && numArenaPlayers > 0) {
+			if (config.shuffleRewardSampling) {
+				thread_local uint32_t tlRngState = 0x9E3779B9u ^ (uint32_t)std::hash<std::thread::id>{}(std::this_thread::get_id());
+				tlRngState ^= tlRngState << 13;
+				tlRngState ^= tlRngState >> 17;
+				tlRngState ^= tlRngState << 5;
+				sampledPlayerIndex = (int)(tlRngState % (uint32_t)numArenaPlayers);
+			} else {
+				uint32_t lowestID = gs.players[0].carId;
+				for (int i = 1; i < numArenaPlayers; i++) {
+					if (gs.players[i].carId < lowestID) {
+						lowestID = gs.players[i].carId;
+						sampledPlayerIndex = i;
 					}
-
-					// NOTE: We can't break since terminal conditions are guaranteed to be called once per step
 				}
 			}
-			state.terminals[arenaIdx] = terminalType;
-		}
-		
-		// Pre-step rewards
-		{
-			for (auto& weighted : rewards[arenaIdx])
-				weighted.reward->PreStep(gs);
 		}
 
-		// Update rewards
-		{
-			FList allRewards = FList(gs.players.size(), 0);
-			for (int rewardIdx = 0; rewardIdx < rewards[arenaIdx].size(); rewardIdx++) {
-				auto& weightedReward = rewards[arenaIdx][rewardIdx];
-				FList output = weightedReward.reward->GetAllRewards(gs, terminalType);
-				for (int i = 0; i < gs.players.size(); i++)
+		for (int rewardIdx = 0; rewardIdx < numRewards; rewardIdx++) {
+			auto& weightedReward = rewards[arenaIdx][rewardIdx];
+			weightedReward.reward->GetAllRewardsInto(gs, terminalType, output.data(), numArenaPlayers);
+			if (rewardIdx == 0) {
+				for (int i = 0; i < numArenaPlayers; i++)
+					allRewards[i] = output[i] * weightedReward.weight;
+			} else {
+				for (int i = 0; i < numArenaPlayers; i++)
 					allRewards[i] += output[i] * weightedReward.weight;
-
-				// Save the reward
-				if (config.saveRewards) {
-					int playerSampleIndex;
-					if (config.shuffleRewardSampling) {
-						playerSampleIndex = Math::RandInt(0, output.size());
-					} else {
-						// Find player with the lowest id
-						playerSampleIndex = 0;
-						int lowestID = gs.players[0].carId;
-						for (int i = 1; i < gs.players.size(); i++) {
-							auto id = gs.players[i].carId;
-							if (id < lowestID) {
-								lowestID = id;
-								playerSampleIndex = i;
-							}
-						}
-					}
-					// We will only take the reward from a random player
-					float rewardToSave = output[playerSampleIndex];
-						
-					// If zero-sum, use the inner reward
-					if (ZeroSumReward* zeroSum = dynamic_cast<ZeroSumReward*>(weightedReward.reward))
-						rewardToSave = zeroSum->_lastRewards[playerSampleIndex];
-
-					// If needed, initialize last rewards
-					if (state.lastRewards[arenaIdx].empty())
-						state.lastRewards[arenaIdx].resize(rewards[arenaIdx].size());
-
-					state.lastRewards[arenaIdx][rewardIdx] = rewardToSave;
-				}
 			}
 
-			for (int i = 0; i < gs.players.size(); i++)
+			if (config.saveRewards && numArenaPlayers > 0) {
+				ZeroSumReward* zeroSum = _rewardZeroSumCache[arenaIdx][rewardIdx];
+				state.lastRewards[arenaIdx][rewardIdx] = zeroSum
+					? zeroSum->_lastRewards[sampledPlayerIndex]
+					: output[sampledPlayerIndex];
+			}
+		}
+
+		if (numRewards == 0)
+			std::fill(allRewards.begin(), allRewards.end(), 0.0f);
+
+		if (bufs && bufs->rewardPtr) {
+			for (int i = 0; i < numArenaPlayers; i++)
+				bufs->rewardPtr[localPlayerStart + i] = allRewards[i];
+		} else {
+			for (int i = 0; i < numArenaPlayers; i++)
 				state.rewards[playerStartIdx + i] = allRewards[i];
 		}
+	}
 
-		// Update observations
-		{
-			for (int i = 0; i < gs.players.size(); i++)
-				state.obs.Set(playerStartIdx + i, obsBuilders[arenaIdx]->BuildObs(gs.players[i], gs));
+	const bool needPostObs = (terminalType != TerminalType::NORMAL) || writePostObsOnTerminal;
+	if (needPostObs) {
+		for (int i = 0; i < numArenaPlayers; i++) {
+			float* dstObs = (bufs && bufs->obsPtr)
+				? (bufs->obsPtr + (size_t)(localPlayerStart + i) * obsSize)
+				: (state.obs.data.data() + (size_t)(playerStartIdx + i) * obsSize);
+			obsBuilders[arenaIdx]->BuildObsInto(gs.players[i], gs, dstObs, obsSize);
 		}
 
-		// Update action masks
-		{
-			for (int i = 0; i < gs.players.size(); i++)
-				state.actionMasks.Set(playerStartIdx + i, actionParsers[arenaIdx]->GetActionMask(gs.players[i], gs));
+		if (terminalType == TerminalType::NOT_TERMINAL) {
+			for (int i = 0; i < numArenaPlayers; i++) {
+				uint8_t* dstMask = (bufs && bufs->actionMaskPtr)
+					? (bufs->actionMaskPtr + (size_t)(localPlayerStart + i) * numActions)
+					: (state.actionMasks.data.data() + (size_t)(playerStartIdx + i) * numActions);
+				actionParsers[arenaIdx]->GetActionMaskInto(gs.players[i], gs, dstMask, numActions);
+			}
 		}
-	};
-
-	g_ThreadPool.StartBatchedJobs(fnStepArenas, arenas.size(), async);
+	}
 }
 
-void RLGC::EnvSet::ResetArena(int index) {
+void RLGC::EnvSet::ResetArenaInternal(int index, int groupPlayerOffset, const GroupStepBuffers* bufs) {
 	stateSetters[index]->ResetArena(arenas[index]);
-	GameState newState = GameState(arenas[index]);
-	state.gameStates[index] = newState;
+	auto& curState = state.gameStates[index];
+	curState.ResetBeforeStep();
+	curState.UpdateFromArena(arenas[index], nullptr, 0, nullptr);
+	curState.userInfo = userInfos[index];
 
-	newState.userInfo = userInfos[index];
-
-	// Update event tracker
 	if (eventTrackers[index])
 		eventTrackers[index]->ResetPersistentInfo();
 
-	// Reset all the other stuff
-	obsBuilders[index]->Reset(newState);
+	obsBuilders[index]->Reset(curState);
 	for (auto& cond : terminalConditions[index])
-		cond->Reset(newState);
+		cond->Reset(curState);
 	for (auto& weightedReward : rewards[index])
-		weightedReward.reward->Reset(newState);
+		weightedReward.reward->Reset(curState);
 
-	int playerStartIdx = state.arenaPlayerStartIdx[index];
-	for (int i = 0; i < newState.players.size(); i++) {
+	const int playerStartIdx = state.arenaPlayerStartIdx[index];
+	const int localPlayerStart = playerStartIdx - groupPlayerOffset;
+	const int numArenaPlayers = (int)curState.players.size();
 
-		// Update obs
-		auto obs = obsBuilders[index]->BuildObs(newState.players[i], newState);
-		state.obs.Set(playerStartIdx + i, obs);
+	for (int i = 0; i < numArenaPlayers; i++) {
+		float* dstObs = (bufs && bufs->obsPtr)
+			? (bufs->obsPtr + (size_t)(localPlayerStart + i) * obsSize)
+			: (state.obs.data.data() + (size_t)(playerStartIdx + i) * obsSize);
+		obsBuilders[index]->BuildObsInto(curState.players[i], curState, dstObs, obsSize);
 
-		// Update action mask
-		auto actionMask = actionParsers[index]->GetActionMask(newState.players[i], newState);
-		state.actionMasks.Set(playerStartIdx + i, actionMask);
+		uint8_t* dstMask = (bufs && bufs->actionMaskPtr)
+			? (bufs->actionMaskPtr + (size_t)(localPlayerStart + i) * numActions)
+			: (state.actionMasks.data.data() + (size_t)(playerStartIdx + i) * numActions);
+		actionParsers[index]->GetActionMaskInto(curState.players[i], curState, dstMask, numActions);
 	}
 
-	// Remove previous state
 	state.prevGameStates[index].MakeEmpty();
+	state.terminals[index] = TerminalType::NOT_TERMINAL;
+}
+
+void RLGC::EnvSet::WriteGroupInitialObs(int groupIdx, const GroupStepBuffers& bufs) {
+	const auto& g = groups[groupIdx];
+	if (g.NumArenas() <= 0)
+		return;
+
+	g_ThreadPool.StartBatchedJobsRange(g.arenaStart, g.NumArenas(), [&](int arenaIdx) {
+		auto& gs = state.gameStates[arenaIdx];
+		const int localPlayerStart = state.arenaPlayerStartIdx[arenaIdx] - g.playerStart;
+		for (int i = 0; i < (int)gs.players.size(); i++) {
+			obsBuilders[arenaIdx]->BuildObsInto(gs.players[i], gs, bufs.obsPtr + (size_t)(localPlayerStart + i) * obsSize, obsSize);
+			actionParsers[arenaIdx]->GetActionMaskInto(gs.players[i], gs, bufs.actionMaskPtr + (size_t)(localPlayerStart + i) * numActions, numActions);
+		}
+	}, false);
+}
+
+void RLGC::EnvSet::StepGroupFirstHalf(int groupIdx, bool async) {
+	const auto& g = groups[groupIdx];
+	g_ThreadPool.StartBatchedJobsRange(g.arenaStart, g.NumArenas(), [this](int arenaIdx) {
+		StepArenaFirstHalf(arenaIdx);
+	}, async);
+}
+
+void RLGC::EnvSet::StepGroupSecondHalf(int groupIdx, const GroupStepBuffers& bufs, bool writePostObsOnTerminal, bool async) {
+	const auto& g = groups[groupIdx];
+	g_ThreadPool.StartBatchedJobsRange(
+		g.arenaStart,
+		g.NumArenas(),
+		[this, g, bufs, writePostObsOnTerminal](int arenaIdx) {
+			StepArenaSecondHalf(arenaIdx, g.playerStart, &bufs, nullptr, writePostObsOnTerminal);
+		},
+		async
+	);
+}
+
+void RLGC::EnvSet::ResetGroup(int groupIdx, const GroupStepBuffers& bufs, bool async) {
+	const auto& g = groups[groupIdx];
+	bool anyTerminal = false;
+	for (int i = g.arenaStart; i < g.arenaEnd; i++) {
+		if (state.terminals[i]) {
+			anyTerminal = true;
+			break;
+		}
+	}
+	if (!anyTerminal)
+		return;
+
+	g_ThreadPool.StartBatchedJobsRange(
+		g.arenaStart,
+		g.NumArenas(),
+		[this, g, bufs](int arenaIdx) {
+			if (state.terminals[arenaIdx])
+				ResetArenaInternal(arenaIdx, g.playerStart, &bufs);
+		},
+		async
+	);
+}
+
+void RLGC::EnvSet::ResetAndStepFirstHalf(const GroupStepBuffers& bufs, bool async) {
+	g_ThreadPool.StartBatchedJobsRange(
+		0,
+		(int)arenas.size(),
+		[this, bufs](int arenaIdx) {
+			if (state.terminals[arenaIdx])
+				ResetArenaInternal(arenaIdx, 0, &bufs);
+			StepArenaFirstHalf(arenaIdx);
+		},
+		async
+	);
+}
+
+void RLGC::EnvSet::AdvanceRangeFused(
+	int arenaStart,
+	int arenaCount,
+	int playerOffset,
+	const GroupStepBuffers& bufs,
+	int64_t stepIdx,
+	int64_t activePlayers,
+	int maxEpisodeLength,
+	const int* playerToRealSlot,
+	int32_t* episodeStepCounts,
+	float* truncObsPtr,
+	int64_t* truncIdxPtr,
+	std::atomic<int64_t>& truncCount,
+	int64_t maxTruncSlots,
+	bool writePostObsOnTerminal,
+	bool resetTerminals,
+	bool stepFirstHalfAfter,
+	bool async
+) {
+	g_ThreadPool.StartBatchedJobsRange(
+		arenaStart,
+		arenaCount,
+		[=, &truncCount](int arenaIdx) {
+			StepArenaSecondHalf(arenaIdx, playerOffset, &bufs, nullptr, writePostObsOnTerminal);
+
+			const uint8_t envTerm = state.terminals[arenaIdx];
+			const int startP = state.arenaPlayerStartIdx[arenaIdx];
+			const int numArenaPlayers = (int)state.gameStates[arenaIdx].players.size();
+
+			bool arenaTimedOut = false;
+			for (int p = 0; p < numArenaPlayers; p++) {
+				const int globalP = startP + p;
+				const int localP = globalP - playerOffset;
+				const int realSlot = playerToRealSlot[globalP];
+
+				episodeStepCounts[globalP]++;
+				uint8_t finalTerm = envTerm;
+
+				if (finalTerm == TerminalType::NOT_TERMINAL && maxEpisodeLength > 0 && episodeStepCounts[globalP] >= maxEpisodeLength) {
+					finalTerm = TerminalType::TRUNCATED;
+					arenaTimedOut = true;
+					if (realSlot >= 0 && bufs.terminalPtr)
+						bufs.terminalPtr[localP] = finalTerm;
+				}
+
+				if (finalTerm == TerminalType::TRUNCATED && truncObsPtr && realSlot >= 0) {
+					int64_t slot = truncCount.fetch_add(1, std::memory_order_relaxed);
+					if (slot < maxTruncSlots) {
+						std::memcpy(
+							truncObsPtr + (size_t)slot * obsSize,
+							bufs.obsPtr + (size_t)localP * obsSize,
+							(size_t)obsSize * sizeof(float)
+						);
+						truncIdxPtr[slot] = stepIdx * activePlayers + realSlot;
+					}
+				}
+			}
+
+			if (arenaTimedOut && envTerm == TerminalType::NOT_TERMINAL)
+				state.terminals[arenaIdx] = TerminalType::TRUNCATED;
+
+			const bool arenaShouldReset = (envTerm != TerminalType::NOT_TERMINAL) || arenaTimedOut;
+			if (arenaShouldReset) {
+				for (int p = 0; p < numArenaPlayers; p++)
+					episodeStepCounts[startP + p] = 0;
+
+				if (resetTerminals)
+					ResetArenaInternal(arenaIdx, playerOffset, &bufs);
+			}
+
+			if (stepFirstHalfAfter)
+				StepArenaFirstHalf(arenaIdx);
+		},
+		async
+	);
+}
+
+void RLGC::EnvSet::AdvanceGroupFused(
+	int groupIdx,
+	const GroupStepBuffers& bufs,
+	int64_t stepIdx,
+	int64_t activePlayers,
+	int maxEpisodeLength,
+	const int* playerToRealSlot,
+	int32_t* episodeStepCounts,
+	float* truncObsPtr,
+	int64_t* truncIdxPtr,
+	std::atomic<int64_t>& truncCount,
+	int64_t maxTruncSlots,
+	bool stepFirstHalfAfter,
+	bool async
+) {
+	const auto& g = groups[groupIdx];
+	AdvanceRangeFused(
+		g.arenaStart, g.NumArenas(), g.playerStart,
+		bufs, stepIdx, activePlayers, maxEpisodeLength,
+		playerToRealSlot, episodeStepCounts,
+		truncObsPtr, truncIdxPtr, truncCount, maxTruncSlots,
+		/*writePostObsOnTerminal=*/false, /*resetTerminals=*/true,
+		stepFirstHalfAfter, async
+	);
+}
+
+void RLGC::EnvSet::StepFirstHalf(bool async) {
+	g_ThreadPool.StartBatchedJobsRange(0, (int)arenas.size(), [this](int arenaIdx) {
+		StepArenaFirstHalf(arenaIdx);
+	}, async);
+}
+
+void RLGC::EnvSet::StepSecondHalf(const IList& actionIndices, bool async) {
+	const int* actPtr = actionIndices.data();
+	g_ThreadPool.StartBatchedJobsRange(0, (int)arenas.size(), [this, actPtr](int arenaIdx) {
+		StepArenaSecondHalf(arenaIdx, 0, nullptr, actPtr, true);
+	}, async);
+}
+
+void RLGC::EnvSet::ResetArena(int index) {
+	ResetArenaInternal(index, 0, nullptr);
 }
 
 void RLGC::EnvSet::Reset() {
-	for (int i = 0; i < arenas.size(); i++)
+	for (int i = 0; i < (int)arenas.size(); i++)
 		if (state.terminals[i])
-			g_ThreadPool.StartJobAsync(std::bind(&EnvSet::ResetArena, this, std::placeholders::_1), i);
-	std::fill(state.terminals.begin(), state.terminals.end(), 0);
+			g_ThreadPool.StartJobAsync([this, i]() { ResetArenaInternal(i, 0, nullptr); });
 	g_ThreadPool.WaitUntilDone();
 }

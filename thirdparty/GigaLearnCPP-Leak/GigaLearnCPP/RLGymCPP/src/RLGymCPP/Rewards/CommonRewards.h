@@ -121,7 +121,7 @@ namespace RLGC {
 	class PickupBoostReward : public Reward {
 	public:
 		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) override {
-			if (!player.prev)
+			if (!player.prev || player.prev->isDemoed)
 				return 0;
 
 			if (player.boost > player.prev->boost) {
@@ -192,10 +192,10 @@ namespace RLGC {
 
 			if (player.ballTouchedStep) {
 				float hitForce = (state.ball.vel - state.prev->ball.vel).Length();
-				if (hitForce < minRewardedVel)
+				if (hitForce < minRewardedVel || maxRewardedVel <= 0.0f)
 					return 0;
 
-				return RS_MIN(1, hitForce / maxRewardedVel);
+				return RS_CLAMP(hitForce / maxRewardedVel, 0.0f, 1.0f);
 			} else {
 				return 0;
 			}

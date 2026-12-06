@@ -3,7 +3,7 @@
 
 namespace GGL {
 	struct Timer {
-		std::chrono::high_resolution_clock::time_point startTime;
+		std::chrono::steady_clock::time_point startTime;
 
 		Timer() {
 			Reset();

@@ -70,7 +70,15 @@ protected:
 public:
 	BT_DECLARE_ALIGNED_ALLOCATOR();
 
-	btCompoundShape() {}
+	btCompoundShape()
+		: m_localAabbMin(btScalar(BT_LARGE_FLOAT), btScalar(BT_LARGE_FLOAT), btScalar(BT_LARGE_FLOAT)),
+		  m_localAabbMax(btScalar(-BT_LARGE_FLOAT), btScalar(-BT_LARGE_FLOAT), btScalar(-BT_LARGE_FLOAT)),
+		  m_dynamicAabbTree(0),
+		  m_updateRevision(1),
+		  m_collisionMargin(btScalar(0.))
+	{
+		m_shapeType = COMPOUND_SHAPE_PROXYTYPE;
+	}
 
 	explicit btCompoundShape(bool enableDynamicAabbTree, const int initialChildCapacity = 0);
 

@@ -212,9 +212,9 @@ btBroadphaseProxy* btRSBroadphase::createProxy(const btVector3& aabbMin, const b
 	bool isStatic = (shapeType == TRIANGLE_MESH_SHAPE_PROXYTYPE || shapeType == STATIC_PLANE_PROXYTYPE);
 
 	int newHandleIndex = allocHandle();
-	int cellIdx = GetCellIdx(aabbMin);
 	int iIdx, jIdx, kIdx;
 	GetCellIndices(aabbMin, iIdx, jIdx, kIdx);
+	int cellIdx = iIdx * cellsY * cellsZ + jIdx * cellsZ + kIdx;
 
 	btRSBroadphaseProxy* proxy = new (&m_pHandles[newHandleIndex]) btRSBroadphaseProxy(
 		aabbMin, aabbMax, shapeType, userPtr, collisionFilterGroup, collisionFilterMask, 
@@ -230,6 +230,8 @@ btBroadphaseProxy* btRSBroadphase::createProxy(const btVector3& aabbMin, const b
 			THROW_ERR("Object AABB size exceeds maximum cell size (" + std::to_string(aabbMin.distance(aabbMax)) + " > " + std::to_string(cellSize) + ")");
 
 		_UpdateCellsDynamic<true>(this, proxy, iIdx, jIdx, kIdx);
+		proxy->dynIdx = (int)m_dynProxies.size();
+		m_dynProxies.push_back(proxy);
 		numDynProxies++;
 	}
 
@@ -271,6 +273,14 @@ void btRSBroadphase::destroyProxy(btBroadphaseProxy* proxyOrg, btCollisionDispat
 		_UpdateCellsStatic<false>(this, sbp);
 	} else {
 		_UpdateCellsDynamic<false>(this, sbp, sbp->iIdx, sbp->jIdx, sbp->kIdx);
+		if (sbp->dynIdx >= 0 && (size_t)sbp->dynIdx < m_dynProxies.size()) {
+			int idx = sbp->dynIdx;
+			btRSBroadphaseProxy* back = m_dynProxies.back();
+			m_dynProxies[idx] = back;
+			back->dynIdx = idx;
+			m_dynProxies.pop_back();
+			sbp->dynIdx = -1;
+		}
 		numDynProxies--;
 	}
 
@@ -301,23 +311,19 @@ void btRSBroadphase::setAabb(btBroadphaseProxy* proxy, const btVector3& aabbMin,
 			sbp->m_aabbMin = aabbMin;
 			sbp->m_aabbMax = aabbMax;
 
-			int newIndex = GetCellIdx(aabbMin);
+			int iNew, jNew, kNew;
+			GetCellIndices(aabbMin, iNew, jNew, kNew);
+			int newIndex = iNew * cellsY * cellsZ + jNew * cellsZ + kNew;
 			sbp->cellIdx = newIndex;
 
 			if (oldIndex != newIndex) {
+				_UpdateCellsDynamic<false>(this, sbp, sbp->iIdx, sbp->jIdx, sbp->kIdx);
 
-				if (numDynProxies > 1) {
-					_UpdateCellsDynamic<false>(this, sbp, sbp->iIdx, sbp->jIdx, sbp->kIdx);
+				sbp->iIdx = iNew;
+				sbp->jIdx = jNew;
+				sbp->kIdx = kNew;
 
-					// TODO: Can determine newIndex from these
-					int iNew, jNew, kNew;
-					GetCellIndices(aabbMin, iNew, jNew, kNew);
-					sbp->iIdx = iNew;
-					sbp->jIdx = jNew;
-					sbp->kIdx = kNew;
-
-					_UpdateCellsDynamic<true>(this, sbp, iNew, jNew, kNew);
-				}
+				_UpdateCellsDynamic<true>(this, sbp, iNew, jNew, kNew);
 			}
 		}
 	}
@@ -329,12 +335,22 @@ void btRSBroadphase::rayTest(const btVector3& rayFrom, const btVector3& rayTo, b
 	if (rayLenSq < cellSizeSq) {
 
 		Cell& cell = cells[GetCellIdx(rayFrom)];
-		for (auto& otherProxy : cell.staticHandles)
-			if (otherProxy->m_clientObject)
-				rayCallback.process(otherProxy);
-		for (auto& otherProxy : cell.dynHandles)
-			if (otherProxy->m_clientObject)
-				rayCallback.process(otherProxy);
+		for (auto& otherProxy : cell.staticHandles) {
+			if (otherProxy->m_clientObject) {
+				btVector3 bounds[2] = { otherProxy->m_aabbMin - aabbMax, otherProxy->m_aabbMax - aabbMin };
+				btScalar hitLambda = rayCallback.m_lambda_max;
+				if (btRayAabb2(rayFrom, rayCallback.m_rayDirectionInverse, rayCallback.m_signs, bounds, hitLambda, 0.f, rayCallback.m_lambda_max))
+					rayCallback.process(otherProxy);
+			}
+		}
+		for (auto& otherProxy : cell.dynHandles) {
+			if (otherProxy->m_clientObject) {
+				btVector3 bounds[2] = { otherProxy->m_aabbMin - aabbMax, otherProxy->m_aabbMax - aabbMin };
+				btScalar hitLambda = rayCallback.m_lambda_max;
+				if (btRayAabb2(rayFrom, rayCallback.m_rayDirectionInverse, rayCallback.m_signs, bounds, hitLambda, 0.f, rayCallback.m_lambda_max))
+					rayCallback.process(otherProxy);
+			}
+		}
 	} else {
 		static std::once_flag onceFlag;
 		std::call_once(onceFlag, 
@@ -392,76 +408,44 @@ std::string ToStr(const btVector3& vec) {
 
 void btRSBroadphase::calculateOverlappingPairs(btCollisionDispatcher* dispatcher) {
 
-	int lastRealPairs = totalRealPairs;
-
 	bool shouldRemove = !m_pairCache->hasDeferredRemoval();
 
 	if (shouldRemove) {
-		for (auto pair : activePairs) {
-			m_pairCache->removeOverlappingPair(pair.first, pair.second, dispatcher);
-		}
-		activePairs.clear();
+		m_pairCache->clearAllPairs(dispatcher);
 	} else {
 		THROW_ERR("Pair cache cannot have deferred removal");
 	}
 
 	if (m_numHandles >= 0) {
-
-		int new_largest_index = -1;
-		for (int i = 0; i <= m_LastHandleIndex; i++) {
-			btRSBroadphaseProxy* proxy = &m_pHandles[i];
-			if (proxy->isStatic)
-				continue; // TODO: Use separate list
-
+		for (btRSBroadphaseProxy* proxy : m_dynProxies) {
 			if (!proxy->m_clientObject)
 				continue;
-			
-			totalItrs++;
-
-			new_largest_index = i;
 
 			Cell& cell = cells[proxy->cellIdx];
-			
-			for (auto& otherProxy : cell.staticHandles) {
+
+			for (btRSBroadphaseProxy* otherProxy : cell.staticHandles) {
 				if (!otherProxy->m_clientObject)
 					continue;
 
-				totalStaticPairs++;
-
-				
 				if (aabbOverlap(proxy, otherProxy)) {
-					if (!m_pairCache->findPair(proxy, otherProxy)) {
-						m_pairCache->addOverlappingPair(proxy, otherProxy);
-						activePairs.push_back({ proxy, otherProxy });
-						totalRealPairs++;
-					}
+					m_pairCache->addOverlappingPair(proxy, otherProxy);
 				}
 			}
 
-			if (numDynProxies > 1) {
-				if (cell.dynHandles.size() > 1) { // We are dynamic, so there will always be 1
-					for (auto& otherProxy : cell.dynHandles) {
-						if (otherProxy == proxy)
-							continue;
+			if (numDynProxies > 1 && cell.dynHandles.size() > 1) { // We are dynamic, so there will always be 1
+				for (btRSBroadphaseProxy* otherProxy : cell.dynHandles) {
+					if (otherProxy <= proxy)
+						continue;
 
-						if (!otherProxy->m_clientObject)
-							continue;
+					if (!otherProxy->m_clientObject)
+						continue;
 
-						totalDynPairs++;
-
-						if (aabbOverlap(proxy, otherProxy)) {
-							if (!m_pairCache->findPair(proxy, otherProxy)) {
-								m_pairCache->addOverlappingPair(proxy, otherProxy);
-								activePairs.push_back({ proxy, otherProxy });
-								totalRealPairs++;
-							}
-						}
+					if (aabbOverlap(proxy, otherProxy)) {
+						m_pairCache->addOverlappingPair(proxy, otherProxy);
 					}
 				}
 			}
 		}
-
-		m_LastHandleIndex = new_largest_index;
 
 		if (m_ownsPairCache)
 			THROW_ERR("Cannot own pair cache!");

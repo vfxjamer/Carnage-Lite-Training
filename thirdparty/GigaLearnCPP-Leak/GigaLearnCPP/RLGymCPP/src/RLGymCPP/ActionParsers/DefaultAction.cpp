@@ -75,44 +75,50 @@ RLGC::DefaultAction::DefaultAction() {
 		if (i < numGroundActions)
 			groundMask[i] = true;
 
-		if (i > numGroundActions && !action.jump)
+		if (i >= numGroundActions && !action.jump)
 			airMask[i] = true;
 
 		// Add additional yaw-only actions to air mask
 		// These actions were skipped during air action generation to prevent duplicates
 		if (i < numGroundActions) {
-			if (action.throttle == action.boost && (action.yaw != 0) == action.handbrake) {
+			if (action.throttle == (float)action.boost && (action.yaw != 0) == (action.handbrake != 0)) {
 				airMask[i] = true;
 			}
+		}
+	}
+
+	maskStride = (int)actions.size();
+	flatMaskLUT.resize((size_t)8 * maskStride, 0);
+	for (int combo = 0; combo < 8; combo++) {
+		bool isOnGround = (combo & 4) != 0;
+		bool noBoost    = (combo & 2) != 0;
+		bool canJump    = (combo & 1) != 0;
+		uint8_t* dst = flatMaskLUT.data() + (size_t)combo * maskStride;
+		std::memcpy(dst, isOnGround ? groundMask.data() : airMask.data(), (size_t)maskStride);
+		if (canJump) {
+			for (int i = 0; i < maskStride; i++)
+				dst[i] |= jumpMask[i];
+		}
+		if (noBoost) {
+			for (int i = 0; i < maskStride; i++)
+				dst[i] &= ~boostMask[i];
 		}
 	}
 }
 
 std::vector<uint8_t> RLGC::DefaultAction::GetActionMask(const Player& player, const GameState& state) {
-	auto result = std::vector<uint8_t>(actions.size(), false);
-
-	auto fnApplyMask = [&](const std::vector<uint8_t>& mask, bool add) {
-		if (add) {
-			for (int i = 0; i < actions.size(); i++)
-				result[i] |= mask[i];
-		} else {
-			for (int i = 0; i < actions.size(); i++)
-				result[i] &= ~mask[i];
-		}
-	};
-
-	if (player.isOnGround) {
-		fnApplyMask(groundMask, true);
-	} else {
-		fnApplyMask(airMask, true);
-	}
-
-	if (player.boost == 0)
-		fnApplyMask(boostMask, false);
-
-	bool isTurtled = player.worldContact.hasContact && player.worldContact.contactNormal.z > 0.9f;
-	if (player.HasFlipOrJump() || isTurtled)
-		fnApplyMask(jumpMask, true);
-
+	std::vector<uint8_t> result(actions.size());
+	GetActionMaskInto(player, state, result.data(), (int)actions.size());
 	return result;
+}
+
+void RLGC::DefaultAction::GetActionMaskInto(const Player& player, const GameState& state, uint8_t* outMask, int numActions) {
+	if (!outMask || numActions != maskStride)
+		RG_ERR_CLOSE("DefaultAction::GetActionMaskInto(): Invalid output buffer or numActions mismatch (" << numActions << " vs " << maskStride << ")");
+	const bool isTurtled = player.worldContact.hasContact && player.worldContact.contactNormal.z > 0.9f;
+	const int combo =
+		(player.isOnGround ? 4 : 0) |
+		(player.boost == 0 ? 2 : 0) |
+		((player.HasFlipOrJump() || isTurtled) ? 1 : 0);
+	std::memcpy(outMask, flatMaskLUT.data() + (size_t)combo * maskStride, (size_t)numActions);
 }

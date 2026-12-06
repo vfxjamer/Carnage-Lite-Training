@@ -39,6 +39,8 @@ public:
 
 	Vec _posBT;
 	Vec _boxMinBT, _boxMaxBT;
+	float _cylRadSqBT = 0.f;
+	float _cylHeightBT = 0.f;
 
 	BoostPadState _internalState;
 
@@ -50,6 +52,7 @@ public:
 	void _Setup(const BoostPadConfig& config);
 
 	void _CheckCollide(Car* car);
+	void _CheckCollidePos(Car* car, const Vec& carPosBT);
 
 	void _PreTickUpdate(float tickTime);
 	void _PostTickUpdate(float tickTime, const MutatorConfig& mutatorConfig);

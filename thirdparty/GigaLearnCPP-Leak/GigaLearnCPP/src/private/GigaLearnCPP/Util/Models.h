@@ -1,6 +1,7 @@
 #pragma once
 #include <RLGymCPP/Framework.h>
 #include "../FrameworkTorch.h"
+#include "CPUKernels.h"
 
 #include <torch/nn/modules/activation.h>
 #include <torch/nn/modules/container/sequential.h>
@@ -10,6 +11,13 @@
 #include <torch/optim/adagrad.h>
 #include <torch/optim/rmsprop.h>
 #include <torch/optim/sgd.h>
+
+#ifdef RG_CUDA_SUPPORT
+#include <ATen/ops/_fused_adam.h>
+#include <ATen/ops/_fused_adamw.h>
+#include <ATen/ops/_foreach_zero.h>
+#include <ATen/ops/_foreach_add.h>
+#endif
 
 #include "MagSGD.h"
 
@@ -79,19 +87,45 @@ namespace GGL {
 		}
 	}
 
-	//////////////////////////
-
 	class Model : public torch::nn::Module {
 	public:
 		const char* modelName;
 		torch::Device device;
-		torch::nn::Sequential seq, seqHalf;
-		bool _seqHalfOutdated = true;
+		torch::nn::Sequential seq;
 		ModelConfig config;
 
 		torch::optim::Optimizer* optim;
+		float currentLR = 0.0f;
 
-		Model() : config(PartialModelConfig{}), device({}), modelName(NULL) {} // Uninitialized init
+		struct FastAdamEntry {
+			torch::Tensor param;
+			void* statePtr = nullptr;
+			float* mPtr = nullptr;
+			float* vPtr = nullptr;
+			int64_t numel = 0;
+		};
+		bool fastAdamSupported = false;
+		bool fastAdamBuilt = false;
+		bool fastAdamIsAdamW = false;
+		bool cudaOptimDirty = false;
+		float fastBeta1 = 0.9f, fastBeta2 = 0.999f, fastEps = 1e-8f, fastWeightDecay = 0.0f;
+		std::vector<FastAdamEntry> fastAdamEntries;
+		std::vector<torch::Tensor> fastParams, fastGrads, fastExpAvgs, fastExpAvgSqs, fastStateSteps;
+		torch::Tensor fastLrTensor;
+
+		CPUKernels::PackedMLP cpuPackedMLP;
+		CPUKernels::TrainMLPView cpuTrainMLP;
+		uint64_t cpuWeightVersion = 1;
+		uint64_t cpuPackedVersion = 0;
+		uint64_t cpuTrainVersion = 0;
+
+		const CPUKernels::PackedMLP& GetOrBuildPackedMLP();
+		CPUKernels::TrainMLPView& GetOrBuildTrainView();
+		void InvalidateWeightCaches() { cpuWeightVersion++; }
+		void EnsureFastAdamCache();
+		void SyncCudaStepCountsToOptim();
+
+		Model() : config(PartialModelConfig{}), device(torch::kCPU), modelName(NULL), optim(NULL) {}
 
 		Model(
 			const char* modelName,
@@ -99,14 +133,14 @@ namespace GGL {
 			torch::Device device
 		);
 
-		virtual torch::Tensor Forward(torch::Tensor input, bool halfPrec);
-		
-		void SetOptimLR(float newLR);
+		virtual torch::Tensor Forward(torch::Tensor input, bool halfPrec = false);
 
+		void SetOptimLR(float newLR);
+		void ZeroGrads(bool setToNone = false);
 		void StepOptim();
 
 		std::filesystem::path GetSuffixedSavePath(std::filesystem::path folder, std::string suffix) const {
-			std::string filename = modelName + suffix ;
+			std::string filename = modelName + suffix;
 			for (char& c : filename)
 				c = toupper(c);
 			filename += ".lt";
@@ -125,8 +159,8 @@ namespace GGL {
 		virtual void Load(std::filesystem::path folder, bool allowNotExist, bool loadOptim = true);
 
 		virtual torch::Tensor CopyParams() const;
+		torch::Tensor CopyParamsDevice() const;
 
-		// NOTE: Resets parameters
 		Model* MakeEmptyClone() {
 			return new Model(modelName, config, device);
 		}
@@ -137,7 +171,7 @@ namespace GGL {
 			Model* clone = MakeEmptyClone();
 			auto fromParams = this->parameters();
 			auto toParams = clone->parameters();
-			for (int i = 0; i < fromParams.size(); i++)
+			for (int i = 0; i < (int)fromParams.size(); i++)
 				toParams[i].copy_(fromParams[i], true);
 			return clone;
 		}
@@ -149,34 +183,53 @@ namespace GGL {
 					continue;
 				total += param.numel();
 			}
-
 			return total;
 		}
 
-		virtual ~Model() = default;
+		virtual ~Model() {
+			delete optim;
+			optim = NULL;
+		}
 	};
 
 	class ModelSet {
 	public:
 		std::map<std::string, Model*> map = {};
 
-		Model* operator[](const std::string& name) { 
+		Model* operator[](const std::string& name) {
 			auto itr = map.find(name);
-			if (itr == map.end()) {
-				return NULL;
-			} else {
-				return map[name];
-			}
-		};
+			return (itr == map.end()) ? NULL : itr->second;
+		}
 
 		void Add(Model* model) {
 			map[model->modelName] = model;
 		}
 
-		// NOTE: Automatically zeros grad after
-		void StepOptims() {
+		void ZeroGrads(bool setToNone = false) {
+			for (Model* model : *this)
+				model->ZeroGrads(setToNone);
+		}
+
+		void ZeroGradsFor(bool policy, bool critic, bool sharedHead, bool setToNone = false) {
 			for (Model* model : *this) {
+				bool active = (strcmp(model->modelName, "policy") == 0) ? policy
+					: ((strcmp(model->modelName, "critic") == 0) ? critic : sharedHead);
+				if (active)
+					model->ZeroGrads(setToNone);
+			}
+		}
+
+		void StepOptims() {
+			for (Model* model : *this)
 				model->StepOptim();
+		}
+
+		void StepOptimsFor(bool policy, bool critic, bool sharedHead) {
+			for (Model* model : *this) {
+				bool active = (strcmp(model->modelName, "policy") == 0) ? policy
+					: ((strcmp(model->modelName, "critic") == 0) ? critic : sharedHead);
+				if (active)
+					model->StepOptim();
 			}
 		}
 
@@ -197,7 +250,6 @@ namespace GGL {
 			using difference_type = std::ptrdiff_t;
 			using pointer = Model**;
 			using reference = Model*&;
-
 			using MapItr = std::map<std::string, Model*>::iterator;
 			MapItr _mapItr;
 
@@ -211,13 +263,8 @@ namespace GGL {
 			Model*& operator*() const { return _mapItr->second; }
 		};
 
-		ModelIterator begin() {
-			return map.begin();
-		}
-
-		ModelIterator end() {
-			return map.end();
-		}
+		ModelIterator begin() { return map.begin(); }
+		ModelIterator end() { return map.end(); }
 
 		ModelSet CloneAll() {
 			ModelSet clone = *this;

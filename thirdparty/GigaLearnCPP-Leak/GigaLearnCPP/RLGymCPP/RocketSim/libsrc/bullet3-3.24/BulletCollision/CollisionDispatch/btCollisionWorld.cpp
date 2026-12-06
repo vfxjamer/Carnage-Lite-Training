@@ -184,8 +184,8 @@ void btCollisionWorld::updateAabbs()
 		btCollisionObject* colObj = m_collisionObjects[i];
 		btAssert(colObj->getWorldArrayIndex() == i);
 
-		//only update aabb of active objects
-		if (m_forceUpdateAllAabbs || colObj->isActive())
+		//only update aabb of active or non-static objects
+		if (m_forceUpdateAllAabbs || colObj->isActive() || !colObj->isStaticObject())
 		{
 			updateSingleAabb(colObj);
 		}

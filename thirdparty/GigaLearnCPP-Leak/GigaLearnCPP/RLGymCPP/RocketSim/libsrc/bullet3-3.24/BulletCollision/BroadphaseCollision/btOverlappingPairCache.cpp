@@ -45,6 +45,27 @@ void btHashedOverlappingPairCache::cleanOverlappingPair(btBroadphasePair& pair, 
 	}
 }
 
+void btHashedOverlappingPairCache::clearAllPairs(btCollisionDispatcher* dispatcher)
+{
+	int n = m_overlappingPairArray.size();
+	if (n == 0)
+		return;
+
+	const int mask = m_overlappingPairArray.capacity() - 1;
+	for (int i = 0; i < n; i++)
+	{
+		btBroadphasePair& pair = m_overlappingPairArray[i];
+		cleanOverlappingPair(pair, dispatcher);
+		if (m_ghostPairCallback)
+			m_ghostPairCallback->removeOverlappingPair(pair.m_pProxy0, pair.m_pProxy1, dispatcher);
+
+		int hash = static_cast<int>(getHash(static_cast<unsigned int>(pair.m_pProxy0->getUid()), static_cast<unsigned int>(pair.m_pProxy1->getUid())) & mask);
+		m_hashTable[hash] = BT_NULL_PAIR;
+		m_next[i] = BT_NULL_PAIR;
+	}
+	m_overlappingPairArray.resizeNoInitialize(0);
+}
+
 void btHashedOverlappingPairCache::cleanProxyFromPairs(btBroadphaseProxy* proxy, btCollisionDispatcher* dispatcher)
 {
 	class CleanPairCallback : public btOverlapCallback

@@ -1,4 +1,5 @@
 #include "RocketSim.h"
+#include <atomic>
 
 #include "../libsrc/bullet3-3.24/BulletCollision/CollisionShapes/btBvhTriangleMeshShape.h"
 #include "../libsrc/bullet3-3.24/BulletCollision/CollisionShapes/btTriangleMesh.h"
@@ -42,9 +43,9 @@ struct MeshHashSet {
 	}
 };
 
-static RocketSimStage stage = RocketSimStage::UNINITIALIZED;
+static std::atomic<RocketSimStage> stage{ RocketSimStage::UNINITIALIZED };
 RocketSimStage RocketSim::GetStage() {
-	return stage;
+	return stage.load(std::memory_order_acquire);
 }
 
 std::vector<btBvhTriangleMeshShape*>& RocketSim::GetArenaCollisionShapes(GameMode gameMode) {
@@ -105,12 +106,11 @@ void RocketSim::InitFromMem(const std::map<GameMode, std::vector<FileData>>& mes
 
 	_collisionMeshesFolder = "<MESH FILES LOADED FROM MEMORY>";
 
-	_beginInitMutex.lock();
+	std::lock_guard<std::mutex> initLock(_beginInitMutex);
 	{
-		if (stage != RocketSimStage::UNINITIALIZED) {
+		if (stage.load(std::memory_order_acquire) != RocketSimStage::UNINITIALIZED) {
 			if (!silent)
 				RS_WARN("RocketSim::Init() called again after already initialized, ignoring...");
-			_beginInitMutex.unlock();
 			return;
 		}
 
@@ -118,7 +118,7 @@ void RocketSim::InitFromMem(const std::map<GameMode, std::vector<FileData>>& mes
 			RS_LOG("Initializing RocketSim version " RS_VERSION ", created by ZealanL...");
 
 
-		stage = RocketSimStage::INITIALIZING;
+		stage.store(RocketSimStage::INITIALIZING, std::memory_order_release);
 
 		uint64_t startMS = RS_CUR_MS();
 
@@ -206,13 +206,12 @@ void RocketSim::InitFromMem(const std::map<GameMode, std::vector<FileData>>& mes
 		if (!silent)
 			RS_LOG("Finished initializing RocketSim in " << (elapsedMS / 1000.f) << "s!");
 
-		stage = RocketSimStage::INITIALIZED;
+		stage.store(RocketSimStage::INITIALIZED, std::memory_order_release);
 	}
-	_beginInitMutex.unlock();
 }
 
 void RocketSim::AssertInitialized(const char* errorMsgPrefix) {
-	if (stage != RocketSimStage::INITIALIZED) {
+	if (stage.load(std::memory_order_acquire) != RocketSimStage::INITIALIZED) {
 		RS_ERR_CLOSE(errorMsgPrefix << "RocketSim has not been initialized, call RocketSim::Init() first")
 	}
 }

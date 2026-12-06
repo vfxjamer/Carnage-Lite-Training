@@ -22,11 +22,14 @@ namespace RLGC {
 		virtual std::vector<float> GetAllRewards(const GameState& state, bool isFinal) {
 
 			std::vector<float> rewards = std::vector<float>(state.players.size());
-			for (int i = 0; i < state.players.size(); i++) {
-				rewards[i] = GetReward(state.players[i], state, isFinal);
-			}
-
+			GetAllRewardsInto(state, isFinal, rewards.data(), (int)state.players.size());
 			return rewards;
+		}
+
+		virtual void GetAllRewardsInto(const GameState& state, bool isFinal, float* outRewards, int numPlayers) {
+			for (int i = 0; i < numPlayers; i++) {
+				outRewards[i] = GetReward(state.players[i], state, isFinal);
+			}
 		}
 
 		virtual std::string GetName() {

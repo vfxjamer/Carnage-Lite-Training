@@ -2,27 +2,42 @@
 #include <GigaLearnCPP/Framework.h>
 #include <RLGymCPP/BasicTypes/Lists.h>
 
-// Include torch
 #include <ATen/ATen.h>
+#include <ATen/Context.h>
 #include <ATen/autocast_mode.h>
+#include <c10/core/InferenceMode.h>
 #include <torch/utils.h>
+
+#ifdef RG_CUDA_SUPPORT
+#include <cuda_runtime.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/CUDAGeneratorImpl.h>
+#include <ATen/cuda/CUDAGraph.h>
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAEvent.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
+#endif
 
 #define RG_NO_GRAD torch::NoGradGuard _noGradGuard
 
-#define RG_AUTOCAST_ON() { \
-at::autocast::set_enabled(true); \
-at::autocast::set_autocast_gpu_dtype(torch::kBFloat16); \
-at::autocast::set_autocast_cpu_dtype(torch::kFloat); \
-}
-
-#define RG_AUTOCAST_OFF() { \
-at::autocast::clear_cache(); \
-at::autocast::set_enabled(false); \
-}
-
-#define RG_HALFPERC_TYPE torch::ScalarType::BFloat16
+#define RG_AUTOCAST_ON() do {} while (0)
+#define RG_AUTOCAST_OFF() do {} while (0)
 
 namespace GGL {
+	inline void EnforceStrictFP32() {
+		at::autocast::set_autocast_enabled(at::kCUDA, false);
+		at::autocast::set_autocast_enabled(at::kCPU, false);
+		at::globalContext().setAllowTF32CuBLAS(false);
+		at::globalContext().setAllowTF32CuDNN(false);
+		at::globalContext().setAllowTF32OneDNN(false);
+		at::globalContext().setFloat32MatmulPrecision("highest");
+#ifdef RG_CUDA_SUPPORT
+		at::globalContext().setUserEnabledCuDNN(true);
+		at::globalContext().setBenchmarkCuDNN(true);
+#endif
+	}
+
 	template <typename T>
 	inline torch::Tensor DIMLIST2_TO_TENSOR(const RLGC::DimList2<T>& list) {
 		return torch::tensor(list.data).reshape({ (int64_t)list.size[0], (int64_t)list.size[1] });

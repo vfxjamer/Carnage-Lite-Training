@@ -1,44 +1,308 @@
 #include "PPOLearner.h"
+#include "../Util/CPUKernels.h"
+#include <RLGymCPP/ThreadPool.h>
 
 #include <torch/nn/utils/convert_parameters.h>
 #include <torch/nn/utils/clip_grad.h>
+#include <torch/csrc/autograd/custom_function.h>
 #include <torch/csrc/api/include/torch/serialize.h>
-#include <torch/cuda.h>
 #include <public/GigaLearnCPP/Util/AvgTracker.h>
-
-#ifdef RG_CUDA_SUPPORT
-#include <c10/cuda/CUDAGuard.h>
-#include <c10/cuda/CUDAStream.h>
-#endif
-
 #include <algorithm>
-#include <exception>
-#include <thread>
+#include <array>
+#include <cmath>
+#include <cstring>
 
 using namespace torch;
 
 namespace {
-	void CopyModelSetParams(GGL::ModelSet& src, GGL::ModelSet& dst, torch::Device dstDevice, bool clearDstGrads) {
-		RG_NO_GRAD;
-		for (auto& kv : src.map) {
-			GGL::Model* srcModel = kv.second;
-			GGL::Model* dstModel = dst[kv.first];
-			if (!srcModel || !dstModel)
-				continue;
-
-			auto srcParams = srcModel->parameters();
-			auto dstParams = dstModel->parameters();
-			for (size_t i = 0; i < srcParams.size(); i++) {
-				dstParams[i].copy_(srcParams[i].to(dstDevice));
-				if (clearDstGrads && dstParams[i].grad().defined())
-					dstParams[i].mutable_grad().zero_();
-			}
-			dstModel->_seqHalfOutdated = true;
+	torch::Tensor ComputeEntropyFromLogProbs(const torch::Tensor& probs, const torch::Tensor& logProbsAll, const torch::Tensor& boolActionMasks, bool maskEntropy) {
+		auto entropy = -(logProbsAll * probs).sum(-1);
+		if (maskEntropy) {
+			auto validCounts = boolActionMasks.to(torch::kFloat32).sum(-1);
+			auto safeDenom = validCounts.clamp_min(2.0f).log();
+			entropy = (entropy / safeDenom) * (validCounts > 1.0f).to(torch::kFloat32);
+		} else {
+			entropy /= logf((float)std::max<int64_t>(2, boolActionMasks.size(-1)));
 		}
+		return entropy.mean();
 	}
+
+	struct FusedCPUPPOPolicyHead : public torch::autograd::Function<FusedCPUPPOPolicyHead> {
+		static torch::Tensor forward(
+			torch::autograd::AutogradContext* ctx,
+			torch::Tensor logits,
+			torch::Tensor actionMasks,
+			torch::Tensor acts,
+			torch::Tensor oldProbs,
+			torch::Tensor advantages,
+			torch::Tensor statsOut,
+			double policyTemp,
+			double entropyScale,
+			double clipRange,
+			double batchSizeRatio,
+			bool maskEntropy
+		) {
+			torch::Tensor logitsC = logits.contiguous();
+			const int64_t M = logitsC.size(0);
+			const int64_t A = logitsC.size(1);
+			torch::Tensor dLogits = torch::empty_like(logitsC);
+
+			const float* logitsPtr = logitsC.const_data_ptr<float>();
+			const uint8_t* maskPtr = actionMasks.const_data_ptr<uint8_t>();
+			const int64_t* actPtr  = acts.const_data_ptr<int64_t>();
+			const float* oldLpPtr  = oldProbs.const_data_ptr<float>();
+			const float* advPtr    = advantages.const_data_ptr<float>();
+			float* dLogitsPtr      = dLogits.data_ptr<float>();
+
+			const float invTemp = 1.0f / (float)policyTemp;
+			const float invM = 1.0f / (float)M;
+			const float wOverM = (float)batchSizeRatio * invM;
+			const float entScale = (float)entropyScale;
+			const float clipR = (float)clipRange;
+			const float clipLow = 1.0f - clipR;
+			const float clipHigh = 1.0f + clipR;
+			const float fullLogA = std::log((float)std::max<int64_t>(2, A));
+			constexpr float ACTION_MIN_PROB = 1e-11f;
+			constexpr float ACTION_DISABLED_LOGIT = -1e10f;
+			const float minProbLog = std::log(ACTION_MIN_PROB);
+			const float minProbEnt = -ACTION_MIN_PROB * minProbLog;
+
+			constexpr int64_t CHUNK_ROWS = 256;
+			const int numChunks = (int)((M + CHUNK_ROWS - 1) / CHUNK_ROWS);
+			std::vector<std::array<double, 4>> chunkStats((size_t)numChunks, { 0.0, 0.0, 0.0, 0.0 });
+
+			auto processChunk = [&](int chunkIdx) {
+				const int64_t rowStart = (int64_t)chunkIdx * CHUNK_ROWS;
+				const int64_t rowEnd = std::min<int64_t>(M, rowStart + CHUNK_ROWS);
+
+				thread_local std::vector<float> tlS, tlP, tlLp, tlGp;
+				tlS.resize((size_t)A);
+				tlP.resize((size_t)A);
+				tlLp.resize((size_t)A);
+				tlGp.resize((size_t)A);
+				float* sBuf = tlS.data();
+				float* pBuf = tlP.data();
+				float* lpBuf = tlLp.data();
+				float* gpBuf = tlGp.data();
+
+				double locEnt = 0.0, locPol = 0.0, locKL = 0.0, locClip = 0.0;
+
+				for (int64_t i = rowStart; i < rowEnd; i++) {
+					const float* rLogits = logitsPtr + i * A;
+					const uint8_t* rMask = maskPtr + i * A;
+					float* rDLogits = dLogitsPtr + i * A;
+					const int64_t actIdx = actPtr[i];
+
+					float maxLogit = -1e30f;
+					int64_t enabledCount = 0;
+					for (int64_t a = 0; a < A; a++) {
+						float s = rLogits[a] * invTemp;
+						if (rMask[a]) {
+							sBuf[a] = s;
+							if (s > maxLogit)
+								maxLogit = s;
+							enabledCount++;
+						} else {
+							sBuf[a] = s + ACTION_DISABLED_LOGIT;
+						}
+					}
+
+					if (enabledCount == 0) {
+						for (int64_t a = 0; a < A; a++) {
+							if (sBuf[a] > maxLogit)
+								maxLogit = sBuf[a];
+						}
+					}
+
+					float sumExp = 0.0f;
+					if (enabledCount > 0) {
+#if defined(__AVX2__)
+						alignas(32) float tmpIn[8], tmpOut[8];
+						int64_t a = 0;
+						for (; a + 8 <= A; a += 8) {
+							uint64_t m8;
+							std::memcpy(&m8, rMask + a, sizeof(m8));
+							if (m8 == 0) {
+								std::memset(sBuf + a, 0, 8 * sizeof(float));
+								continue;
+							}
+							for (int k = 0; k < 8; k++)
+								tmpIn[k] = rMask[a + k] ? (sBuf[a + k] - maxLogit) : -88.0f;
+							__m256 e = GGL::CPUKernels::FastExpAVX2(_mm256_load_ps(tmpIn));
+							_mm256_store_ps(tmpOut, e);
+							for (int k = 0; k < 8; k++) {
+								if (rMask[a + k]) {
+									sBuf[a + k] = tmpOut[k];
+									sumExp += tmpOut[k];
+								} else {
+									sBuf[a + k] = 0.0f;
+								}
+							}
+						}
+						for (; a < A; a++) {
+							if (rMask[a]) {
+								float ev = std::exp(sBuf[a] - maxLogit);
+								sBuf[a] = ev;
+								sumExp += ev;
+							} else {
+								sBuf[a] = 0.0f;
+							}
+						}
+#else
+						for (int64_t a = 0; a < A; a++) {
+							if (rMask[a]) {
+								float ev = std::exp(sBuf[a] - maxLogit);
+								sBuf[a] = ev;
+								sumExp += ev;
+							} else {
+								sBuf[a] = 0.0f;
+							}
+						}
+#endif
+					} else {
+						for (int64_t a = 0; a < A; a++) {
+							float ev = std::exp(sBuf[a] - maxLogit);
+							sBuf[a] = ev;
+							sumExp += ev;
+						}
+					}
+
+					const float invSum = 1.0f / sumExp;
+					float rawEntropy = (enabledCount > 0) ? ((float)(A - enabledCount) * minProbEnt) : 0.0f;
+
+					for (int64_t a = 0; a < A; a++) {
+						if (enabledCount > 0 && !rMask[a]) {
+							pBuf[a] = ACTION_MIN_PROB;
+							lpBuf[a] = minProbLog;
+							gpBuf[a] = 0.0f;
+						} else {
+							float rawS = sBuf[a] * invSum;
+							sBuf[a] = rawS;
+							if (rawS >= ACTION_MIN_PROB && rawS <= 1.0f) {
+								float lp = std::log(rawS);
+								pBuf[a] = rawS;
+								lpBuf[a] = lp;
+								rawEntropy -= rawS * lp;
+								gpBuf[a] = 1.0f;
+							} else if (rawS < ACTION_MIN_PROB) {
+								pBuf[a] = ACTION_MIN_PROB;
+								lpBuf[a] = minProbLog;
+								rawEntropy += minProbEnt;
+								gpBuf[a] = 0.0f;
+							} else {
+								pBuf[a] = 1.0f;
+								lpBuf[a] = 0.0f;
+								gpBuf[a] = 0.0f;
+							}
+						}
+					}
+
+					const bool zeroMaskedEnt = (maskEntropy && enabledCount <= 1);
+					const float denom = maskEntropy ? (zeroMaskedEnt ? 1.0f : std::log((float)enabledCount)) : fullLogA;
+					const float ent_i = zeroMaskedEnt ? 0.0f : (rawEntropy / denom);
+
+					const float lpAct = lpBuf[actIdx];
+					const float logRatio = lpAct - oldLpPtr[i];
+					const float ratio = std::exp(logRatio);
+					const float adv = advPtr[i];
+					const float clippedRatio = (ratio < clipLow) ? clipLow : ((ratio > clipHigh) ? clipHigh : ratio);
+					const float surr1 = ratio * adv;
+					const float surr2 = clippedRatio * adv;
+					const float polObj = (surr1 < surr2) ? surr1 : surr2;
+
+					locEnt += (double)ent_i;
+					locPol += (double)(-polObj);
+					locKL += (double)((ratio - 1.0f) - logRatio);
+					locClip += (std::abs(ratio - 1.0f) > clipR) ? 1.0 : 0.0;
+
+					const float entCoeff = zeroMaskedEnt ? 0.0f : ((entScale * wOverM) / denom);
+					const bool useSurr1 = (surr1 < surr2) || (ratio >= clipLow && ratio <= clipHigh);
+					const float gradLpAct = useSurr1 ? (-wOverM * adv * ratio) : 0.0f;
+
+					float dot = 0.0f;
+					for (int64_t a = 0; a < A; a++) {
+						if (enabledCount > 0 && !rMask[a]) {
+							gpBuf[a] = 0.0f;
+							continue;
+						}
+						float cm = gpBuf[a];
+						float g = cm * entCoeff * (lpBuf[a] + 1.0f);
+						if (a == actIdx)
+							g += cm * (gradLpAct / pBuf[a]);
+						gpBuf[a] = g;
+						dot += sBuf[a] * g;
+					}
+
+					int64_t a = 0;
+#if defined(__AVX2__)
+					const __m256 vDot = _mm256_set1_ps(dot);
+					const __m256 vInvT = _mm256_set1_ps(invTemp);
+					for (; a + 8 <= A; a += 8) {
+						__m256 vs = _mm256_loadu_ps(sBuf + a);
+						__m256 vg = _mm256_sub_ps(_mm256_loadu_ps(gpBuf + a), vDot);
+						_mm256_storeu_ps(rDLogits + a, _mm256_mul_ps(vInvT, _mm256_mul_ps(vs, vg)));
+					}
+#endif
+					for (; a < A; a++)
+						rDLogits[a] = invTemp * sBuf[a] * (gpBuf[a] - dot);
+				}
+
+				chunkStats[chunkIdx][0] = locEnt;
+				chunkStats[chunkIdx][1] = locPol;
+				chunkStats[chunkIdx][2] = locKL;
+				chunkStats[chunkIdx][3] = locClip;
+			};
+
+			if (numChunks > 1)
+				RLGC::g_ThreadPool.StartBatchedJobsRange(0, numChunks, processChunk, false);
+			else
+				processChunk(0);
+
+			double totalEnt = 0.0, totalPol = 0.0, totalKL = 0.0, totalClip = 0.0;
+			for (int c = 0; c < numChunks; c++) {
+				totalEnt += chunkStats[c][0];
+				totalPol += chunkStats[c][1];
+				totalKL += chunkStats[c][2];
+				totalClip += chunkStats[c][3];
+			}
+
+			float* stPtr = statsOut.data_ptr<float>();
+			stPtr[0] = (float)(totalEnt * invM);
+			stPtr[1] = (float)(totalPol * invM);
+			stPtr[2] = (float)(totalKL * invM);
+			stPtr[3] = (float)(totalClip * invM);
+
+			ctx->save_for_backward({ dLogits });
+			const float ppoLossVal = (stPtr[1] - stPtr[0] * entScale) * (float)batchSizeRatio;
+			return torch::scalar_tensor(ppoLossVal, logits.options());
+		}
+
+		static torch::autograd::variable_list backward(
+			torch::autograd::AutogradContext* ctx,
+			torch::autograd::variable_list grad_outputs
+		) {
+			torch::Tensor dLogits = ctx->get_saved_variables()[0];
+			float go = grad_outputs[0].item<float>();
+			if (go != 1.0f)
+				dLogits = dLogits * go;
+			return { dLogits, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} };
+		}
+	};
 }
 
-GGL::PPOLearner::PPOLearner(int obsSize, int numActions, PPOLearnerConfig _config, Device _device) : config(_config), device(_device) {
+GGL::PPOLearner::PPOLearner(int obsSize, int numActions, PPOLearnerConfig _config, Device _device) :
+	config(_config), device(_device), obsSize(obsSize), numActions(numActions) {
+
+	RG_ASSERT(obsSize > 0 && numActions > 0);
+	RG_ASSERT(config.epochs > 0 && config.batchSize > 0);
+	RG_ASSERT(config.policyTemperature > 0.0f && config.clipRange >= 0.0f);
+
+	EnforceStrictFP32();
+
+	if (config.useHalfPrecision) {
+		RG_LOG("PPOLearner: Forcing useHalfPrecision=false to maintain strict FP32 stability.");
+		config.useHalfPrecision = false;
+	}
 
 	if (config.miniBatchSize == 0)
 		config.miniBatchSize = config.batchSize;
@@ -46,11 +310,25 @@ GGL::PPOLearner::PPOLearner(int obsSize, int numActions, PPOLearnerConfig _confi
 	if (config.batchSize % config.miniBatchSize != 0)
 		RG_ERR_CLOSE("PPOLearner: config.batchSize (" << config.batchSize << ") must be a multiple of config.miniBatchSize (" << config.miniBatchSize << ")");
 
-	MakeModels(true, obsSize, numActions, config.sharedHead, config.policy, config.critic, device, models);
+#ifdef RG_CUDA_SUPPORT
+	if (device.is_cuda())
+		InitCUDAState();
+#endif
 
+	MakeModels(true, obsSize, numActions, config.sharedHead, config.policy, config.critic, device, models);
+	policyModel_ = models["policy"];
+	criticModel_ = models["critic"];
+	sharedModel_ = models["shared_head"];
 	SetLearningRates(config.policyLR, config.criticLR);
 
-	// Print param counts
+	policyParams_ = policyModel_->parameters();
+	criticParams_ = criticModel_->parameters();
+	if (sharedModel_)
+		sharedParams_ = sharedModel_->parameters();
+	policyGradsScratch_.reserve(policyParams_.size());
+	criticGradsScratch_.reserve(criticParams_.size());
+	sharedGradsScratch_.reserve(sharedParams_.size());
+
 	RG_LOG("Model parameter counts:");
 	uint64_t total = 0;
 	for (auto model : this->models) {
@@ -65,48 +343,67 @@ GGL::PPOLearner::PPOLearner(int obsSize, int numActions, PPOLearnerConfig _confi
 		MakeModels(false, obsSize, numActions, config.sharedHead, config.policy, config.critic, device, guidingPolicyModels);
 		guidingPolicyModels.Load(config.guidingPolicyPath, false, false);
 	}
-
-#ifdef RG_CUDA_SUPPORT
-	if (device.is_cuda() && torch::cuda::device_count() > 1) {
-		const int numDevices = static_cast<int>(torch::cuda::device_count());
-		const int primaryIdx = device.has_index() ? static_cast<int>(device.index()) : 0;
-		for (int devIdx = 0; devIdx < numDevices; devIdx++) {
-			if (devIdx == primaryIdx)
-				continue;
-
-			torch::Device peerDevice(torch::kCUDA, static_cast<torch::DeviceIndex>(devIdx));
-			ModelSet peerSet = {};
-			MakeModels(true, obsSize, numActions, config.sharedHead, config.policy, config.critic, peerDevice, peerSet);
-			peerModels.push_back(std::move(peerSet));
-
-			if (config.useGuidingPolicy) {
-				ModelSet peerGuide = {};
-				MakeModels(false, obsSize, numActions, config.sharedHead, config.policy, config.critic, peerDevice, peerGuide);
-				CopyModelSetParams(guidingPolicyModels, peerGuide, peerDevice, false);
-				peerGuidingModels.push_back(std::move(peerGuide));
-			}
-		}
-
-		if (!peerModels.empty()) {
-			RG_LOG("PPOLearner: Multi-GPU minibatch parallelism enabled across "
-				<< (1 + peerModels.size()) << " CUDA devices");
-		}
-	}
-#endif
 }
 
 GGL::PPOLearner::~PPOLearner() {
-	for (auto& peerSet : peerModels)
-		peerSet.Free();
-	for (auto& peerGuide : peerGuidingModels)
-		peerGuide.Free();
+#ifdef RG_CUDA_SUPPORT
+	if (device.is_cuda()) {
+		c10::cuda::CUDAGuard devGuard(device);
+		cudaDeviceSynchronize();
+		gaeGraphState.Reset();
+		inferGraphs[0].reset();
+		inferGraphs[1].reset();
+		trainGraph.reset();
+		optStepGraph.reset();
+	}
+#endif
+	models.Free();
+	guidingPolicyModels.Free();
+}
+
+void GGL::PPOLearner::RawClipGradNormCPU(const std::vector<torch::Tensor>& params, float maxNorm) {
+	if (params.empty())
+		return;
+	double sumSq = 0.0;
+	for (const auto& p : params) {
+		const auto& g = p.grad();
+		if (g.defined())
+			sumSq += CPUKernels::ComputeGradNormSqAVX2(g.const_data_ptr<float>(), g.numel());
+	}
+	const float totalNorm = (float)std::sqrt(sumSq);
+	if (totalNorm > maxNorm) {
+		const float clipCoef = maxNorm / (totalNorm + 1e-6f);
+		for (const auto& p : params) {
+			const auto& g = p.grad();
+			if (g.defined())
+				CPUKernels::ScaleTensorAVX2(g.data_ptr<float>(), g.numel(), clipCoef);
+		}
+	}
+}
+
+void GGL::PPOLearner::GraphSafeClipGradNorm(const std::vector<torch::Tensor>& params, std::vector<torch::Tensor>& gradScratch, float maxNorm) {
+	if (params.empty())
+		return;
+	RG_NO_GRAD;
+	gradScratch.clear();
+	for (const auto& p : params) {
+		if (p.grad().defined())
+			gradScratch.push_back(p.grad());
+	}
+	if (gradScratch.empty())
+		return;
+
+	const std::vector<torch::Tensor> norms = torch::_foreach_norm(gradScratch, 2);
+	torch::Tensor totalNorm = torch::linalg_vector_norm(torch::stack(norms), 2);
+	torch::Tensor clipCoef = torch::clamp_max(maxNorm / (totalNorm + 1e-6f), 1.0f);
+	torch::_foreach_mul_(gradScratch, clipCoef);
 }
 
 void GGL::PPOLearner::MakeModels(
 	bool makeCritic,
-	int obsSize, int numActions, 
+	int obsSize, int numActions,
 	PartialModelConfig sharedHeadConfig, PartialModelConfig policyConfig, PartialModelConfig criticConfig,
-	torch::Device device, 
+	torch::Device device,
 	ModelSet& outModels) {
 
 	ModelConfig fullPolicyConfig = policyConfig;
@@ -118,7 +415,6 @@ void GGL::PPOLearner::MakeModels(
 	fullCriticConfig.numOutputs = 1;
 
 	if (sharedHeadConfig.IsValid()) {
-
 		ModelConfig fullSharedHeadConfig = sharedHeadConfig;
 		fullSharedHeadConfig.numInputs = obsSize;
 		fullSharedHeadConfig.numOutputs = 0;
@@ -140,334 +436,1324 @@ void GGL::PPOLearner::MakeModels(
 torch::Tensor GGL::PPOLearner::InferPolicyProbsFromModels(
 	ModelSet& models,
 	torch::Tensor obs, torch::Tensor actionMasks,
-	float temperature, bool halfPrec) {
+	float temperature, bool /*halfPrec*/) {
 
-	actionMasks = actionMasks.to(torch::kBool);
+	torch::Tensor boolMasks = actionMasks.to(torch::kBool);
 
 	constexpr float ACTION_MIN_PROB = 1e-11f;
 	constexpr float ACTION_DISABLED_LOGIT = -1e10f;
 
 	if (models["shared_head"])
-		obs = models["shared_head"]->Forward(obs, halfPrec);
+		obs = models["shared_head"]->Forward(obs, false);
 
-	auto logits = models["policy"]->Forward(obs, halfPrec) / temperature;
-
-	auto result = torch::softmax(logits + ACTION_DISABLED_LOGIT * actionMasks.logical_not(), -1);
-	return result.view({ -1, models["policy"]->config.numOutputs }).clamp(ACTION_MIN_PROB, 1);
+	auto logits = models["policy"]->Forward(obs, false) / temperature;
+	auto result = torch::softmax(logits + ACTION_DISABLED_LOGIT * boolMasks.logical_not(), -1);
+	return result.view({ -1, models["policy"]->config.numOutputs }).clamp(ACTION_MIN_PROB, 1.0f);
 }
 
 void GGL::PPOLearner::InferActionsFromModels(
 	ModelSet& models,
-	torch::Tensor obs, torch::Tensor actionMasks, 
-	bool deterministic, float temperature, bool halfPrec,
+	torch::Tensor obs, torch::Tensor actionMasks,
+	bool deterministic, float temperature, bool /*halfPrec*/,
 	torch::Tensor* outActions, torch::Tensor* outLogProbs) {
 
-	auto probs = InferPolicyProbsFromModels(models, obs, actionMasks, temperature, halfPrec);
+	auto probs = InferPolicyProbsFromModels(models, obs, actionMasks, temperature, false);
+	auto validMasks = actionMasks.to(torch::kBool);
+	auto hasAnyValid = validMasks.any(-1, /*keepdim=*/true);
+	auto maskedProbs = torch::where(hasAnyValid, probs * validMasks.to(torch::kFloat32), probs);
 
+	torch::Tensor action;
 	if (deterministic) {
-		auto action = probs.argmax(1);
-		if (outActions)
-			*outActions = action.flatten();
+		action = maskedProbs.argmax(1);
 	} else {
-		auto action = torch::multinomial(probs, 1, true);
-		auto logProb = torch::log(probs).gather(-1, action);
-		if (outActions)
-			*outActions = action.flatten();
-
-		if (outLogProbs)
-			*outLogProbs = logProb.flatten();
+		// Graph-safe Exponential Race categorical sampling (avoids torch::multinomial GPU->CPU sync)
+		auto expNoise = torch::empty_like(maskedProbs).exponential_(1.0f).clamp_min_(1e-12f);
+		action = (maskedProbs / expNoise).argmax(-1);
+	}
+	if (outActions)
+		*outActions = action.flatten();
+	if (outLogProbs) {
+		auto logProb = torch::log(probs).gather(-1, action.unsqueeze(-1));
+		*outLogProbs = logProb.flatten();
 	}
 }
 
 void GGL::PPOLearner::InferActions(torch::Tensor obs, torch::Tensor actionMasks, torch::Tensor* outActions, torch::Tensor* outLogProbs, ModelSet* models) {
-	InferActionsFromModels(models ? *models : this->models, obs, actionMasks, config.deterministic, config.policyTemperature, config.useHalfPrecision, outActions, outLogProbs);
-}
-
-torch::Tensor GGL::PPOLearner::InferCriticFromModels(ModelSet& targetModels, torch::Tensor obs, bool halfPrec) {
-	if (targetModels["shared_head"])
-		obs = targetModels["shared_head"]->Forward(obs, halfPrec);
-
-	return targetModels["critic"]->Forward(obs, halfPrec).flatten();
+	InferActionsFromModels(models ? *models : this->models, obs, actionMasks, config.deterministic, config.policyTemperature, false, outActions, outLogProbs);
 }
 
 torch::Tensor GGL::PPOLearner::InferCritic(torch::Tensor obs) {
-	return InferCriticFromModels(models, obs, config.useHalfPrecision);
-}
-
-void GGL::PPOLearner::SyncPeerModels(size_t activePeerCount) {
-	for (size_t i = 0; i < activePeerCount && i < peerModels.size(); i++) {
-		auto* peerPolicy = peerModels[i]["policy"];
-		if (!peerPolicy)
-			continue;
-		CopyModelSetParams(models, peerModels[i], peerPolicy->device, true);
-	}
-}
-
-void GGL::PPOLearner::ReducePeerGradients(size_t activePeerCount) {
-	RG_NO_GRAD;
-	for (size_t p = 0; p < activePeerCount && p < peerModels.size(); p++) {
-		for (auto& kv : models.map) {
-			Model* mainModel = kv.second;
-			Model* peerModel = peerModels[p][kv.first];
-			if (!mainModel || !peerModel)
-				continue;
-
-			auto mainParams = mainModel->parameters();
-			auto peerParams = peerModel->parameters();
-			for (size_t i = 0; i < mainParams.size(); i++) {
-				if (!peerParams[i].grad().defined())
-					continue;
-				auto gradOnMain = peerParams[i].grad().to(device);
-				if (mainParams[i].grad().defined())
-					mainParams[i].mutable_grad().add_(gradOnMain);
-				else
-					mainParams[i].mutable_grad() = gradOnMain.clone();
-				peerParams[i].mutable_grad().zero_();
+	if (obs.is_cpu() && obs.dim() == 2 && obs.scalar_type() == torch::kFloat32) {
+		torch::Tensor obsC = obs.contiguous();
+		const int N = (int)obsC.size(0);
+		const CPUKernels::PackedMLP* sMlp = sharedModel_ ? &sharedModel_->GetOrBuildPackedMLP() : nullptr;
+		const CPUKernels::PackedMLP& cMlp = criticModel_->GetOrBuildPackedMLP();
+		if ((!sMlp || sMlp->valid) && cMlp.valid) {
+			torch::Tensor outVals = torch::empty({ N }, torch::kFloat32);
+			const float* curIn = obsC.const_data_ptr<float>();
+			int curDim = obsSize;
+			if (sMlp) {
+				int outD = 0;
+				const float* sOut = CPUKernels::EvalPackedMLP(*sMlp, curIn, N, curDim, cpuScratchA_, cpuScratchB_, outD);
+				cpuSharedOut_.assign(sOut, sOut + (size_t)N * outD);
+				curIn = cpuSharedOut_.data();
+				curDim = outD;
 			}
+			int cOutD = 0;
+			const float* cOut = CPUKernels::EvalPackedMLP(cMlp, curIn, N, curDim, cpuScratchA_, cpuScratchB_, cOutD);
+			std::memcpy(outVals.data_ptr<float>(), cOut, (size_t)N * sizeof(float));
+			return outVals;
 		}
 	}
+	if (sharedModel_)
+		obs = sharedModel_->Forward(obs, false);
+	return criticModel_->Forward(obs, false).flatten();
 }
 
-torch::Tensor ComputeEntropy(torch::Tensor probs, torch::Tensor actionMasks, bool maskEntropy) {
-	// Compute log probs and entropy
-	auto entropy = -(probs.log() * probs).sum(-1);
+void GGL::PPOLearner::InferRolloutStepCPU(
+	const torch::Tensor& obs,
+	const torch::Tensor& actionMasks,
+	torch::Tensor& outActionsI64,
+	int32_t* outActionsI32Ptr,
+	torch::Tensor& outLogProbs,
+	torch::Tensor& outValues,
+	std::mt19937_64& rng
+) {
+	InferRolloutStepCPURaw(
+		obs.const_data_ptr<float>(),
+		actionMasks.const_data_ptr<uint8_t>(),
+		outActionsI64.data_ptr<int64_t>(),
+		outActionsI32Ptr,
+		outLogProbs.data_ptr<float>(),
+		outValues.data_ptr<float>(),
+		obs.size(0),
+		rng
+	);
+}
 
-	if (maskEntropy) {
-		// Account for action masking in entropy
-		// We will effectively narrow the entropy to the scope of the valid actions
-		// This way states with more masked actions don't just have inherently lower entropy
-		entropy /= actionMasks.to(torch::kFloat32).sum(-1).log();
-	} else {
-		entropy /= logf(actionMasks.size(-1));
+void GGL::PPOLearner::InferRolloutStepCPURaw(
+	const float* obsPtr,
+	const uint8_t* maskPtr,
+	int64_t* actI64Ptr,
+	int32_t* outActionsI32Ptr,
+	float* logProbPtr,
+	float* outValuesPtr,
+	int64_t N,
+	std::mt19937_64& rng
+) {
+	if (N <= 0)
+		return;
+	const int NInt = (int)N;
+	const int64_t A = numActions;
+	const float invTemp = 1.0f / config.policyTemperature;
+
+	const CPUKernels::PackedMLP* sMlp = sharedModel_ ? &sharedModel_->GetOrBuildPackedMLP() : nullptr;
+	const CPUKernels::PackedMLP& pMlp = policyModel_->GetOrBuildPackedMLP();
+	const CPUKernels::PackedMLP& cMlp = criticModel_->GetOrBuildPackedMLP();
+
+	if ((!sMlp || sMlp->valid) && pMlp.valid && cMlp.valid) {
+		// Pre-draw random words sequentially so RNG stream is invariant across thread counts
+		static thread_local std::vector<uint64_t> tlRandWords;
+		tlRandWords.resize((size_t)N);
+		if (!config.deterministic) {
+			for (int64_t i = 0; i < N; i++)
+				tlRandWords[i] = rng();
+		}
+		const uint64_t* randPtr = tlRandWords.data();
+
+		const int numThreads = RLGC::g_ThreadPool.GetNumThreads();
+		if (N >= 16 && numThreads > 1) {
+			constexpr int64_t CHUNK_SIZE = 32;
+			const int numChunks = (int)((N + CHUNK_SIZE - 1) / CHUNK_SIZE);
+			RLGC::g_ThreadPool.StartBatchedJobsRange(0, numChunks, [=](int cIdx) {
+				const int64_t rowStart = (int64_t)cIdx * CHUNK_SIZE;
+				const int64_t rowEnd = std::min<int64_t>(N, rowStart + CHUNK_SIZE);
+				const int cN = (int)(rowEnd - rowStart);
+
+				thread_local std::vector<float> tlA, tlB, tlShared, tlLogits, tlRow;
+				tlRow.resize((size_t)A);
+				float* rp = tlRow.data();
+
+				const float* headIn = obsPtr + (size_t)rowStart * obsSize;
+				int headDim = obsSize;
+				if (sMlp) {
+					int outD = 0;
+					const float* sOut = CPUKernels::EvalPackedMLP(*sMlp, headIn, cN, headDim, tlA, tlB, outD);
+					tlShared.assign(sOut, sOut + (size_t)cN * outD);
+					headIn = tlShared.data();
+					headDim = outD;
+				}
+				int pOutD = 0;
+				const float* pOut = CPUKernels::EvalPackedMLP(pMlp, headIn, cN, headDim, tlA, tlB, pOutD);
+				tlLogits.assign(pOut, pOut + (size_t)cN * pOutD);
+
+				int cOutD = 0;
+				const float* cOut = CPUKernels::EvalPackedMLP(cMlp, headIn, cN, headDim, tlA, tlB, cOutD);
+				std::memcpy(outValuesPtr + rowStart, cOut, (size_t)cN * sizeof(float));
+
+				for (int r = 0; r < cN; r++) {
+					const int64_t gIdx = rowStart + r;
+					int64_t chosen = 0;
+					float lp = 0.0f;
+					CPUKernels::MaskedSoftmaxSampleRow(
+						tlLogits.data() + (size_t)r * A,
+						maskPtr + (size_t)gIdx * A,
+						A, invTemp, config.deterministic,
+						rp, chosen, lp,
+						config.deterministic ? 0ULL : randPtr[gIdx]
+					);
+					actI64Ptr[gIdx] = chosen;
+					outActionsI32Ptr[gIdx] = (int32_t)chosen;
+					logProbPtr[gIdx] = lp;
+				}
+			}, false);
+			return;
+		}
+
+		const float* headIn = obsPtr;
+		int headDim = obsSize;
+		if (sMlp) {
+			int outD = 0;
+			const float* sOut = CPUKernels::EvalPackedMLP(*sMlp, headIn, NInt, headDim, cpuScratchA_, cpuScratchB_, outD);
+			cpuSharedOut_.assign(sOut, sOut + (size_t)NInt * outD);
+			headIn = cpuSharedOut_.data();
+			headDim = outD;
+		}
+		int pOutD = 0;
+		const float* pOut = CPUKernels::EvalPackedMLP(pMlp, headIn, NInt, headDim, cpuScratchA_, cpuScratchB_, pOutD);
+		cpuLogits_.assign(pOut, pOut + (size_t)NInt * pOutD);
+		const float* logitsPtr = cpuLogits_.data();
+
+		int cOutD = 0;
+		const float* cOut = CPUKernels::EvalPackedMLP(cMlp, headIn, NInt, headDim, cpuScratchA_, cpuScratchB_, cOutD);
+		std::memcpy(outValuesPtr, cOut, (size_t)NInt * sizeof(float));
+
+		cpuSoftmaxRow_.resize((size_t)A);
+		float* rp = cpuSoftmaxRow_.data();
+		for (int64_t i = 0; i < N; i++) {
+			int64_t chosen = 0;
+			float lp = 0.0f;
+			CPUKernels::MaskedSoftmaxSampleRow(
+				logitsPtr + i * A, maskPtr + i * A, A,
+				invTemp, config.deterministic, rp, chosen, lp,
+				config.deterministic ? 0ULL : randPtr[i]
+			);
+			actI64Ptr[i] = chosen;
+			outActionsI32Ptr[i] = (int32_t)chosen;
+			logProbPtr[i] = lp;
+		}
+		return;
 	}
 
-	return entropy.mean();
+	c10::InferenceMode inferGuard(true);
+	torch::Tensor obsT = torch::from_blob(const_cast<float*>(obsPtr), { N, obsSize }, torch::kFloat32);
+	torch::Tensor sharedOut;
+	if (sharedModel_)
+		sharedOut = sharedModel_->Forward(obsT, false);
+
+	torch::Tensor policyIn = sharedOut.defined() ? sharedOut : obsT;
+	torch::Tensor criticIn = sharedOut.defined() ? sharedOut : obsT;
+
+	torch::Tensor logits = policyModel_->Forward(policyIn, false).contiguous();
+	torch::Tensor values = criticModel_->Forward(criticIn, false).flatten().contiguous();
+	std::memcpy(outValuesPtr, values.const_data_ptr<float>(), (size_t)N * sizeof(float));
+	const float* lPtr = logits.const_data_ptr<float>();
+	cpuLogits_.assign(lPtr, lPtr + (size_t)N * A);
+
+	cpuSoftmaxRow_.resize((size_t)A);
+	float* rp = cpuSoftmaxRow_.data();
+	for (int64_t i = 0; i < N; i++) {
+		int64_t chosen = 0;
+		float lp = 0.0f;
+		CPUKernels::MaskedSoftmaxSampleRow(
+			cpuLogits_.data() + i * A, maskPtr + i * A, A,
+			invTemp, config.deterministic, rp, chosen, lp,
+			config.deterministic ? 0ULL : rng()
+		);
+		actI64Ptr[i] = chosen;
+		outActionsI32Ptr[i] = (int32_t)chosen;
+		logProbPtr[i] = lp;
+	}
 }
 
+void GGL::PPOLearner::EnsureCPUMinibatchBuffers(int64_t miniBatchSize) {
+	if (staticTrainObs.defined() && staticTrainObs.size(0) == miniBatchSize && staticTrainObs.device() == device)
+		return;
+	RG_NO_GRAD;
+	auto f32Opts = torch::TensorOptions().dtype(torch::kFloat32).device(device);
+	auto i64Opts = torch::TensorOptions().dtype(torch::kInt64).device(device);
+	auto u8Opts  = torch::TensorOptions().dtype(torch::kUInt8).device(device);
+
+	staticTrainObs         = torch::empty({ miniBatchSize, obsSize }, f32Opts);
+	staticTrainActs        = torch::empty({ miniBatchSize }, i64Opts);
+	staticTrainMasks       = torch::empty({ miniBatchSize, numActions }, u8Opts);
+	staticTrainOldLogProbs = torch::empty({ miniBatchSize }, f32Opts);
+	staticTrainAdvantages  = torch::empty({ miniBatchSize }, f32Opts);
+	staticTrainTargetVals  = torch::empty({ miniBatchSize }, f32Opts);
+}
+
+#ifdef RG_CUDA_SUPPORT
+
+void GGL::PPOLearner::InitCUDAState() {
+	c10::cuda::CUDAGuard devGuard(device);
+	h2dStream   = std::make_unique<c10::cuda::CUDAStream>(c10::cuda::getStreamFromPool(false, device.index()));
+	inferStream = std::make_unique<c10::cuda::CUDAStream>(c10::cuda::getStreamFromPool(true, device.index()));
+	d2hStream   = std::make_unique<c10::cuda::CUDAStream>(c10::cuda::getStreamFromPool(false, device.index()));
+	trainStream = std::make_unique<c10::cuda::CUDAStream>(c10::cuda::getStreamFromPool(false, device.index()));
+
+	inferMempool = at::cuda::graph_pool_handle();
+	trainMempool = at::cuda::graph_pool_handle();
+}
+
+void GGL::PPOLearner::InvalidateGraphs() {
+	if (!device.is_cuda())
+		return;
+	c10::cuda::CUDAGuard devGuard(device);
+	h2dStream->synchronize();
+	inferStream->synchronize();
+	d2hStream->synchronize();
+	if (trainStream)
+		trainStream->synchronize();
+	gaeGraphState.Reset();
+	if (inferGraphs[0]) inferGraphs[0]->reset();
+	if (inferGraphs[1]) inferGraphs[1]->reset();
+	if (trainGraph) trainGraph->reset();
+	if (optStepGraph) optStepGraph->reset();
+	inferGraphsCaptured[0] = false;
+	inferGraphsCaptured[1] = false;
+	trainGraphCaptured = false;
+	optStepGraphCaptured = false;
+	capturedExpBuf = nullptr;
+}
+
+void GGL::PPOLearner::InitRolloutPipeline(int group0Players, int group1Players, bool standardizeObs) {
+	RG_NO_GRAD;
+	c10::cuda::CUDAGuard devGuard(device);
+	InvalidateGraphs();
+
+	this->rolloutStandardizeObs = standardizeObs;
+	auto f32Opts = torch::TensorOptions().dtype(torch::kFloat32).device(device);
+	auto u8Opts  = torch::TensorOptions().dtype(torch::kUInt8).device(device);
+	auto i64Opts = torch::TensorOptions().dtype(torch::kInt64).device(device);
+	auto i32Opts = torch::TensorOptions().dtype(torch::kInt32).device(device);
+
+	int groupSizes[2] = { group0Players, group1Players };
+	int playerStarts[2] = { 0, group0Players };
+
+	for (int g = 0; g < 2; g++) {
+		int gp = groupSizes[g];
+		auto& b = inferBufs[g];
+		b.groupPlayers = gp;
+		b.playerStart = playerStarts[g];
+
+		if (gp <= 0)
+			continue;
+
+		if (standardizeObs) {
+			gpuObsMeanStd[g] = torch::zeros({ 2, obsSize }, f32Opts);
+			gpuObsMeanStd[g][1].fill_(1.0f);
+			gpuObsMean[g] = gpuObsMeanStd[g][0].unsqueeze(0);
+			gpuObsStd[g]  = gpuObsMeanStd[g][1].unsqueeze(0);
+		}
+
+		b.staticObs          = torch::zeros({ gp, obsSize }, f32Opts);
+		b.staticNormObs      = standardizeObs ? torch::zeros({ gp, obsSize }, f32Opts) : torch::Tensor();
+		b.staticActionMasks  = torch::ones({ gp, numActions }, u8Opts);
+		b.staticUniformNoise = torch::empty({ gp, numActions }, f32Opts);
+		b.staticActionsI64   = torch::zeros({ gp }, i64Opts);
+		b.staticActionsI32   = torch::zeros({ gp }, i32Opts);
+		b.staticLogProbs     = torch::zeros({ gp }, f32Opts);
+		b.staticValues       = torch::zeros({ gp }, f32Opts);
+		b.oldStagingRew      = torch::empty({ gp }, f32Opts);
+		b.oldStagingTerm     = torch::empty({ gp }, u8Opts);
+
+		inferGraphs[g] = std::make_unique<at::cuda::CUDAGraph>();
+		CaptureInferGraph(g);
+	}
+}
+
+void GGL::PPOLearner::RunInferGraphBody(int groupIdx) {
+	auto& b = inferBufs[groupIdx];
+	torch::Tensor obsIn;
+	if (rolloutStandardizeObs) {
+		torch::sub_out(b.staticNormObs, b.staticObs, gpuObsMean[groupIdx]);
+		b.staticNormObs.div_(gpuObsStd[groupIdx]);
+		obsIn = b.staticNormObs;
+	} else {
+		obsIn = b.staticObs;
+	}
+
+	torch::Tensor sharedOut;
+	if (sharedModel_)
+		sharedOut = sharedModel_->Forward(obsIn, false);
+
+	torch::Tensor policyIn = sharedOut.defined() ? sharedOut : obsIn;
+	torch::Tensor criticIn = sharedOut.defined() ? sharedOut : obsIn;
+
+	torch::Tensor logits = policyModel_->Forward(policyIn, false);
+	if (config.policyTemperature != 1.0f)
+		logits = logits / config.policyTemperature;
+	auto validMasks = b.staticActionMasks.ne(0);
+	auto hasAnyValid = validMasks.any(-1, /*keepdim=*/true);
+
+	constexpr float ACTION_MIN_PROB = 1e-11f;
+	constexpr float ACTION_DISABLED_LOGIT = -1e10f;
+	auto maskedLogits = logits.masked_fill(validMasks.logical_not(), ACTION_DISABLED_LOGIT);
+	auto probs = torch::softmax(maskedLogits, -1).clamp(ACTION_MIN_PROB, 1.0f);
+	auto validProbs = torch::where(hasAnyValid, probs * validMasks.to(torch::kFloat32), probs);
+	auto logProbsAll = probs.log();
+
+	torch::Tensor actionsI64;
+	if (config.deterministic) {
+		actionsI64 = validProbs.argmax(-1);
+	} else {
+		// Exponential Race inside graph (3 fewer full-[gp, A] elementwise ops than Gumbel-Max)
+		b.staticUniformNoise.exponential_(1.0f).clamp_min_(1e-12f);
+		actionsI64 = validProbs.div(b.staticUniformNoise).argmax(-1);
+	}
+
+	auto logProbs = logProbsAll.gather(-1, actionsI64.unsqueeze(-1)).flatten();
+	auto values = criticModel_->Forward(criticIn, false).flatten();
+
+	b.staticActionsI64.copy_(actionsI64);
+	b.staticActionsI32.copy_(actionsI64.to(torch::kInt32));
+	b.staticLogProbs.copy_(logProbs);
+	b.staticValues.copy_(values);
+}
+
+void GGL::PPOLearner::CaptureInferGraph(int groupIdx) {
+	c10::cuda::CUDAGuard devGuard(device);
+	auto& b = inferBufs[groupIdx];
+	if (b.groupPlayers <= 0)
+		return;
+
+	c10::cuda::CUDAEvent readyEv;
+	readyEv.record(c10::cuda::getCurrentCUDAStream(device.index()));
+	readyEv.block(*inferStream);
+
+	c10::cuda::CUDAStreamGuard streamGuard(*inferStream);
+	c10::InferenceMode inferGuard(true);
+
+	b.staticObs.zero_();
+	b.staticActionMasks.fill_(1);
+
+	for (int w = 0; w < 3; w++)
+		RunInferGraphBody(groupIdx);
+	inferStream->synchronize();
+
+	if (!config.deterministic)
+		inferGraphs[groupIdx]->register_generator_state(at::cuda::detail::getDefaultCUDAGenerator(device.index()));
+
+	inferGraphs[groupIdx]->capture_begin(inferMempool, cudaStreamCaptureModeThreadLocal);
+	RunInferGraphBody(groupIdx);
+	inferGraphs[groupIdx]->capture_end();
+	inferStream->synchronize();
+	inferGraphsCaptured[groupIdx] = true;
+}
+
+void GGL::PPOLearner::UpdateObsNormStatsAsync(int groupIdx, const torch::Tensor& cpuMeanStd) {
+	if (!rolloutStandardizeObs || inferBufs[groupIdx].groupPlayers <= 0)
+		return;
+	c10::cuda::CUDAGuard devGuard(device);
+	c10::cuda::CUDAStreamGuard h2dGuard(*h2dStream);
+	c10::InferenceMode inferGuard(true);
+	inferCopyDoneEvents[groupIdx].block(*h2dStream);
+	gpuObsMeanStd[groupIdx].copy_(cpuMeanStd, /*non_blocking=*/true);
+	lastObsNormGroup_ = groupIdx;
+}
+
+void GGL::PPOLearner::SyncTrainToLastObsNorm(torch::Tensor& outMeanGPU, torch::Tensor& outStdGPU) const {
+	outMeanGPU = gpuObsMean[lastObsNormGroup_];
+	outStdGPU  = gpuObsStd[lastObsNormGroup_];
+}
+
+void GGL::PPOLearner::LaunchGroupInferAsync(
+	int groupIdx,
+	int64_t stepIdx,
+	const torch::Tensor& cpuObs,
+	const torch::Tensor& cpuMasks,
+	torch::Tensor& cpuActionsOut,
+	ExperienceBuffer& expBuf,
+	ModelSet* oldVersionModels,
+	const torch::Tensor& groupOldMask,
+	const torch::Tensor& groupNewLocalIdx,
+	int64_t dstPlayerOffset
+) {
+	auto& b = inferBufs[groupIdx];
+	if (b.groupPlayers <= 0)
+		return;
+
+	c10::cuda::CUDAGuard devGuard(device);
+	if (!inferGraphsCaptured[groupIdx])
+		CaptureInferGraph(groupIdx);
+
+	{
+		c10::cuda::CUDAStreamGuard h2dGuard(*h2dStream);
+		c10::InferenceMode inferGuard(true);
+		inferCopyDoneEvents[groupIdx].block(*h2dStream);
+		b.staticObs.copy_(cpuObs, /*non_blocking=*/true);
+		b.staticActionMasks.copy_(cpuMasks, /*non_blocking=*/true);
+		h2dDoneEvents[groupIdx].record(*h2dStream);
+	}
+
+	{
+		c10::cuda::CUDAStreamGuard inferStreamGuard(*inferStream);
+		c10::InferenceMode inferGuard(true);
+		h2dDoneEvents[groupIdx].block(*inferStream);
+
+		inferGraphs[groupIdx]->replay();
+
+		torch::Tensor obsSrc = rolloutStandardizeObs ? b.staticNormObs : b.staticObs;
+
+		if (!oldVersionModels) {
+			inferComputeDoneEvents[groupIdx].record(*inferStream);
+
+			expBuf.active.groupStates[stepIdx][groupIdx].copy_(obsSrc);
+			expBuf.active.groupMasks[stepIdx][groupIdx].copy_(b.staticActionMasks);
+			expBuf.active.groupActions[stepIdx][groupIdx].copy_(b.staticActionsI64);
+			expBuf.active.groupLogProbs[stepIdx][groupIdx].copy_(b.staticLogProbs);
+			expBuf.active.groupValues[stepIdx][groupIdx].copy_(b.staticValues);
+		} else {
+			torch::Tensor tOldActions;
+			InferActionsFromModels(
+				*oldVersionModels, obsSrc, b.staticActionMasks,
+				config.deterministic, config.policyTemperature, false, &tOldActions, nullptr
+			);
+			torch::Tensor mergedI32 = torch::where(groupOldMask, tOldActions.to(torch::kInt32), b.staticActionsI32);
+			b.staticActionsI32.copy_(mergedI32);
+			inferComputeDoneEvents[groupIdx].record(*inferStream);
+
+			const int64_t nKeep = groupNewLocalIdx.numel();
+			if (nKeep > 0) {
+				const int64_t pEnd = dstPlayerOffset + nKeep;
+				expBuf.active.states[stepIdx].slice(0, dstPlayerOffset, pEnd).copy_(obsSrc.index_select(0, groupNewLocalIdx));
+				expBuf.active.actionMasks[stepIdx].slice(0, dstPlayerOffset, pEnd).copy_(b.staticActionMasks.index_select(0, groupNewLocalIdx));
+				expBuf.active.actions[stepIdx].slice(0, dstPlayerOffset, pEnd).copy_(b.staticActionsI64.index_select(0, groupNewLocalIdx));
+				expBuf.active.logProbs[stepIdx].slice(0, dstPlayerOffset, pEnd).copy_(b.staticLogProbs.index_select(0, groupNewLocalIdx));
+				expBuf.active.values[stepIdx].slice(0, dstPlayerOffset, pEnd).copy_(b.staticValues.index_select(0, groupNewLocalIdx));
+			}
+		}
+
+		inferCopyDoneEvents[groupIdx].record(*inferStream);
+	}
+
+	{
+		c10::cuda::CUDAStreamGuard d2hGuard(*d2hStream);
+		c10::InferenceMode inferGuard(true);
+		inferComputeDoneEvents[groupIdx].block(*d2hStream);
+		cpuActionsOut.copy_(b.staticActionsI32, /*non_blocking=*/true);
+		d2hDoneEvents[groupIdx].record(*d2hStream);
+	}
+}
+
+void GGL::PPOLearner::UploadGroupRewardsTerminalsAsync(
+	int groupIdx,
+	int64_t stepIdx,
+	const torch::Tensor& cpuRewards,
+	const torch::Tensor& cpuTerminals,
+	ExperienceBuffer& expBuf,
+	const torch::Tensor& groupNewLocalIdx,
+	int64_t dstPlayerOffset
+) {
+	auto& b = inferBufs[groupIdx];
+	if (b.groupPlayers <= 0)
+		return;
+
+	c10::cuda::CUDAGuard devGuard(device);
+	c10::cuda::CUDAStreamGuard h2dGuard(*h2dStream);
+	c10::InferenceMode inferGuard(true);
+
+	if (!groupNewLocalIdx.defined()) {
+		expBuf.active.groupRewards[stepIdx][groupIdx].copy_(cpuRewards, /*non_blocking=*/true);
+		expBuf.active.groupTerminals[stepIdx][groupIdx].copy_(cpuTerminals, /*non_blocking=*/true);
+	} else {
+		const int64_t nKeep = groupNewLocalIdx.numel();
+		if (nKeep > 0) {
+			const int64_t pEnd = dstPlayerOffset + nKeep;
+			b.oldStagingRew.copy_(cpuRewards, /*non_blocking=*/true);
+			b.oldStagingTerm.copy_(cpuTerminals, /*non_blocking=*/true);
+			expBuf.active.rewards[stepIdx].slice(0, dstPlayerOffset, pEnd).copy_(b.oldStagingRew.index_select(0, groupNewLocalIdx));
+			expBuf.active.terminals[stepIdx].slice(0, dstPlayerOffset, pEnd).copy_(b.oldStagingTerm.index_select(0, groupNewLocalIdx));
+		}
+	}
+	rewTermH2DEvents[groupIdx].record(*h2dStream);
+}
+
+void GGL::PPOLearner::WaitForGroupActions(int groupIdx) {
+	if (inferBufs[groupIdx].groupPlayers <= 0)
+		return;
+	d2hDoneEvents[groupIdx].synchronize();
+}
+
+void GGL::PPOLearner::WaitForGroupRewTermH2D(int groupIdx) {
+	if (inferBufs[groupIdx].groupPlayers <= 0)
+		return;
+	rewTermH2DEvents[groupIdx].synchronize();
+}
+
+void GGL::PPOLearner::SyncRolloutStreams() {
+	c10::cuda::CUDAGuard devGuard(device);
+	h2dStream->synchronize();
+	inferStream->synchronize();
+	d2hStream->synchronize();
+}
+
+void GGL::PPOLearner::InferCriticBatchedGPU(const torch::Tensor& obs, torch::Tensor& outVals) {
+	c10::cuda::CUDAGuard devGuard(device);
+	c10::InferenceMode inferGuard(true);
+	const int64_t total = obs.size(0);
+	for (int64_t i = 0; i < total; i += config.miniBatchSize) {
+		int64_t end = RS_MIN(i + config.miniBatchSize, total);
+		torch::Tensor part = obs.slice(0, i, end);
+		outVals.slice(0, i, end).copy_(InferCritic(part));
+	}
+}
+
+void GGL::PPOLearner::InitTrainGraphBuffers() {
+	if (trainBuffersAllocated)
+		return;
+
+	RG_NO_GRAD;
+	c10::cuda::CUDAGuard devGuard(device);
+	const int64_t M = config.miniBatchSize;
+
+	auto f32Opts = torch::TensorOptions().dtype(torch::kFloat32).device(device);
+	auto i64Opts = torch::TensorOptions().dtype(torch::kInt64).device(device);
+	auto u8Opts  = torch::TensorOptions().dtype(torch::kUInt8).device(device);
+
+	staticTrainMbIndices   = torch::empty({ M }, i64Opts);
+	staticTrainObs         = torch::empty({ M, obsSize }, f32Opts);
+	staticTrainActs        = torch::empty({ M }, i64Opts);
+	staticTrainMasks       = torch::empty({ M, numActions }, u8Opts);
+	staticTrainOldLogProbs = torch::empty({ M }, f32Opts);
+	staticTrainAdvantages  = torch::empty({ M }, f32Opts);
+	staticTrainTargetVals  = torch::empty({ M }, f32Opts);
+
+	accEntropy     = torch::zeros({ 1 }, f32Opts);
+	accRatio       = torch::zeros({ 1 }, f32Opts);
+	accPolicyLoss  = torch::zeros({ 1 }, f32Opts);
+	accCriticLoss  = torch::zeros({ 1 }, f32Opts);
+	accGuidingLoss = torch::zeros({ 1 }, f32Opts);
+	accKL          = torch::zeros({ 1 }, f32Opts);
+	accClipFrac    = torch::zeros({ 1 }, f32Opts);
+
+	trainGraph = std::make_unique<at::cuda::CUDAGraph>();
+	trainBuffersAllocated = true;
+}
+
+void GGL::PPOLearner::RunMinibatchForwardBackwardBody(const ExperienceBuffer& expBuf, bool trainPolicy, bool trainCritic, float batchSizeRatio) {
+	{
+		RG_NO_GRAD;
+		torch::index_select_out(staticTrainObs,         expBuf.active.flatStates,       0, staticTrainMbIndices);
+		torch::index_select_out(staticTrainActs,        expBuf.active.flatActions,      0, staticTrainMbIndices);
+		torch::index_select_out(staticTrainMasks,       expBuf.active.flatActionMasks,  0, staticTrainMbIndices);
+		torch::index_select_out(staticTrainOldLogProbs, expBuf.active.flatLogProbs,     0, staticTrainMbIndices);
+		torch::index_select_out(staticTrainAdvantages,  expBuf.active.flatAdvantages,   0, staticTrainMbIndices);
+		torch::index_select_out(staticTrainTargetVals,  expBuf.active.flatTargetValues, 0, staticTrainMbIndices);
+	}
+
+	torch::Tensor sharedOut;
+	if (sharedModel_ && (trainPolicy || trainCritic))
+		sharedOut = sharedModel_->Forward(staticTrainObs, false);
+
+	torch::Tensor policyIn = sharedOut.defined() ? sharedOut : staticTrainObs;
+	torch::Tensor criticIn = sharedOut.defined() ? sharedOut : staticTrainObs;
+
+	torch::Tensor probs, logProbsAll, logProbs, entropy, ratio, clipped, policyLoss, ppoLoss;
+	if (trainPolicy) {
+		auto validMasks = staticTrainMasks.ne(0);
+		constexpr float ACTION_MIN_PROB = 1e-11f;
+		constexpr float ACTION_DISABLED_LOGIT = -1e10f;
+
+		auto logits = policyModel_->Forward(policyIn, false);
+		if (config.policyTemperature != 1.0f)
+			logits = logits / config.policyTemperature;
+		probs = torch::softmax(logits.masked_fill(validMasks.logical_not(), ACTION_DISABLED_LOGIT), -1)
+			.clamp(ACTION_MIN_PROB, 1.0f);
+		logProbsAll = probs.log();
+
+		logProbs = logProbsAll.gather(-1, staticTrainActs.unsqueeze(-1)).view_as(staticTrainOldLogProbs);
+		entropy = ComputeEntropyFromLogProbs(probs, logProbsAll, validMasks, config.maskEntropy);
+
+		auto logRatio = logProbs - staticTrainOldLogProbs;
+		ratio = torch::exp(logRatio);
+		clipped = torch::clamp(ratio, 1.0f - config.clipRange, 1.0f + config.clipRange);
+		policyLoss = -torch::min(ratio * staticTrainAdvantages, clipped * staticTrainAdvantages).mean();
+
+		ppoLoss = (policyLoss - entropy * config.entropyScale) * batchSizeRatio;
+
+		accEntropy.add_(entropy.detach());
+		accRatio.add_(ratio.detach().mean());
+		accPolicyLoss.add_(policyLoss.detach());
+
+		{
+			RG_NO_GRAD;
+			auto detRatio = ratio.detach();
+			auto klTensor = (detRatio - 1.0f) - logRatio.detach();
+			accKL.add_(klTensor.mean());
+
+			auto clipFraction = ((detRatio - 1.0f).abs() > config.clipRange).to(torch::kFloat32).mean();
+			accClipFrac.add_(clipFraction);
+		}
+
+		if (config.useGuidingPolicy) {
+			torch::Tensor guidingProbs;
+			{
+				RG_NO_GRAD;
+				guidingProbs = InferPolicyProbsFromModels(
+					guidingPolicyModels, staticTrainObs, staticTrainMasks, config.policyTemperature, false
+				);
+			}
+			auto guidingLoss = (guidingProbs - probs).abs().mean();
+			accGuidingLoss.add_(guidingLoss.detach());
+			ppoLoss = ppoLoss + guidingLoss * (config.guidingStrength * batchSizeRatio);
+		}
+	}
+
+	torch::Tensor criticLoss;
+	if (trainCritic) {
+		auto vals = criticModel_->Forward(criticIn, false).flatten().view_as(staticTrainTargetVals);
+		criticLoss = torch::mse_loss(vals, staticTrainTargetVals) * batchSizeRatio;
+		accCriticLoss.add_(criticLoss.detach());
+	}
+
+	if (trainPolicy && trainCritic) {
+		(ppoLoss + criticLoss).backward();
+	} else {
+		if (trainPolicy)
+			ppoLoss.backward();
+		if (trainCritic)
+			criticLoss.backward();
+	}
+}
+
+void GGL::PPOLearner::RunOptStepBody(bool trainPolicy, bool trainCritic, bool trainSharedHead) {
+	if (trainPolicy)
+		GraphSafeClipGradNorm(policyParams_, policyGradsScratch_, 0.5f);
+	if (trainCritic)
+		GraphSafeClipGradNorm(criticParams_, criticGradsScratch_, 0.5f);
+	if (trainSharedHead)
+		GraphSafeClipGradNorm(sharedParams_, sharedGradsScratch_, 0.5f);
+	models.StepOptimsFor(trainPolicy, trainCritic, trainSharedHead);
+}
+
+void GGL::PPOLearner::CaptureOptStepGraph(bool trainPolicy, bool trainCritic, bool trainSharedHead) {
+	c10::cuda::CUDAGuard devGuard(device);
+	c10::cuda::CUDAStreamGuard streamGuard(*trainStream);
+
+	// Ensure fast fused Adam caches & grads are populated before graph capture
+	if (trainPolicy) policyModel_->EnsureFastAdamCache();
+	if (trainCritic) criticModel_->EnsureFastAdamCache();
+	if (trainSharedHead && sharedModel_) sharedModel_->EnsureFastAdamCache();
+
+	bool allFused =
+		(!trainPolicy || policyModel_->fastAdamBuilt) &&
+		(!trainCritic || criticModel_->fastAdamBuilt) &&
+		(!trainSharedHead || !sharedModel_ || sharedModel_->fastAdamBuilt);
+	if (!allFused) {
+		optStepGraphCaptured = false;
+		return;
+	}
+
+	if (optStepGraphCaptured && optStepGraph)
+		optStepGraph->reset();
+	if (!optStepGraph)
+		optStepGraph = std::make_unique<at::cuda::CUDAGraph>();
+
+	trainStream->synchronize();
+	optStepGraph->capture_begin(trainMempool, cudaStreamCaptureModeThreadLocal);
+	RunOptStepBody(trainPolicy, trainCritic, trainSharedHead);
+	optStepGraph->capture_end();
+	trainStream->synchronize();
+
+	optStepGraphCaptured = true;
+	capturedOptPolicy = trainPolicy;
+	capturedOptCritic = trainCritic;
+	capturedOptShared = trainSharedHead;
+}
+
+void GGL::PPOLearner::CaptureTrainGraph(const ExperienceBuffer& expBuf, bool trainPolicy, bool trainCritic) {
+	c10::cuda::CUDAGuard devGuard(device);
+	InitTrainGraphBuffers();
+
+	const float batchSizeRatio = (float)config.miniBatchSize / (float)config.batchSize;
+
+	c10::cuda::CUDAEvent syncEv;
+	syncEv.record(c10::cuda::getCurrentCUDAStream(device.index()));
+	syncEv.block(*trainStream);
+
+	c10::cuda::CUDAStreamGuard streamGuard(*trainStream);
+
+	torch::arange_out(staticTrainMbIndices, config.miniBatchSize);
+
+	for (int w = 0; w < 3; w++) {
+		models.ZeroGrads(/*setToNone=*/false);
+		RunMinibatchForwardBackwardBody(expBuf, trainPolicy, trainCritic, batchSizeRatio);
+	}
+	models.ZeroGrads(/*setToNone=*/false);
+	accEntropy.zero_();
+	accRatio.zero_();
+	accPolicyLoss.zero_();
+	accCriticLoss.zero_();
+	accGuidingLoss.zero_();
+	accKL.zero_();
+	accClipFrac.zero_();
+	trainStream->synchronize();
+
+	if (trainGraphCaptured)
+		trainGraph->reset();
+
+	trainGraph->capture_begin(trainMempool, cudaStreamCaptureModeThreadLocal);
+	RunMinibatchForwardBackwardBody(expBuf, trainPolicy, trainCritic, batchSizeRatio);
+	trainGraph->capture_end();
+	trainStream->synchronize();
+
+	trainGraphCaptured = true;
+	capturedTrainPolicy = trainPolicy;
+	capturedTrainCritic = trainCritic;
+	capturedExpBuf = &expBuf;
+	capturedTotalSteps = expBuf.active.totalSteps;
+}
+
+#endif // RG_CUDA_SUPPORT
+
 void GGL::PPOLearner::Learn(ExperienceBuffer& experience, Report& report, bool isFirstIteration) {
-	MutAvgTracker
-		avgEntropy,
-		avgDivergence,
-		avgPolicyLoss,
-		avgRelEntropyLoss,
-		avgCriticLoss,
-		avgGuidingLoss,
-		avgRatio,
-		avgClip;
+#ifdef RG_CUDA_SUPPORT
+	if (device.is_cuda()) {
+		c10::cuda::CUDAGuard devGuard(device);
 
-	// Save parameters first
-	auto policyBefore = models["policy"]->CopyParams();
-	auto criticBefore = models["critic"]->CopyParams();
+		RG_ASSERT(experience.active.flatStates.scalar_type() == torch::kFloat32);
+		RG_ASSERT(experience.active.flatLogProbs.scalar_type() == torch::kFloat32);
+		RG_ASSERT(experience.active.flatAdvantages.scalar_type() == torch::kFloat32);
+		RG_ASSERT(experience.active.flatTargetValues.scalar_type() == torch::kFloat32);
+		RG_ASSERT(!at::autocast::is_autocast_enabled(at::kCUDA));
+		RG_ASSERT(!at::globalContext().allowTF32CuBLAS());
+		RG_ASSERT(!at::globalContext().allowTF32CuDNN());
 
-	bool trainPolicy = config.policyLR != 0;
-	bool trainCritic = config.criticLR != 0;
-	bool trainSharedHead = models["shared_head"] && (trainPolicy || trainCritic);
+		const bool trainPolicy = config.policyLR != 0;
+		const bool trainCritic = config.criticLR != 0;
+		const bool trainSharedHead = models["shared_head"] && (models["shared_head"]->currentLR != 0) && (trainPolicy || trainCritic);
 
-	for (int epoch = 0; epoch < config.epochs; epoch++) {
+		if (!trainGraphCaptured ||
+			capturedTrainPolicy != trainPolicy ||
+			capturedTrainCritic != trainCritic ||
+			capturedExpBuf != &experience ||
+			capturedTotalSteps != experience.active.totalSteps) {
+			CaptureTrainGraph(experience, trainPolicy, trainCritic);
+		}
 
-		// Get randomly-ordered timesteps for PPO
-		auto batches = experience.GetAllBatchesShuffled(config.batchSize, config.overbatching);
+		c10::cuda::CUDAStreamGuard streamGuard(*trainStream);
 
-		for (auto& batch : batches) {
-			auto batchActs = batch.actions;
-			auto batchOldProbs = batch.logProbs;
-			auto batchObs = batch.states;
-			auto batchActionMasks = batch.actionMasks;
-			auto batchTargetValues = batch.targetValues;
-			auto batchAdvantages = batch.advantages;
+		torch::Tensor policyBefore, criticBefore;
+		if (!isFirstIteration) {
+			policyBefore = policyModel_->CopyParamsDevice();
+			criticBefore = criticModel_->CopyParamsDevice();
+		}
 
-			auto fnRunMinibatchOn = [&](ModelSet& targetModels, ModelSet* targetGuidingModels, torch::Device targetDevice, int start, int stop) {
-				auto mseLoss = torch::nn::MSELoss();
-				float batchSizeRatio = (stop - start) / (float)config.batchSize;
+		accEntropy.zero_();
+		accRatio.zero_();
+		accPolicyLoss.zero_();
+		accCriticLoss.zero_();
+		accGuidingLoss.zero_();
+		accKL.zero_();
+		accClipFrac.zero_();
 
-				// Send everything to the target device and enforce correct shapes
-				auto acts = batchActs.slice(0, start, stop).to(targetDevice, true, true);
-				auto obs = batchObs.slice(0, start, stop).to(targetDevice, true, true);
-				auto actionMasks = batchActionMasks.slice(0, start, stop).to(targetDevice, true, true);
-				
-				auto advantages = batchAdvantages.slice(0, start, stop).to(targetDevice, true, true);
-				auto oldProbs = batchOldProbs.slice(0, start, stop).to(targetDevice, true, true);
-				auto targetValues = batchTargetValues.slice(0, start, stop).to(targetDevice, true, true);
+		const int64_t totalSteps = experience.active.totalSteps;
+		const int64_t numFullBatches = totalSteps / config.batchSize;
+		RG_ASSERT(numFullBatches > 0);
+		const int64_t usableSteps = numFullBatches * config.batchSize;
+		const int64_t totalMinibatches = (int64_t)config.epochs * numFullBatches * (config.batchSize / config.miniBatchSize);
 
-				torch::Tensor probs, logProbs, entropy, ratio, clipped, policyLoss, ppoLoss;
-				if (trainPolicy) {
+		for (int epoch = 0; epoch < config.epochs; epoch++) {
+			experience.ShuffleIndices();
 
-					// Get policy log probs and entropy
-					float curEntropy;
-					{
-						probs = InferPolicyProbsFromModels(targetModels, obs, actionMasks, config.policyTemperature, false);
-						logProbs = probs.log().gather(-1, acts.unsqueeze(-1));
-						entropy = ComputeEntropy(probs, actionMasks, config.maskEntropy);
-						curEntropy = entropy.detach().cpu().item<float>();
-						avgEntropy += curEntropy;
+			for (int64_t batchStart = 0; batchStart < usableSteps; batchStart += config.batchSize) {
+				models.ZeroGradsFor(trainPolicy, trainCritic, trainSharedHead, /*setToNone=*/false);
+
+				for (int64_t mbs = 0; mbs < config.batchSize; mbs += config.miniBatchSize) {
+					staticTrainMbIndices.copy_(experience.permIndices.slice(0, batchStart + mbs, batchStart + mbs + config.miniBatchSize));
+					trainGraph->replay();
+				}
+
+				if (!optStepGraphCaptured ||
+					capturedOptPolicy != trainPolicy ||
+					capturedOptCritic != trainCritic ||
+					capturedOptShared != trainSharedHead) {
+					CaptureOptStepGraph(trainPolicy, trainCritic, trainSharedHead);
+				}
+
+				if (optStepGraphCaptured)
+					optStepGraph->replay();
+				else
+					RunOptStepBody(trainPolicy, trainCritic, trainSharedHead);
+			}
+		}
+
+		torch::Tensor statsCPU;
+		if (!isFirstIteration) {
+			torch::Tensor policyMagT, criticMagT;
+			{
+				RG_NO_GRAD;
+				auto policyAfter = policyModel_->CopyParamsDevice();
+				auto criticAfter = criticModel_->CopyParamsDevice();
+				policyMagT = (policyBefore - policyAfter).norm().unsqueeze(0);
+				criticMagT = (criticBefore - criticAfter).norm().unsqueeze(0);
+			}
+			statsCPU = torch::cat({ accEntropy, accKL, accPolicyLoss, accCriticLoss, accGuidingLoss, accClipFrac, policyMagT, criticMagT }).cpu();
+		} else {
+			statsCPU = torch::cat({ accEntropy, accKL }).cpu();
+		}
+		const float* s = statsCPU.const_data_ptr<float>();
+		const float invMB = 1.0f / (float)totalMinibatches;
+
+		const float meanEntropy = s[0] * invMB;
+		const float meanKL = s[1] * invMB;
+		report["Policy Entropy"] = meanEntropy;
+		report["Mean KL Divergence"] = meanKL;
+		if (!isFirstIteration) {
+			const float meanPolicyLoss = s[2] * invMB;
+			report["Policy Loss"] = meanPolicyLoss;
+			report["Policy Relative Entropy Loss"] = (meanPolicyLoss != 0.0f) ? ((meanEntropy * config.entropyScale) / meanPolicyLoss) : 0.0f;
+			report["Critic Loss"] = s[3] * invMB;
+			if (config.useGuidingPolicy)
+				report["Guiding Loss"] = s[4] * invMB;
+			report["SB3 Clip Fraction"] = s[5] * invMB;
+			report["Policy Update Magnitude"] = s[6];
+			report["Critic Update Magnitude"] = s[7];
+		}
+		return;
+	}
+#endif
+	LearnCPU(experience, report, isFirstIteration);
+}
+
+void GGL::PPOLearner::LearnCPU(ExperienceBuffer& experience, Report& report, bool isFirstIteration) {
+	double sumEntropy = 0, sumKL = 0, sumPolicyLoss = 0, sumCriticLoss = 0, sumGuidingLoss = 0, sumClip = 0;
+
+	torch::Tensor policyBefore, criticBefore;
+	if (!isFirstIteration) {
+		policyBefore = policyModel_->CopyParams();
+		criticBefore = criticModel_->CopyParams();
+	}
+
+	const bool trainPolicy = config.policyLR != 0;
+	const bool trainCritic = config.criticLR != 0;
+	const bool trainSharedHead = sharedModel_ && (sharedModel_->currentLR != 0) && (trainPolicy || trainCritic);
+
+	const int64_t totalSteps = experience.active.totalSteps;
+	const int64_t numFullBatches = totalSteps / config.batchSize;
+	RG_ASSERT(numFullBatches > 0);
+	const int64_t usableSteps = numFullBatches * config.batchSize;
+	const int64_t totalMinibatches = (int64_t)config.epochs * numFullBatches * (config.batchSize / config.miniBatchSize);
+	const float batchSizeRatio = (float)config.miniBatchSize / (float)config.batchSize;
+	const bool directFullView = (numFullBatches == 1 && config.miniBatchSize == totalSteps);
+
+	// Wave 4A: L2-tiled (B=64) Fused AVX2+FMA Forward + Loss + Backward + Gather-on-the-fly CPU training
+	if (!config.useGuidingPolicy && experience.active.flatStates.is_cpu() && experience.active.flatStates.scalar_type() == torch::kFloat32) {
+		CPUKernels::TrainMLPView* sharedView = sharedModel_ ? &sharedModel_->GetOrBuildTrainView() : nullptr;
+		CPUKernels::TrainMLPView* policyView = trainPolicy ? &policyModel_->GetOrBuildTrainView() : nullptr;
+		CPUKernels::TrainMLPView* criticView = trainCritic ? &criticModel_->GetOrBuildTrainView() : nullptr;
+
+		if ((!sharedView || sharedView->valid) && (!policyView || policyView->valid) && (!criticView || criticView->valid)) {
+			const float* flatObs      = experience.active.flatStates.const_data_ptr<float>();
+			const int64_t* flatActs   = experience.active.flatActions.const_data_ptr<int64_t>();
+			const uint8_t* flatMasks  = experience.active.flatActionMasks.const_data_ptr<uint8_t>();
+			const float* flatOldLp    = experience.active.flatLogProbs.const_data_ptr<float>();
+			const float* flatAdv      = experience.active.flatAdvantages.const_data_ptr<float>();
+			const float* flatTgt      = experience.active.flatTargetValues.const_data_ptr<float>();
+
+			const int64_t A = numActions;
+			const float invTemp = 1.0f / config.policyTemperature;
+			const float wOverBatch = 1.0f / (float)config.batchSize;
+			const float twoOverBatch = 2.0f / (float)config.batchSize;
+			const float entScale = config.entropyScale;
+			const float clipR = config.clipRange;
+			const float clipLow = 1.0f - clipR;
+			const float clipHigh = 1.0f + clipR;
+			const bool maskEnt = config.maskEntropy;
+			const int sharedOutDim = sharedView ? sharedView->layers.back().outDim : obsSize;
+
+			constexpr int TILE_B = 64;
+			const int totalTiles = (int)((config.batchSize + TILE_B - 1) / TILE_B);
+			const int numWorkers = std::min<int>(RLGC::g_ThreadPool.GetNumThreads(), totalTiles);
+
+			if ((int)cpuWorkerPool_.size() < numWorkers)
+				cpuWorkerPool_.resize((size_t)numWorkers);
+
+			for (int w = 0; w < numWorkers; w++) {
+				auto& ws = cpuWorkerPool_[w];
+				ws.ent = ws.pol = ws.kl = ws.clip = ws.critSq = 0.0;
+				auto ensureGradVec = [](std::vector<CPUKernels::LayerGradAccum>& gs, const CPUKernels::TrainMLPView& view) {
+					bool mismatch = (gs.size() != view.layers.size());
+					if (!mismatch) {
+						for (size_t l = 0; l < view.layers.size(); l++) {
+							const auto& lv = view.layers[l];
+							if (gs[l].dWeight.size() != (size_t)lv.outDim * lv.inDim) {
+								mismatch = true;
+								break;
+							}
+						}
+					}
+					if (mismatch) {
+						gs.resize(view.layers.size());
+						for (size_t l = 0; l < view.layers.size(); l++)
+							gs[l].ResizeZero(view.layers[l]);
+					}
+				};
+				if (sharedView) {
+					ws.sharedState.Ensure(*sharedView, TILE_B);
+					if (trainSharedHead)
+						ensureGradVec(ws.sharedGrads, *sharedView);
+					ws.dShared.resize((size_t)TILE_B * sharedOutDim);
+				}
+				if (policyView) {
+					ws.policyState.Ensure(*policyView, TILE_B);
+					ensureGradVec(ws.policyGrads, *policyView);
+					ws.dLogits.resize((size_t)TILE_B * A);
+				}
+				if (criticView) {
+					ws.criticState.Ensure(*criticView, TILE_B);
+					ensureGradVec(ws.criticGrads, *criticView);
+					ws.dVals.resize((size_t)TILE_B);
+				}
+				if (!directFullView) {
+					ws.tileObs.resize((size_t)TILE_B * obsSize);
+					ws.tileMasks.resize((size_t)TILE_B * A);
+					ws.tileActs.resize((size_t)TILE_B);
+					ws.tileOldLp.resize((size_t)TILE_B);
+					ws.tileAdv.resize((size_t)TILE_B);
+					ws.tileTgt.resize((size_t)TILE_B);
+				}
+			}
+
+			for (int epoch = 0; epoch < config.epochs; epoch++) {
+				if (!directFullView)
+					experience.ShuffleIndices();
+				const int64_t* permPtr = directFullView ? nullptr : experience.permIndices.const_data_ptr<int64_t>();
+
+				for (int64_t batchStart = 0; batchStart < usableSteps; batchStart += config.batchSize) {
+					models.ZeroGradsFor(trainPolicy, trainCritic, trainSharedHead, /*setToNone=*/false);
+					if (sharedView && sharedModel_->cpuTrainVersion != sharedModel_->cpuWeightVersion) {
+						sharedView->RefreshWeights();
+						sharedModel_->cpuTrainVersion = sharedModel_->cpuWeightVersion;
+					}
+					if (policyView && policyModel_->cpuTrainVersion != policyModel_->cpuWeightVersion) {
+						policyView->RefreshWeights();
+						policyModel_->cpuTrainVersion = policyModel_->cpuWeightVersion;
+					}
+					if (criticView && criticModel_->cpuTrainVersion != criticModel_->cpuWeightVersion) {
+						criticView->RefreshWeights();
+						criticModel_->cpuTrainVersion = criticModel_->cpuWeightVersion;
 					}
 
-					logProbs = logProbs.view_as(oldProbs);
+					auto runWorkerRange = [&](int wIdx) {
+						auto& ws = cpuWorkerPool_[wIdx];
+						if (trainSharedHead)
+							for (auto& lg : ws.sharedGrads) lg.Zero();
+						if (policyView)
+							for (auto& lg : ws.policyGrads) lg.Zero();
+						if (criticView)
+							for (auto& lg : ws.criticGrads) lg.Zero();
 
-					// Compute PPO loss
-					ratio = exp(logProbs - oldProbs);
-					avgRatio += ratio.mean().detach().cpu().item<float>();
-					clipped = clamp(
-						ratio, 1 - config.clipRange, 1 + config.clipRange
+						const int tBegin = (wIdx * totalTiles) / numWorkers;
+						const int tEnd = ((wIdx + 1) * totalTiles) / numWorkers;
+
+						for (int t = tBegin; t < tEnd; t++) {
+							const int64_t rStart = (int64_t)t * TILE_B;
+							const int B = (int)std::min<int64_t>(TILE_B, config.batchSize - rStart);
+
+							const float* xObs;
+							const uint8_t* xMasks;
+							const int64_t* xActs;
+							const float* xOldLp;
+							const float* xAdv;
+							const float* xTgt;
+
+							if (directFullView) {
+								const int64_t baseRow = batchStart + rStart;
+								xObs   = flatObs   + baseRow * obsSize;
+								xMasks = flatMasks + baseRow * A;
+								xActs  = flatActs  + baseRow;
+								xOldLp = flatOldLp + baseRow;
+								xAdv   = flatAdv   + baseRow;
+								xTgt   = flatTgt   + baseRow;
+							} else {
+								const int64_t* idxSlice = permPtr + batchStart + rStart;
+								float* dstO = ws.tileObs.data();
+								uint8_t* dstM = ws.tileMasks.data();
+								for (int r = 0; r < B; r++) {
+									const int64_t row = idxSlice[r];
+									std::memcpy(dstO + (size_t)r * obsSize, flatObs + (size_t)row * obsSize, (size_t)obsSize * sizeof(float));
+									std::memcpy(dstM + (size_t)r * A, flatMasks + (size_t)row * A, (size_t)A);
+									ws.tileActs[r]  = flatActs[row];
+									ws.tileOldLp[r] = flatOldLp[row];
+									ws.tileAdv[r]   = flatAdv[row];
+									ws.tileTgt[r]   = flatTgt[row];
+								}
+								xObs   = dstO;
+								xMasks = dstM;
+								xActs  = ws.tileActs.data();
+								xOldLp = ws.tileOldLp.data();
+								xAdv   = ws.tileAdv.data();
+								xTgt   = ws.tileTgt.data();
+							}
+
+							const float* featIn = sharedView
+								? CPUKernels::ForwardMLPTrainTile(*sharedView, xObs, B, ws.sharedState)
+								: xObs;
+
+							float* dPolIn = nullptr;
+							if (policyView) {
+								const float* logits = CPUKernels::ForwardMLPTrainTile(*policyView, featIn, B, ws.policyState);
+								CPUKernels::ComputePolicyTileLossAndGrad(
+									logits, xMasks, xActs, xOldLp, xAdv,
+									B, A, invTemp, wOverBatch, entScale, clipLow, clipHigh, clipR, maskEnt,
+									ws.dLogits.data(), ws.ent, ws.pol, ws.kl, ws.clip
+								);
+								dPolIn = CPUKernels::BackwardMLPTrainTile(
+									*policyView, featIn, B, ws.policyState, ws.dLogits.data(), ws.policyGrads, trainSharedHead
+								);
+							}
+
+							float* dCritIn = nullptr;
+							if (criticView) {
+								const float* vals = CPUKernels::ForwardMLPTrainTile(*criticView, featIn, B, ws.criticState);
+								float* dv = ws.dVals.data();
+								double critErr = 0.0;
+								for (int r = 0; r < B; r++) {
+									float diff = vals[r] - xTgt[r];
+									critErr += (double)diff * (double)diff;
+									dv[r] = twoOverBatch * diff;
+								}
+								ws.critSq += critErr;
+								dCritIn = CPUKernels::BackwardMLPTrainTile(
+									*criticView, featIn, B, ws.criticState, dv, ws.criticGrads, trainSharedHead
+								);
+							}
+
+							if (trainSharedHead) {
+								float* dSharedPtr = nullptr;
+								if (dPolIn && dCritIn) {
+									const size_t nEl = (size_t)B * sharedOutDim;
+									float* ds = ws.dShared.data();
+#if defined(__AVX2__)
+									size_t k = 0;
+									for (; k + 8 <= nEl; k += 8)
+										_mm256_storeu_ps(ds + k, _mm256_add_ps(_mm256_loadu_ps(dPolIn + k), _mm256_loadu_ps(dCritIn + k)));
+									for (; k < nEl; k++) ds[k] = dPolIn[k] + dCritIn[k];
+#else
+									for (size_t k = 0; k < nEl; k++) ds[k] = dPolIn[k] + dCritIn[k];
+#endif
+									dSharedPtr = ds;
+								} else {
+									dSharedPtr = dPolIn ? dPolIn : dCritIn;
+								}
+								if (dSharedPtr) {
+									CPUKernels::BackwardMLPTrainTile(
+										*sharedView, xObs, B, ws.sharedState, dSharedPtr, ws.sharedGrads, false
+									);
+								}
+							}
+						}
+					};
+
+					if (numWorkers > 1)
+						RLGC::g_ThreadPool.StartBatchedJobsRange(0, numWorkers, runWorkerRange, false);
+					else
+						runWorkerRange(0);
+
+					for (int w = 0; w < numWorkers; w++) {
+						const auto& ws = cpuWorkerPool_[w];
+						if (policyView)
+							CPUKernels::CommitWorkerGradsToTorch(*policyView, ws.policyGrads);
+						if (criticView)
+							CPUKernels::CommitWorkerGradsToTorch(*criticView, ws.criticGrads);
+						if (trainSharedHead && sharedView)
+							CPUKernels::CommitWorkerGradsToTorch(*sharedView, ws.sharedGrads);
+					}
+
+					if (trainPolicy)
+						RawClipGradNormCPU(policyParams_, 0.5f);
+					if (trainCritic)
+						RawClipGradNormCPU(criticParams_, 0.5f);
+					if (trainSharedHead)
+						RawClipGradNormCPU(sharedParams_, 0.5f);
+
+					models.StepOptimsFor(trainPolicy, trainCritic, trainSharedHead);
+				}
+			}
+
+			double totalEnt = 0.0, totalPol = 0.0, totalKL = 0.0, totalClip = 0.0, totalCritSq = 0.0;
+			for (int w = 0; w < numWorkers; w++) {
+				totalEnt    += cpuWorkerPool_[w].ent;
+				totalPol    += cpuWorkerPool_[w].pol;
+				totalKL     += cpuWorkerPool_[w].kl;
+				totalClip   += cpuWorkerPool_[w].clip;
+				totalCritSq += cpuWorkerPool_[w].critSq;
+			}
+			const double invRows = 1.0 / (double)(config.epochs * usableSteps);
+			const double meanEntropy = totalEnt * invRows;
+			const double meanPolicyLoss = totalPol * invRows;
+
+			report["Policy Entropy"] = meanEntropy;
+			report["Mean KL Divergence"] = totalKL * invRows;
+			if (!isFirstIteration) {
+				auto policyAfter = policyModel_->CopyParams();
+				auto criticAfter = criticModel_->CopyParams();
+				report["Policy Loss"] = meanPolicyLoss;
+				report["Policy Relative Entropy Loss"] = (meanPolicyLoss != 0.0) ? ((meanEntropy * config.entropyScale) / meanPolicyLoss) : 0.0;
+				report["Critic Loss"] = (totalCritSq * invRows) * (double)batchSizeRatio;
+				report["SB3 Clip Fraction"] = totalClip * invRows;
+				report["Policy Update Magnitude"] = (policyBefore - policyAfter).norm().item<float>();
+				report["Critic Update Magnitude"] = (criticBefore - criticAfter).norm().item<float>();
+			}
+			return;
+		}
+	}
+
+	if (!directFullView)
+		EnsureCPUMinibatchBuffers(config.miniBatchSize);
+
+	torch::Tensor policyStatsOut = torch::empty({ 4 }, torch::kFloat32);
+
+	for (int epoch = 0; epoch < config.epochs; epoch++) {
+		if (!directFullView)
+			experience.ShuffleIndices();
+
+		for (int64_t batchStart = 0; batchStart < usableSteps; batchStart += config.batchSize) {
+			models.ZeroGradsFor(trainPolicy, trainCritic, trainSharedHead, /*setToNone=*/false);
+
+			for (int64_t mbs = 0; mbs < config.batchSize; mbs += config.miniBatchSize) {
+				torch::Tensor obs, acts, actionMasks, oldProbs, advantages, targetValues;
+				if (directFullView) {
+					obs          = experience.active.flatStates;
+					acts         = experience.active.flatActions;
+					actionMasks  = experience.active.flatActionMasks;
+					oldProbs     = experience.active.flatLogProbs;
+					advantages   = experience.active.flatAdvantages;
+					targetValues = experience.active.flatTargetValues;
+				} else {
+					experience.FillMinibatch(
+						batchStart + mbs, config.miniBatchSize,
+						staticTrainObs, staticTrainActs, staticTrainMasks,
+						staticTrainOldLogProbs, staticTrainAdvantages, staticTrainTargetVals
 					);
+					obs          = staticTrainObs;
+					acts         = staticTrainActs;
+					actionMasks  = staticTrainMasks;
+					oldProbs     = staticTrainOldLogProbs;
+					advantages   = staticTrainAdvantages;
+					targetValues = staticTrainTargetVals;
+				}
 
-					// Compute policy loss
-					policyLoss = -min(
-						ratio * advantages, clipped * advantages
-					).mean();
-					float curPolicyLoss = policyLoss.detach().cpu().item<float>();
-					avgPolicyLoss += curPolicyLoss;
+				torch::Tensor sharedOut;
+				if (sharedModel_ && (trainPolicy || trainCritic))
+					sharedOut = sharedModel_->Forward(obs, false);
 
-					avgRelEntropyLoss += (curEntropy * config.entropyScale) / curPolicyLoss;
+				torch::Tensor policyIn = sharedOut.defined() ? sharedOut : obs;
+				torch::Tensor criticIn = sharedOut.defined() ? sharedOut : obs;
 
-					ppoLoss = (policyLoss - entropy * config.entropyScale) * batchSizeRatio;
+				torch::Tensor ppoLoss;
+				if (trainPolicy) {
+					if (!config.useGuidingPolicy) {
+						auto logits = policyModel_->Forward(policyIn, false);
+						ppoLoss = FusedCPUPPOPolicyHead::apply(
+							logits, actionMasks, acts, oldProbs, advantages, policyStatsOut,
+							(double)config.policyTemperature,
+							(double)config.entropyScale,
+							(double)config.clipRange,
+							(double)batchSizeRatio,
+							config.maskEntropy
+						);
+						const float* sp = policyStatsOut.const_data_ptr<float>();
+						sumEntropy    += sp[0];
+						sumPolicyLoss += sp[1];
+						sumKL         += sp[2];
+						sumClip       += sp[3];
+					} else {
+						auto validMasks = actionMasks.ne(0);
+						constexpr float ACTION_MIN_PROB = 1e-11f;
+						constexpr float ACTION_DISABLED_LOGIT = -1e10f;
 
-					if (config.useGuidingPolicy && targetGuidingModels) {
+						auto logits = policyModel_->Forward(policyIn, false);
+						if (config.policyTemperature != 1.0f)
+							logits = logits / config.policyTemperature;
+						auto probs = torch::softmax(logits.masked_fill(validMasks.logical_not(), ACTION_DISABLED_LOGIT), -1)
+							.clamp(ACTION_MIN_PROB, 1.0f);
+						auto logProbsAll = probs.log();
+						auto logProbs = logProbsAll.gather(-1, acts.unsqueeze(-1)).view_as(oldProbs);
+						auto entropy = ComputeEntropyFromLogProbs(probs, logProbsAll, validMasks, config.maskEntropy);
+						sumEntropy += entropy.detach().item<float>();
+
+						auto logRatio = logProbs - oldProbs;
+						auto ratio = torch::exp(logRatio);
+						auto clipped = torch::clamp(ratio, 1.0f - config.clipRange, 1.0f + config.clipRange);
+						auto policyLoss = -torch::min(ratio * advantages, clipped * advantages).mean();
+						sumPolicyLoss += policyLoss.detach().item<float>();
+
+						ppoLoss = (policyLoss - entropy * config.entropyScale) * batchSizeRatio;
+
 						torch::Tensor guidingProbs;
 						{
 							RG_NO_GRAD;
-							guidingProbs = InferPolicyProbsFromModels(*targetGuidingModels, obs, actionMasks, config.policyTemperature, config.useHalfPrecision);
+							guidingProbs = InferPolicyProbsFromModels(guidingPolicyModels, obs, actionMasks, config.policyTemperature, false);
 						}
-
 						auto guidingLoss = (guidingProbs - probs).abs().mean();
-						avgGuidingLoss.Add(guidingLoss.detach().cpu().item<float>());
-						guidingLoss = guidingLoss * config.guidingStrength;
-						ppoLoss = ppoLoss + guidingLoss;
+						sumGuidingLoss += guidingLoss.detach().item<float>();
+						ppoLoss = ppoLoss + guidingLoss * (config.guidingStrength * batchSizeRatio);
+
+						{
+							RG_NO_GRAD;
+							auto detRatio = ratio.detach();
+							sumKL += ((detRatio - 1.0f) - logRatio.detach()).mean().item<float>();
+							sumClip += ((detRatio - 1.0f).abs() > config.clipRange).to(torch::kFloat32).mean().item<float>();
+						}
 					}
 				}
 
 				torch::Tensor criticLoss;
 				if (trainCritic) {
-					auto vals = InferCriticFromModels(targetModels, obs, config.useHalfPrecision);
-
-					// Compute value loss
-					vals = vals.view_as(targetValues);
-					criticLoss = mseLoss(vals, targetValues) * batchSizeRatio;
-					avgCriticLoss += criticLoss.detach().cpu().item<float>();
-				}
-
-				if (trainPolicy) {
-					// Compute KL divergence & clip fraction using SB3 method for reporting;
-					{
-						RG_NO_GRAD;
-
-						auto logRatio = logProbs - oldProbs;
-						auto klTensor = (exp(logRatio) - 1) - logRatio;
-						avgDivergence += klTensor.mean().detach().cpu().item<float>();
-
-						auto clipFraction = mean((abs(ratio - 1) > config.clipRange).to(kFloat));
-						avgClip += clipFraction.cpu().item<float>();
-					}
+					auto vals = criticModel_->Forward(criticIn, false).flatten().view_as(targetValues);
+					criticLoss = torch::mse_loss(vals, targetValues) * batchSizeRatio;
+					sumCriticLoss += criticLoss.detach().item<float>();
 				}
 
 				if (trainPolicy && trainCritic) {
-					auto combinedLoss = ppoLoss + criticLoss;
-					combinedLoss.backward();
+					(ppoLoss + criticLoss).backward();
 				} else {
-					if (trainPolicy)
-						ppoLoss.backward();
-					if (trainCritic)
-						criticLoss.backward();
+					if (trainPolicy) ppoLoss.backward();
+					if (trainCritic) criticLoss.backward();
 				}
-			};
-
-			if (device.is_cpu()) {
-				// Just run one minibatch
-				fnRunMinibatchOn(models, config.useGuidingPolicy ? &guidingPolicyModels : nullptr, device, 0, config.batchSize);
-			} else if (peerModels.empty() || config.batchSize <= config.miniBatchSize) {
-				for (int mbs = 0; mbs < config.batchSize; mbs += config.miniBatchSize) {
-					int start = mbs;
-					int stop = start + config.miniBatchSize;
-					fnRunMinibatchOn(models, config.useGuidingPolicy ? &guidingPolicyModels : nullptr, device, start, stop);
-				}
-			} else {
-				const size_t numMinibatches = static_cast<size_t>(config.batchSize / config.miniBatchSize);
-				const size_t totalWorkers = std::min<size_t>(1 + peerModels.size(), numMinibatches);
-				const size_t activePeers = totalWorkers - 1;
-
-				SyncPeerModels(activePeers);
-
-				std::vector<std::thread> workers;
-				std::vector<std::exception_ptr> workerErrors(activePeers);
-				workers.reserve(activePeers);
-
-				auto runWorkerSlices = [&](size_t workerIdx, ModelSet& wModels, ModelSet* wGuide, torch::Device wDevice) {
-					for (size_t mb = workerIdx; mb < numMinibatches; mb += totalWorkers) {
-						const int start = static_cast<int>(mb * config.miniBatchSize);
-						const int stop = start + config.miniBatchSize;
-						fnRunMinibatchOn(wModels, wGuide, wDevice, start, stop);
-					}
-				};
-
-				for (size_t p = 0; p < activePeers; p++) {
-					ModelSet* peerGuidePtr = (config.useGuidingPolicy && p < peerGuidingModels.size())
-						? &peerGuidingModels[p]
-						: nullptr;
-					torch::Device peerDevice = peerModels[p]["policy"]->device;
-					workers.emplace_back([&, p, peerGuidePtr, peerDevice]() {
-						try {
-#ifdef RG_CUDA_SUPPORT
-							c10::cuda::CUDAGuard deviceGuard(peerDevice);
-							auto workerStream = c10::cuda::getStreamFromPool(false, peerDevice.index());
-							c10::cuda::CUDAStreamGuard streamGuard(workerStream);
-#endif
-							runWorkerSlices(p + 1, peerModels[p], peerGuidePtr, peerDevice);
-#ifdef RG_CUDA_SUPPORT
-							workerStream.synchronize();
-#endif
-						} catch (...) {
-							workerErrors[p] = std::current_exception();
-						}
-					});
-				}
-
-				runWorkerSlices(0, models, config.useGuidingPolicy ? &guidingPolicyModels : nullptr, device);
-
-				for (auto& w : workers)
-					w.join();
-				for (const auto& err : workerErrors) {
-					if (err)
-						std::rethrow_exception(err);
-				}
-
-				ReducePeerGradients(activePeers);
 			}
 
 			if (trainPolicy)
-				nn::utils::clip_grad_norm_(models["policy"]->parameters(), 0.5f);
+				RawClipGradNormCPU(policyParams_, 0.5f);
 			if (trainCritic)
-				nn::utils::clip_grad_norm_(models["critic"]->parameters(), 0.5f);
-
+				RawClipGradNormCPU(criticParams_, 0.5f);
 			if (trainSharedHead)
-				nn::utils::clip_grad_norm_(models["shared_head"]->parameters(), 0.5f);
+				RawClipGradNormCPU(sharedParams_, 0.5f);
 
-			models.StepOptims();
+			models.StepOptimsFor(trainPolicy, trainCritic, trainSharedHead);
 		}
 	}
 
-	// Compute magnitude of updates made to the policy and value estimator
-	auto policyAfter = models["policy"]->CopyParams();
-	auto criticAfter = models["critic"]->CopyParams();
+	const double invMB = 1.0 / (double)totalMinibatches;
+	const double meanEntropy = sumEntropy * invMB;
+	const double meanPolicyLoss = sumPolicyLoss * invMB;
 
-	float policyUpdateMagnitude = (policyBefore - policyAfter).norm().item<float>();
-	float criticUpdateMagnitude = (criticBefore - criticAfter).norm().item<float>();
-
-	// Assemble and return report
-	report["Policy Entropy"] = avgEntropy.Get();
-	report["Mean KL Divergence"] = avgDivergence.Get();
+	report["Policy Entropy"] = meanEntropy;
+	report["Mean KL Divergence"] = sumKL * invMB;
 	if (!isFirstIteration) {
-		// These metrics give bad data on the first iteration, which will mess up graph scaling
-		// So we'll just skip them for the first iteration
-		report["Policy Loss"] = avgPolicyLoss.Get();
-		report["Policy Relative Entropy Loss"] = avgRelEntropyLoss.Get();
-		report["Critic Loss"] = avgCriticLoss.Get();
-
+		auto policyAfter = policyModel_->CopyParams();
+		auto criticAfter = criticModel_->CopyParams();
+		report["Policy Loss"] = meanPolicyLoss;
+		report["Policy Relative Entropy Loss"] = (meanPolicyLoss != 0.0) ? ((meanEntropy * config.entropyScale) / meanPolicyLoss) : 0.0;
+		report["Critic Loss"] = sumCriticLoss * invMB;
 		if (config.useGuidingPolicy)
-			report["Guiding Loss"] = avgGuidingLoss.Get();
-
-		report["SB3 Clip Fraction"] = avgClip.Get();
-		report["Policy Update Magnitude"] = policyUpdateMagnitude;
-		report["Critic Update Magnitude"] = criticUpdateMagnitude;
+			report["Guiding Loss"] = sumGuidingLoss * invMB;
+		report["SB3 Clip Fraction"] = sumClip * invMB;
+		report["Policy Update Magnitude"] = (policyBefore - policyAfter).norm().item<float>();
+		report["Critic Update Magnitude"] = (criticBefore - criticAfter).norm().item<float>();
 	}
 }
 
@@ -479,13 +1765,11 @@ void GGL::PPOLearner::TransferLearn(
 	Report& report,
 	const TransferLearnConfig& tlConfig
 ) {
-
 	torch::Tensor oldProbs;
-	{ // No grad for old model inference
+	{
 		RG_NO_GRAD;
-		oldProbs = InferPolicyProbsFromModels(oldModels, oldObs, oldActionMasks, config.policyTemperature, config.useHalfPrecision);
-		report["Old Policy Entropy"] = ComputeEntropy(oldProbs, oldActionMasks, config.maskEntropy).detach().cpu().item<float>();
-
+		oldProbs = InferPolicyProbsFromModels(oldModels, oldObs, oldActionMasks, config.policyTemperature, false);
+		report["Old Policy Entropy"] = ComputeEntropyFromLogProbs(oldProbs, oldProbs.log(), oldActionMasks.to(torch::kBool), config.maskEntropy).detach().cpu().item<float>();
 		if (actionMaps.defined())
 			oldProbs = oldProbs.gather(1, actionMaps);
 	}
@@ -494,32 +1778,24 @@ void GGL::PPOLearner::TransferLearn(
 		model->SetOptimLR(tlConfig.lr);
 
 	auto policyBefore = models["policy"]->CopyParams();
-	
-	for (int i = 0; i < tlConfig.epochs; i++) {
-		torch::Tensor newProbs = InferPolicyProbsFromModels(models, newObs, newActionMasks, config.policyTemperature, false);
 
-		// Non-summative KL div	loss
-		torch::Tensor transferLearnLoss;
-		if (tlConfig.useKLDiv) {
-			transferLearnLoss = (oldProbs * torch::log(oldProbs / newProbs)).abs();
-		} else {
-			transferLearnLoss = (oldProbs - newProbs).abs();
-		}
-		transferLearnLoss = transferLearnLoss.pow(tlConfig.lossExponent);
-		transferLearnLoss = transferLearnLoss.mean();
-		transferLearnLoss *= tlConfig.lossScale;
+	for (int i = 0; i < tlConfig.epochs; i++) {
+		models.ZeroGrads(/*setToNone=*/false);
+		torch::Tensor newProbs = InferPolicyProbsFromModels(models, newObs, newActionMasks, config.policyTemperature, false);
+		torch::Tensor transferLearnLoss = tlConfig.useKLDiv
+			? (oldProbs * torch::log(oldProbs / newProbs)).abs()
+			: (oldProbs - newProbs).abs();
+		transferLearnLoss = transferLearnLoss.pow(tlConfig.lossExponent).mean() * tlConfig.lossScale;
 
 		if (i == 0) {
 			RG_NO_GRAD;
 			torch::Tensor matchingActionsMask = (newProbs.detach().argmax(-1) == oldProbs.detach().argmax(-1));
 			report["Transfer Learn Accuracy"] = matchingActionsMask.to(torch::kFloat).mean().cpu().item<float>();
 			report["Transfer Learn Loss"] = transferLearnLoss.detach().cpu().item<float>();
-
-			report["Policy Entropy"] = ComputeEntropy(newProbs, newActionMasks, config.maskEntropy).detach().cpu().item<float>();
+			report["Policy Entropy"] = ComputeEntropyFromLogProbs(newProbs, newProbs.log(), newActionMasks.to(torch::kBool), config.maskEntropy).detach().cpu().item<float>();
 		}
 
 		transferLearnLoss.backward();
-
 		models.StepOptims();
 	}
 
@@ -531,13 +1807,15 @@ void GGL::PPOLearner::SaveTo(std::filesystem::path folderPath) {
 	models.Save(folderPath);
 }
 
-void GGL::PPOLearner::LoadFrom(std::filesystem::path folderPath)  {
+void GGL::PPOLearner::LoadFrom(std::filesystem::path folderPath) {
 	if (!std::filesystem::is_directory(folderPath))
 		RG_ERR_CLOSE("PPOLearner:LoadFrom(): Path " << folderPath << " is not a valid directory");
 
 	models.Load(folderPath, true, true);
-
 	SetLearningRates(config.policyLR, config.criticLR);
+#ifdef RG_CUDA_SUPPORT
+	InvalidateGraphs();
+#endif
 }
 
 void GGL::PPOLearner::SetLearningRates(float policyLR, float criticLR) {
@@ -546,19 +1824,20 @@ void GGL::PPOLearner::SetLearningRates(float policyLR, float criticLR) {
 
 	models["policy"]->SetOptimLR(policyLR);
 	models["critic"]->SetOptimLR(criticLR);
-
 	if (models["shared_head"])
 		models["shared_head"]->SetOptimLR(RS_MIN(policyLR, criticLR));
 
 	RG_LOG("PPOLearner: " << RS_STR(std::scientific << "Set learning rate to [" << policyLR << ", " << criticLR << "]"));
+#ifdef RG_CUDA_SUPPORT
+	optStepGraphCaptured = false;
+#endif
 }
 
 GGL::ModelSet GGL::PPOLearner::GetPolicyModels() {
 	ModelSet result = {};
 	for (Model* model : models) {
-		if (model->modelName == "critic")
+		if (std::strcmp(model->modelName, "critic") == 0)
 			continue;
-		
 		result.Add(model);
 	}
 	return result;

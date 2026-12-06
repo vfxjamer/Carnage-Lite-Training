@@ -15,13 +15,13 @@ UDP_PORT = 9273
 
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM) # UDP
 
-def send_data_to_rsvis(j, gamemode):
+def send_data_to_rsvis(j, gamemode="soccar"):
     json_out = {}
     json_out["gamemode"] = gamemode
     json_out["ball_phys"] = j['ball']
-    json_out["ball_phys"].pop('forward')
-    json_out["ball_phys"].pop('right')
-    json_out["ball_phys"].pop('up')
+    json_out["ball_phys"].pop('forward', None)
+    json_out["ball_phys"].pop('right', None)
+    json_out["ball_phys"].pop('up', None)
     json_out["cars"] = []
     for player in j['players']:
         json_out["cars"].append(player)
@@ -30,12 +30,12 @@ def send_data_to_rsvis(j, gamemode):
     sock.sendto(json.dumps(json_out).encode(), (UDP_IP, UDP_PORT))
 
 def render_state(state_json_str):
-    j = json.loads(state_json_str)
     try:
+        j = json.loads(state_json_str)
         if 'state' in j:
-            send_data_to_rsvis(j['state'], j['gamemode'])
+            send_data_to_rsvis(j['state'], j.get('gamemode', 'soccar'))
         else:
-            send_data_to_rsvis(j)
+            send_data_to_rsvis(j, j.get('gamemode', 'soccar'))
     except Exception as err:
         print("Exception while sending data:")
         traceback.print_exc()

@@ -79,7 +79,9 @@ std::vector<json> ActionSetToJSON(const std::vector<Action>& actions) {
 
 void GGL::RenderSender::Send(const GameState& state) {
 	json j = {};
-	j["gamemode"] = state.lastArena ? GAMEMODE_STRS[(int)state.lastArena->gameMode] : "soccar";
+	j["gamemode"] = (state.lastArena && (size_t)state.lastArena->gameMode < (sizeof(GAMEMODE_STRS) / sizeof(GAMEMODE_STRS[0])))
+		? GAMEMODE_STRS[(int)state.lastArena->gameMode]
+		: "soccar";
 	j["state"] = GameStateToJSON(state);
 
 	std::vector<Action> actions = {};

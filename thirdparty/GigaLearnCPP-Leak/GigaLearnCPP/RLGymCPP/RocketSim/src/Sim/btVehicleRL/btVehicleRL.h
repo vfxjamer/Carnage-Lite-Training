@@ -102,6 +102,7 @@ public:
 	const btTransform& getWheelTransformWS(int wheelIndex) const;
 
 	void updateWheelTransform(int wheelIndex);
+	void updateWheelTransformFromWS(btWheelInfoRL& wheel);
 
 	//	void	setRaycastWheelInfo( int wheelIndex , bool isInContact, const btVector3& hitPoint, const btVector3& hitNormal,float depth);
 

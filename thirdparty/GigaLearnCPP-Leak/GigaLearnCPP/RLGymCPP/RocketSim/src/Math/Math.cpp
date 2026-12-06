@@ -2,38 +2,6 @@
 
 RS_NS_START
 
-float LinearPieceCurve::GetOutput(float input, float defaultOutput) const {
-	float output = input;
-
-	if (!valueMappings.empty()) {
-
-		// Make sure it isnt before/at the first value mapping
-		auto& firstValPair = *valueMappings.begin();
-		if (input <= firstValPair.first)
-			return firstValPair.second;
-
-		for (auto itr = std::next(valueMappings.begin()); itr != valueMappings.end(); itr++) {
-			if (itr->first > input) {
-				// Found the point bigger than it! Get surrounding
-				auto& afterPair = *itr;
-				auto& beforePair = *std::prev(itr);
-
-				float rangeBetween = afterPair.first - beforePair.first;
-				float valDiffBetween = afterPair.second - beforePair.second;
-				float linearInterpFactor = (input - beforePair.first) / rangeBetween;
-				return beforePair.second + valDiffBetween * linearInterpFactor;
-			}
-		}
-
-		// Must be beyond the largest input mapping, return that
-		return std::prev(valueMappings.end())->second;
-	} else {
-		return defaultOutput;
-	}
-
-	return output;
-}
-
 btVector3 Math::RoundVec(btVector3 vec, float precision) {
 	vec.x() = roundf(vec.x() / precision) * precision;
 	vec.y() = roundf(vec.y() / precision) * precision;
@@ -42,12 +10,15 @@ btVector3 Math::RoundVec(btVector3 vec, float precision) {
 }
 
 int Math::RandInt(int min, int max, int seed) {
+	if (max <= min)
+		return min;
+	uint32_t span = (uint32_t)(max - min);
 	if (seed != -1) {
 		std::default_random_engine tempEngine = std::default_random_engine(seed);
-		return min + (tempEngine() % (max - min));
+		return min + (int)(tempEngine() % span);
 	} else {
 		std::default_random_engine& randEngine = GetRandEngine();
-		return min + (randEngine() % (max - min));
+		return min + (int)(randEngine() % span);
 	}
 }
 

@@ -14,15 +14,15 @@ def model_info_from_dict(loaded_dict):
 	bias_counts = []
 	weight_counts = []
 	for key, value in state_dict.items():
-		if ".weight" in key:
-			weight_counts.append(value.numel())
-		if ".bias" in key:
+		if ".weight" in key and value.ndim == 2:
+			weight_counts.append(value)
+			if len(weight_counts) == 1:
+				inputs = value.size(1)
+			outputs = value.size(0)
+		elif ".bias" in key and value.ndim == 1:
 			bias_counts.append(value.size(0))
-			
-	inputs = int(weight_counts[0] / bias_counts[0])
-	outputs = bias_counts[-1]
-	layer_sizes = bias_counts[:-1]
-	
+
+	layer_sizes = [w.size(0) for w in weight_counts[:-1]]
 	return inputs, outputs, layer_sizes
 
 def rename_model_state_dict(state_dict):
@@ -59,13 +59,15 @@ def main():
 		sys.exit("Invalid arguments, please specify \"-save\" or \"-load\" for the first argument.")
 		
 	path = sys.argv[2]
-	
+	if not os.path.isdir(path):
+		sys.exit(f"Checkpoint path does not exist: {path}")
+
 	device = torch.device('cpu')
-	
+
 	if to_cpp:
 		print("Loading state dicts...")
-		policy_state_dict = torch.load(os.path.join(path, "PPO_POLICY.pt"))
-		critic_state_dict = torch.load(os.path.join(path, "PPO_VALUE_NET.pt"))
+		policy_state_dict = torch.load(os.path.join(path, "PPO_POLICY.pt"), map_location=device, weights_only=True)
+		critic_state_dict = torch.load(os.path.join(path, "PPO_VALUE_NET.pt"), map_location=device, weights_only=True)
 
 		print("Creating models...")
 		policy, critic = make_models_from_dicts(policy_state_dict, critic_state_dict)

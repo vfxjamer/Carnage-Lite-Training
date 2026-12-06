@@ -34,6 +34,13 @@ struct SuspensionCollisionGrid {
 			dynamicCollision = false;
 	};
 
+	struct DynAabb {
+		const btCollisionObject* obj;
+		btVector3 min;
+		btVector3 max;
+	};
+	std::vector<DynAabb> dynamicAabbs;
+
 	struct CellRange {
 		int minX, minY, minZ;
 		int maxX, maxY, maxZ;
@@ -49,10 +56,11 @@ struct SuspensionCollisionGrid {
 		bool isHoops = gameMode == GameMode::HOOPS;
 		cache.extentX_bt = (isHoops ? RLConst::ARENA_EXTENT_X_HOOPS : RLConst::ARENA_EXTENT_X) * UU_TO_BT;
 		cache.extentY_bt = (isHoops ? RLConst::ARENA_EXTENT_Y_HOOPS : RLConst::ARENA_EXTENT_Y) * UU_TO_BT;
-		cache.height_bt = (isHoops ? RLConst::ARENA_HEIGHT : RLConst::ARENA_HEIGHT) * UU_TO_BT;
+		cache.height_bt = (isHoops ? RLConst::ARENA_HEIGHT_HOOPS : RLConst::ARENA_HEIGHT) * UU_TO_BT;
 	}
 
 	std::vector<Cell> cellData;
+	const std::vector<Cell>* sharedCellData = NULL;
 
 	void Allocate() {
 		cellData.resize(CELL_AMOUNT_TOTAL[lightMem]);
@@ -62,6 +70,12 @@ struct SuspensionCollisionGrid {
 	Cell& Get(int i, int j, int k) {
 		int index = (i * CELL_AMOUNT_Y[LIGHT] * CELL_AMOUNT_Z[LIGHT]) + (j * CELL_AMOUNT_Z[LIGHT]) + k;
 		return cellData[index];
+	}
+
+	template <bool LIGHT>
+	const Cell& GetReadOnly(int i, int j, int k) const {
+		int index = (i * CELL_AMOUNT_Y[LIGHT] * CELL_AMOUNT_Z[LIGHT]) + (j * CELL_AMOUNT_Z[LIGHT]) + k;
+		return sharedCellData ? (*sharedCellData)[index] : cellData[index];
 	}
 
 	template <bool LIGHT>
@@ -81,10 +95,10 @@ struct SuspensionCollisionGrid {
 	}
 
 	template <bool LIGHT>
-	Cell& GetCellFromPos(Vec pos) {
+	const Cell& GetCellFromPos(Vec pos) const {
 		int i, j, k;
 		GetCellIndicesFromPos<LIGHT>(pos, i, j, k);
-		return Get<LIGHT>(i, j, k);
+		return GetReadOnly<LIGHT>(i, j, k);
 	}
 
 	template <bool LIGHT>
@@ -95,6 +109,13 @@ struct SuspensionCollisionGrid {
 	void SetupWorldCollision(const std::vector<btBvhTriangleMeshShape*>& triMeshShapes);
 
 	btCollisionObject* CastSuspensionRay(btVehicleRaycaster* raycaster, Vec start, Vec end, const btCollisionObject* ignoreObj, btVehicleRaycaster::btVehicleRaycasterResult& result);
+
+	void AddDynamicAabb(const btCollisionObject* obj, const btVector3& minBT, const btVector3& maxBT) {
+		dynamicAabbs.push_back({ obj, minBT, maxBT });
+	}
+	void ClearDynamicAabbs() {
+		dynamicAabbs.clear();
+	}
 	
 	void UpdateDynamicCollisions(Vec minBT, Vec maxBT, bool remove);
     void ClearDynamicCollisions();

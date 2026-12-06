@@ -156,11 +156,15 @@ void btRigidBody::applyDamping(btScalar timeStep)
 	//todo: do some performance comparisons (but other parts of the engine are probably bottleneck anyway
 
 #ifdef BT_USE_OLD_DAMPING_METHOD
-	m_linearVelocity *= btMax((btScalar(1.0) - timeStep * m_linearDamping), btScalar(0.0));
-	m_angularVelocity *= btMax((btScalar(1.0) - timeStep * m_angularDamping), btScalar(0.0));
+	if (m_linearDamping != btScalar(0))
+		m_linearVelocity *= btMax((btScalar(1.0) - timeStep * m_linearDamping), btScalar(0.0));
+	if (m_angularDamping != btScalar(0))
+		m_angularVelocity *= btMax((btScalar(1.0) - timeStep * m_angularDamping), btScalar(0.0));
 #else
-	m_linearVelocity *= btPow(btScalar(1) - m_linearDamping, timeStep);
-	m_angularVelocity *= btPow(btScalar(1) - m_angularDamping, timeStep);
+	if (m_linearDamping != btScalar(0))
+		m_linearVelocity *= btPow(btScalar(1) - m_linearDamping, timeStep);
+	if (m_angularDamping != btScalar(0))
+		m_angularVelocity *= btPow(btScalar(1) - m_angularDamping, timeStep);
 #endif
 
 	if (m_additionalDamping)

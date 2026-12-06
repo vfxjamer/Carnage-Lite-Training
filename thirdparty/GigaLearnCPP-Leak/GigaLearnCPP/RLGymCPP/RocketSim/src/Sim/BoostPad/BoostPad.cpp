@@ -45,6 +45,10 @@ void BoostPad::_Setup(const BoostPadConfig& config) {
 		float boxRad = (config.isBig ? BOX_RAD_BIG : BOX_RAD_SMALL) * UU_TO_BT;
 		this->_boxMinBT = this->_posBT - Vec(boxRad, boxRad, 0);
 		this->_boxMaxBT = this->_posBT + Vec(boxRad, boxRad, BOX_HEIGHT * UU_TO_BT);
+
+		float cylRad = (config.isBig ? CYL_RAD_BIG : CYL_RAD_SMALL) * UU_TO_BT;
+		this->_cylRadSqBT = cylRad * cylRad;
+		this->_cylHeightBT = CYL_HEIGHT * UU_TO_BT;
 	}
 }
 
@@ -60,9 +64,11 @@ void BoostPad::_PreTickUpdate(float tickTime) {
 }
 
 void BoostPad::_CheckCollide(Car* car) {
-	using namespace RLConst::BoostPads;
+	_CheckCollidePos(car, Vec(car->_rigidBody.getWorldTransform().m_origin));
+}
 
-	Vec carPosBT = car->_rigidBody.getWorldTransform().m_origin;
+void BoostPad::_CheckCollidePos(Car* car, const Vec& carPosBT) {
+	using namespace RLConst::BoostPads;
 
 	bool colliding = false;
 	if (_internalState.prevLockedCarID == car->id) {
@@ -75,10 +81,8 @@ void BoostPad::_CheckCollide(Car* car) {
 		colliding = (_boxMaxBT > carMinBT) && (_boxMinBT < carMaxBT);
 	} else {
 		// Check with cylinder-origin collision
-
-		float rad = (config.isBig ? CYL_RAD_BIG : CYL_RAD_SMALL) * UU_TO_BT;
-		if (carPosBT.DistSq2D(this->_posBT) < (rad * rad))
-			colliding = abs(carPosBT.z - this->_posBT.z) < (CYL_HEIGHT * UU_TO_BT);
+		if (carPosBT.DistSq2D(this->_posBT) < _cylRadSqBT)
+			colliding = abs(carPosBT.z - this->_posBT.z) < _cylHeightBT;
 	}
 
 	if (colliding)

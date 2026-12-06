@@ -25,17 +25,20 @@ RSAPI void Arena::SetMutatorConfig(const MutatorConfig& mutatorConfig) {
 	_bulletWorld.setGravity(mutatorConfig.gravity * UU_TO_BT);
 	
 	if (ballChanged) {
+		BallState prevBallState = ball->GetState();
 		// We'll need to remake the ball
 		_bulletWorld.removeCollisionObject(&ball->_rigidBody);
 		delete ball->_collisionShape;
 		ball->_BulletSetup(gameMode, &_bulletWorld, mutatorConfig, _config.noBallRot);
+		ball->SetState(prevBallState);
 	}
 
 	if (carMassChanged) {
 		for (Car* car : _cars) {
 			btVector3 newCarInertia;
 			car->_childHitboxShape.calculateLocalInertia(mutatorConfig.carMass, newCarInertia);
-			car->_rigidBody.setMassProps(mutatorConfig.ballMass, newCarInertia);
+			car->_rigidBody.setMassProps(mutatorConfig.carMass, newCarInertia);
+			car->_localInertia = newCarInertia;
 		}
 	}
 
@@ -69,6 +72,7 @@ bool Arena::_AddCarFromPtr(Car* car) {
 		
 		_carIDMap[car->id] = car;
 		_cars.insert(car);
+		_carsVec.push_back(car);
 		return true;
 
 	} else {
@@ -83,6 +87,9 @@ bool Arena::RemoveCar(uint32_t id) {
 		Car* car = itr->second;
 		_carIDMap.erase(itr);
 		_cars.erase(car);
+		auto vecItr = std::find(_carsVec.begin(), _carsVec.end(), car);
+		if (vecItr != _carsVec.end())
+			_carsVec.erase(vecItr);
 		_bulletWorld.removeCollisionObject(&car->_rigidBody);
 		if (ownsCars)
 			delete car;
@@ -93,7 +100,8 @@ bool Arena::RemoveCar(uint32_t id) {
 }
 
 Car* Arena::GetCar(uint32_t id) {
-	return _carIDMap[id];
+	auto itr = _carIDMap.find(id);
+	return (itr != _carIDMap.end()) ? itr->second : NULL;
 }
 
 void Arena::SetGoalScoreCallback(GoalScoreEventFn callbackFunc, void* userInfo) {
@@ -122,12 +130,8 @@ void Arena::ResetToRandomKickoff(int seed) {
 
 	auto kickoffOrder = KICKOFF_ORDER_TEMPLATE;
 
-	std::default_random_engine* randEngine;
-	if (seed == -1) {
-		randEngine = &Math::GetRandEngine();
-	} else {
-		randEngine = new std::default_random_engine(seed);
-	}
+	std::default_random_engine seedEngine(seed != -1 ? (unsigned int)seed : 0u);
+	std::default_random_engine* randEngine = (seed == -1) ? &Math::GetRandEngine() : &seedEngine;
 
 	int locationAmount = (gameMode == GameMode::HEATSEEKER) ? CAR_SPAWN_LOCATION_AMOUNT_HEATSEEKER : CAR_SPAWN_LOCATION_AMOUNT;
 
@@ -143,13 +147,25 @@ void Arena::ResetToRandomKickoff(int seed) {
 		CAR_RESPAWN_LOCATIONS = CAR_RESPAWN_LOCATIONS_SOCCAR;
 	}
 
-	std::vector<Car*> blueCars, orangeCars;
-	for (Car* car : _cars)
-		((car->team == Team::BLUE) ? blueCars : orangeCars).push_back(car);
+	Car* blueCarsBuf[16];
+	Car* orangeCarsBuf[16];
+	std::vector<Car*> blueCarsExtra, orangeCarsExtra;
+	int numBlue = 0, numOrange = 0;
+	for (Car* car : _carsVec) {
+		if (car->team == Team::BLUE) {
+			if (numBlue < 16) blueCarsBuf[numBlue++] = car;
+			else blueCarsExtra.push_back(car);
+		} else {
+			if (numOrange < 16) orangeCarsBuf[numOrange++] = car;
+			else orangeCarsExtra.push_back(car);
+		}
+	}
+	const int totalBlue = numBlue + (int)blueCarsExtra.size();
+	const int totalOrange = numOrange + (int)orangeCarsExtra.size();
 
 	int numCarsAtRespawnPos[CAR_RESPAWN_LOCATION_AMOUNT] = {};
 
-	int kickoffPositionAmount = RS_MAX(blueCars.size(), orangeCars.size());
+	int kickoffPositionAmount = RS_MAX(totalBlue, totalOrange);
 	for (int i = 0; i < kickoffPositionAmount; i++) {
 
 		CarSpawnPos spawnPos;
@@ -171,9 +187,12 @@ void Arena::ResetToRandomKickoff(int seed) {
 
 		for (int teamIndex = 0; teamIndex < 2; teamIndex++) {
 			bool isBlue = (teamIndex == 0);
-			std::vector<Car*> teamCars = isBlue ? blueCars : orangeCars;
+			const int teamCount = isBlue ? totalBlue : totalOrange;
 
-			if (i < teamCars.size()) {
+			if (i < teamCount) {
+				Car* targetCar = isBlue
+					? (i < 16 ? blueCarsBuf[i] : blueCarsExtra[i - 16])
+					: (i < 16 ? orangeCarsBuf[i] : orangeCarsExtra[i - 16]);
 				CarState spawnState;
 				spawnState.pos = { spawnPos.x, spawnPos.y, CAR_SPAWN_REST_Z };
 				
@@ -187,7 +206,7 @@ void Arena::ResetToRandomKickoff(int seed) {
 
 				spawnState.rotMat = angle.ToRotMat();
 
-				teamCars[i]->SetState(spawnState);
+				targetCar->SetState(spawnState);
 			}
 		}
 	}
@@ -208,11 +227,6 @@ void Arena::ResetToRandomKickoff(int seed) {
 
 	for (BoostPad* boostPad : _boostPads)
 		boostPad->SetState(BoostPadState());
-
-	if (seed != -1) {
-		// Custom random engine was created for this seed, so we need to free it
-		delete randEngine;
-	}
 }
 
 bool Arena::_BulletContactAddedCallback(
@@ -283,8 +297,10 @@ bool Arena::_BulletContactAddedCallback(
 void Arena::_BtCallback_OnCarBallCollision(Car* car, Ball* ball, btManifoldPoint& manifoldPoint, bool ballIsBodyA) {
 	using namespace RLConst;
 
-	auto carState = car->GetState();
-	auto ballState = ball->GetState();
+	const Vec carPos = car->_rigidBody.getWorldTransform().m_origin * BT_TO_UU;
+	const Vec carVel = car->_rigidBody.m_linearVelocity * BT_TO_UU;
+	const Vec ballPos = ball->_rigidBody.getWorldTransform().getOrigin() * BT_TO_UU;
+	const Vec ballVel = ball->_rigidBody.getLinearVelocity() * BT_TO_UU;
 
 	// Manually override manifold friction/restitution
 	manifoldPoint.m_combinedFriction = CARBALL_COLLISION_FRICTION;
@@ -297,7 +313,7 @@ void Arena::_BtCallback_OnCarBallCollision(Car* car, Ball* ball, btManifoldPoint
 	ballHitInfo.relativePosOnBall = (ballIsBodyA ? manifoldPoint.m_localPointA : manifoldPoint.m_localPointB) * BT_TO_UU;
 	ballHitInfo.tickCountWhenHit = this->tickCount;
 
-	ballHitInfo.ballPos = ballState.pos;
+	ballHitInfo.ballPos = ballPos;
 	ballHitInfo.extraHitVel = Vec();
 
 	// Once we do an extra car-ball impulse, we need to wait at least 1 tick to do it again
@@ -309,16 +325,16 @@ void Arena::_BtCallback_OnCarBallCollision(Car* car, Ball* ball, btManifoldPoint
 	}
 
 	btVector3 carForward = car->GetForwardDir();
-	btVector3 relPos = ballState.pos - carState.pos;
-	btVector3 relVel = ballState.vel - carState.vel;
+	btVector3 relPos = ballPos - carPos;
+	btVector3 relVel = ballVel - carVel;
 
 	float relSpeed = RS_MIN(relVel.length(), BALL_CAR_EXTRA_IMPULSE_MAXDELTAVEL_UU);
 
 	if (relSpeed > 0) {
 		bool extraZScale = 
 			gameMode == GameMode::HOOPS && 
-			carState.isOnGround &&
-			carState.rotMat.up.z > BALL_CAR_EXTRA_IMPULSE_Z_SCALE_HOOPS_NORMAL_Z_THRESH;
+			car->_internalState.isOnGround &&
+			car->_internalState.rotMat.up.z > BALL_CAR_EXTRA_IMPULSE_Z_SCALE_HOOPS_NORMAL_Z_THRESH;
 		float zScale = extraZScale ? BALL_CAR_EXTRA_IMPULSE_Z_SCALE_HOOPS_GROUND : BALL_CAR_EXTRA_IMPULSE_Z_SCALE;
 		btVector3 hitDir = (relPos * btVector3(1, 1, zScale)).safeNormalized();
 		btVector3 forwardDirAdjustment = carForward * hitDir.dot(carForward) * (1 - BALL_CAR_EXTRA_IMPULSE_FORWARD_SCALE);
@@ -340,6 +356,9 @@ void Arena::_BtCallback_OnCarCarCollision(Car* car1, Car* car2, btManifoldPoint&
 	manifoldPoint.m_combinedFriction = RLConst::CARCAR_COLLISION_FRICTION;
 	manifoldPoint.m_combinedRestitution = RLConst::CARCAR_COLLISION_RESTITUTION;
 
+	if (car1->_internalState.isDemoed || car2->_internalState.isDemoed)
+		return;
+
 	// Test collision both ways
 	for (int i = 0; i < 2; i++) {
 
@@ -347,24 +366,22 @@ void Arena::_BtCallback_OnCarCarCollision(Car* car1, Car* car2, btManifoldPoint&
 		if (isSwapped)
 			std::swap(car1, car2);
 
-		CarState
-			state = car1->GetState(),
-			otherState = car2->GetState();
-
-		if (state.isDemoed || otherState.isDemoed)
-			return;
-
-		if ((state.carContact.otherCarID == car2->id) && (state.carContact.cooldownTimer > 0))
+		if ((car1->_internalState.carContact.otherCarID == car2->id) && (car1->_internalState.carContact.cooldownTimer > 0))
 			continue; // In cooldown
 
-		Vec deltaPos = (otherState.pos - state.pos);
-		if (state.vel.Dot(deltaPos) > 0) { // Going towards other car
+		const Vec pos1 = car1->_rigidBody.getWorldTransform().m_origin * BT_TO_UU;
+		const Vec vel1 = car1->_rigidBody.m_linearVelocity * BT_TO_UU;
+		const Vec pos2 = car2->_rigidBody.getWorldTransform().m_origin * BT_TO_UU;
+		const Vec vel2 = car2->_rigidBody.m_linearVelocity * BT_TO_UU;
 
-			Vec velDir = state.vel.Normalized();
+		Vec deltaPos = (pos2 - pos1);
+		if (vel1.Dot(deltaPos) > 0) { // Going towards other car
+
+			Vec velDir = vel1.Normalized();
 			Vec dirToOtherCar = deltaPos.Normalized();
 
-			float speedTowardsOtherCar = state.vel.Dot(dirToOtherCar);
-			float otherCarAwaySpeed = otherState.vel.Dot(velDir);
+			float speedTowardsOtherCar = vel1.Dot(dirToOtherCar);
+			float otherCarAwaySpeed = vel2.Dot(velDir);
 
 			if (speedTowardsOtherCar > otherCarAwaySpeed) { // Going towards other car faster than they are going away
 
@@ -381,7 +398,7 @@ void Arena::_BtCallback_OnCarCarCollision(Car* car1, Car* car2, btManifoldPoint&
 						isDemo = false;
 						break;
 					default:
-						isDemo = state.isSupersonic;
+						isDemo = car1->_internalState.isSupersonic;
 					}
 
 					if (isDemo && !_mutatorConfig.enableTeamDemos)
@@ -396,7 +413,7 @@ void Arena::_BtCallback_OnCarCarCollision(Car* car1, Car* car2, btManifoldPoint&
 							(groundHit ? BUMP_VEL_AMOUNT_GROUND_CURVE : BUMP_VEL_AMOUNT_AIR_CURVE).GetOutput(speedTowardsOtherCar);
 
 						Vec hitUpDir =
-							(otherState.isOnGround ? (Vec)car2->GetUpDir() : Vec(0, 0, 1));
+							(groundHit ? (Vec)car2->GetUpDir() : Vec(0, 0, 1));
 
 						Vec bumpImpulse =
 							velDir * baseScale +
@@ -480,6 +497,7 @@ Arena::Arena(GameMode gameMode, const ArenaConfig& config, float tickRate) : _mu
 			&_bulletWorldParams.collisionConfig
 		);
 
+		_bulletWorld.setForceUpdateAllAabbs(false);
 		_bulletWorld.setGravity(_mutatorConfig.gravity * UU_TO_BT);
 
 		// Adjust solver configuration to be closer to older Bullet (Rocket League's Bullet is from somewhere between 2013 and 2015)
@@ -494,7 +512,10 @@ Arena::Arena(GameMode gameMode, const ArenaConfig& config, float tickRate) : _mu
 		_SetupArenaCollisionShapes();
 
 #ifndef RS_NO_SUSPCOLGRID
-		_suspColGrid = RocketSim::GetDefaultSuspColGrid(gameMode, memWeightMode == ArenaMemWeightMode::LIGHT);
+		const auto& defaultGrid = RocketSim::GetDefaultSuspColGrid(gameMode, _config.memWeightMode == ArenaMemWeightMode::LIGHT);
+		_suspColGrid.lightMem = defaultGrid.lightMem;
+		_suspColGrid.cache = defaultGrid.cache;
+		_suspColGrid.sharedCellData = &defaultGrid.cellData;
 		_suspColGrid.defaultWorldCollisionRB = &_worldCollisionRBs[0];
 #endif
 
@@ -605,7 +626,6 @@ Arena* Arena::DeserializeNew(DataStreamIn& in) {
 	float tickTime;
 	uint64_t tickCount;
 	uint32_t lastCarID;
-	ArenaMemWeightMode memWeightMode;
 
 	in.ReadMultiple(gameMode, tickTime, tickCount, lastCarID);
 
@@ -663,8 +683,9 @@ Arena* Arena::DeserializeNew(DataStreamIn& in) {
 	}
 
 	{ // Serialize mutators
-		newArena->_mutatorConfig.Deserialize(in);
-		newArena->SetMutatorConfig(newArena->_mutatorConfig);
+		MutatorConfig loadedMutators(newArena->gameMode);
+		loadedMutators.Deserialize(in);
+		newArena->SetMutatorConfig(loadedMutators);
 	}
 
 	return newArena;
@@ -672,6 +693,7 @@ Arena* Arena::DeserializeNew(DataStreamIn& in) {
 
 Arena* Arena::Clone(bool copyCallbacks) {
 	Arena* newArena = new Arena(this->gameMode, this->_config, this->GetTickRate());
+	newArena->SetMutatorConfig(this->_mutatorConfig);
 	
 	if (copyCallbacks) {
 		newArena->_goalScoreCallback = this->_goalScoreCallback;
@@ -681,13 +703,15 @@ Arena* Arena::Clone(bool copyCallbacks) {
 	newArena->ball->SetState(this->ball->GetState());
 	newArena->ball->_velocityImpulseCache = this->ball->_velocityImpulseCache;
 
-	for (Car* car : this->_cars) {
+	newArena->_carIDMap.clear();
+	for (Car* car : this->_carsVec) {
 		Car* newCar = newArena->AddCar(car->team, car->config);
 		
 		newCar->SetState(car->GetState());
 		newCar->id = car->id;
 		newCar->controls = car->controls;
 		newCar->_velocityImpulseCache = car->_velocityImpulseCache;
+		newArena->_carIDMap[newCar->id] = newCar;
 	}
 
 	assert(this->_boostPads.size() == newArena->_boostPads.size());
@@ -716,8 +740,6 @@ Car* Arena::DeserializeNewCar(DataStreamIn& in, Team team) {
 void Arena::Step(int ticksToSimulate) {
 	for (int i = 0; i < ticksToSimulate; i++) {
 
-		_bulletWorld.setWorldUserInfo(this);
-
 		{ // Ball zero-vel sleeping
 			if (ball->_rigidBody.m_linearVelocity.length2() == 0 && ball->_rigidBody.m_angularVelocity.length2() == 0) {
 				ball->_rigidBody.setActivationState(ISLAND_SLEEPING);
@@ -726,47 +748,42 @@ void Arena::Step(int ticksToSimulate) {
 			}
 		}
 
-		bool ballOnly = _cars.empty();
+		bool ballOnly = _carsVec.empty();
 
 		bool hasArenaStuff = (gameMode != GameMode::THE_VOID);
-		bool shouldUpdateSuspColGrid = hasArenaStuff && !ballOnly;
-		if (shouldUpdateSuspColGrid) {
+		bool shouldUseSuspColGrid = hasArenaStuff && !ballOnly && _suspColGrid.sharedCellData != NULL;
+		if (shouldUseSuspColGrid) {
 #ifndef RS_NO_SUSPCOLGRID
-			{ // Add dynamic bodies to suspension grid
-				for (Car* car : _cars) {
+			{ // Collect dynamic body AABBs for suspension ray fast-filtering
+				_suspColGrid.ClearDynamicAabbs();
+				for (Car* car : _carsVec) {
 					if (car->_internalState.isDemoed)
 						continue;
 
 					btVector3 min, max;
 					car->_rigidBody.getAabb(min, max);
-					_suspColGrid.UpdateDynamicCollisions(min, max, false);
+					_suspColGrid.AddDynamicAabb(&car->_rigidBody, min, max);
 				}
 
 				btVector3 min, max;
 				ball->_rigidBody.getAabb(min, max);
-				_suspColGrid.UpdateDynamicCollisions(min, max, false);
+				_suspColGrid.AddDynamicAabb(&ball->_rigidBody, min, max);
 			}
 #endif
 		}
 
-		for (Car* car : _cars) {
+		for (Car* car : _carsVec) {
 			SuspensionCollisionGrid* suspColGridPtr;
 #ifdef RS_NO_SUSPCOLGRID
 			suspColGridPtr = NULL;
 #else
-			if (shouldUpdateSuspColGrid) {
+			if (shouldUseSuspColGrid) {
 				suspColGridPtr = &_suspColGrid;
 			} else {
 				suspColGridPtr = NULL;
 			}
 #endif
 			car->_PreTickUpdate(gameMode, tickTime, _mutatorConfig, suspColGridPtr);
-		}
-
-		if (shouldUpdateSuspColGrid) {
-#ifndef RS_NO_SUSPCOLGRID
-			_suspColGrid.ClearDynamicCollisions();
-#endif
 		}
 
 		if (hasArenaStuff && !ballOnly) {
@@ -780,14 +797,15 @@ void Arena::Step(int ticksToSimulate) {
 		// Update world
 		_bulletWorld.stepSimulation(tickTime, 0, tickTime);
 
-		for (Car* car : _cars) {
+		for (Car* car : _carsVec) {
 			car->_PostTickUpdate(gameMode, tickTime, _mutatorConfig);
 			car->_FinishPhysicsTick(_mutatorConfig);
 			if (hasArenaStuff) {
 				if (_config.useCustomBoostPads) {
-					// TODO: This is quite slow, we should use a sorting method of some sort
-					for (auto& boostPad : _boostPads) {
-						boostPad->_CheckCollide(car);
+					if (!car->_internalState.isDemoed && car->_internalState.boost < 100) {
+						for (auto& boostPad : _boostPads) {
+							boostPad->_CheckCollide(car);
+						}
 					}
 				} else {
 					_boostPadGrid.CheckCollision(car);

@@ -32,13 +32,15 @@ namespace GGL {
 			gradMag = sqrtf(gradMag);
 
 			// Normalize the gradients by dividing them by the update magnitude
-			for (auto& group : this->param_groups()) {
-				for (auto& param : group.params()) {
-					if (!param.grad().defined())
-						continue;
+			if (gradMag > 1e-12f) {
+				for (auto& group : this->param_groups()) {
+					for (auto& param : group.params()) {
+						if (!param.grad().defined())
+							continue;
 
-					auto& gradSlice = param.mutable_grad();
-					gradSlice /= gradMag;
+						auto& gradSlice = param.mutable_grad();
+						gradSlice /= gradMag;
+					}
 				}
 			}
 

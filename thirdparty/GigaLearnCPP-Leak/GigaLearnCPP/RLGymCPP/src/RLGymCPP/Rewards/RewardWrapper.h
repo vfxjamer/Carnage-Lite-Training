@@ -7,13 +7,15 @@ namespace RLGC {
 	public:
 
 		Reward* child;
+		bool ownsChild;
 
-		// Assumes ownership
-		RewardWrapper(Reward* child)
-			: child(child) {}
+		// Assumes ownership by default
+		RewardWrapper(Reward* child, bool ownsChild = true)
+			: child(child), ownsChild(ownsChild) {}
 
-		~RewardWrapper() {
-			delete child;
+		virtual ~RewardWrapper() {
+			if (ownsChild)
+				delete child;
 		}
 
 	protected:
@@ -25,11 +27,11 @@ namespace RLGC {
 			child->PreStep(state);
 		}
 
-		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) {
+		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) override {
 			return child->GetReward(player, state, isFinal);
 		}
 
-		virtual std::string GetName() {
+		virtual std::string GetName() override {
 			return child->GetName();
 		}
 	};

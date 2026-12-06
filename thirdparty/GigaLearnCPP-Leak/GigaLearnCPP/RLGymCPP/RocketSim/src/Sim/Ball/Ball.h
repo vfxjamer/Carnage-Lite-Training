@@ -53,7 +53,7 @@ public:
 	RSAPI void SetState(const BallState& state);
 
 	btRigidBody _rigidBody;
-	btCollisionShape* _collisionShape;
+	btCollisionShape* _collisionShape = NULL;
 
 	// For construction by Arena
 	static Ball* _AllocBall() { return new Ball(); }

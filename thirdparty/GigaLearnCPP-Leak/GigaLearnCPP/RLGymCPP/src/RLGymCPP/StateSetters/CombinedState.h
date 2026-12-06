@@ -29,13 +29,14 @@ namespace RLGC {
 				totalWeight += pair.second;
 				cumulativeWeights.push_back(totalWeight);
 			}
+			RG_ASSERT(totalWeight > 0);
 		}
 
 		void ResetArena(Arena* arena) override {
 			float f = RocketSim::Math::RandFloat(0, totalWeight);
 
-			for (int i = 0; i < setters.size(); i++) {
-				if (f <= cumulativeWeights[i]) {
+			for (size_t i = 0; i < setters.size(); i++) {
+				if (f <= cumulativeWeights[i] || i + 1 == setters.size()) {
 					setters[i]->ResetArena(arena);
 					return;
 				}

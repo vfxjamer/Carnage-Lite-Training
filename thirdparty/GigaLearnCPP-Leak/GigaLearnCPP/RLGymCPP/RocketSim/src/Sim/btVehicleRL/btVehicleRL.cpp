@@ -61,18 +61,13 @@ const btTransform& btVehicleRL::getWheelTransformWS(int wheelIndex) const {
 }
 
 // See: I20 or I21
-void btVehicleRL::updateWheelTransform(int wheelIndex) {
-	btWheelInfoRL& wheel = m_wheelInfo[wheelIndex];
-	updateWheelTransformsWS(wheel);
+void btVehicleRL::updateWheelTransformFromWS(btWheelInfoRL& wheel) {
 	btVector3 up = -wheel.m_raycastInfo.m_wheelDirectionWS;
 	const btVector3& right = wheel.m_raycastInfo.m_wheelAxleWS;
 	btVector3 fwd = up.cross(right);
 	fwd = fwd.normalize();
 	//	up = right.cross(fwd);
 	//	up.normalize();
-
-	btQuaternion steeringOrn(up, wheel.m_steerAngle);
-	btMatrix3x3 steeringMat(steeringOrn);
 
 	btMatrix3x3 basis2;
 	basis2[0][m_indexRightAxis] = -right[0];
@@ -86,9 +81,21 @@ void btVehicleRL::updateWheelTransform(int wheelIndex) {
 	basis2[0][m_indexForwardAxis] = fwd[0];
 	basis2[1][m_indexForwardAxis] = fwd[1];
 	basis2[2][m_indexForwardAxis] = fwd[2];
-	wheel.m_worldTransform.setBasis(steeringMat * basis2);
+	if (wheel.m_steerAngle == 0.f) {
+		wheel.m_worldTransform.setBasis(basis2);
+	} else {
+		btQuaternion steeringOrn(up, wheel.m_steerAngle);
+		btMatrix3x3 steeringMat(steeringOrn);
+		wheel.m_worldTransform.setBasis(steeringMat * basis2);
+	}
 	wheel.m_worldTransform.setOrigin(
 		wheel.m_raycastInfo.m_hardPointWS + wheel.m_raycastInfo.m_wheelDirectionWS * wheel.m_raycastInfo.m_suspensionLength);
+}
+
+void btVehicleRL::updateWheelTransform(int wheelIndex) {
+	btWheelInfoRL& wheel = m_wheelInfo[wheelIndex];
+	updateWheelTransformsWS(wheel);
+	updateWheelTransformFromWS(wheel);
 }
 
 void btVehicleRL::resetSuspension() {
@@ -116,8 +123,6 @@ void btVehicleRL::updateWheelTransformsWS(btWheelInfoRL& wheel) {
 }
 
 float btVehicleRL::rayCast(btWheelInfoRL& wheel, SuspensionCollisionGrid* grid) {
-	updateWheelTransformsWS(wheel);
-
 	float depth = -1;
 
 	float suspensionTravel = wheel.m_maxSuspensionTravelCm / 100;
@@ -142,12 +147,13 @@ float btVehicleRL::rayCast(btWheelInfoRL& wheel, SuspensionCollisionGrid* grid) 
 
 	// See: I23
 	if (object) {
+		const bool isStaticObj = object->isStaticObject();
 		wheel.m_raycastInfo.m_contactPointWS = rayResults.m_hitPointInWorld;
 		float fraction = rayResults.m_distFraction;
-		depth = realRayLength * rayResults.m_distFraction;
+		depth = realRayLength * fraction;
 		wheel.m_raycastInfo.m_contactNormalWS = rayResults.m_hitNormalInWorld;
 		wheel.m_raycastInfo.m_isInContact = true;
-		wheel.m_isInContactWithWorld = object->isStaticObject();
+		wheel.m_isInContactWithWorld = isStaticObj;
 
 		wheel.m_raycastInfo.m_groundObject = object;
 
@@ -160,8 +166,8 @@ float btVehicleRL::rayCast(btWheelInfoRL& wheel, SuspensionCollisionGrid* grid) 
 		wheel.m_raycastInfo.m_suspensionLength =
 			std::clamp(
 				wheel.m_raycastInfo.m_suspensionLength,
-				wheel.getSuspensionRestLength() - suspensionTravel,
-				wheel.getSuspensionRestLength() + suspensionTravel
+				minSuspensionLen,
+				maxSuspensionLen
 			);
 
 		float denominator = wheel.m_raycastInfo.m_contactNormalWS.dot(getUpVector());
@@ -181,7 +187,7 @@ float btVehicleRL::rayCast(btWheelInfoRL& wheel, SuspensionCollisionGrid* grid) 
 			wheel.m_clippedInvContactDotSuspension = 10;
 		}
 
-		if (object->isStaticObject()) { // Compute m_extraPushback when colliding with static object
+		if (isStaticObj) { // Compute m_extraPushback when colliding with static object
 			float rayPushbackThresh = (wheel.m_suspensionRestLength1 + wheel.m_wheelsRadius) - RLConst::BTVehicle::SUSPENSION_SUBTRACTION;
 			if (wheelTraceLenSq < rayPushbackThresh) {
 
@@ -216,19 +222,25 @@ const btTransform& btVehicleRL::getChassisWorldTransform() const {
 }
 
 void btVehicleRL::updateVehicleFirst(float step, SuspensionCollisionGrid* grid) {
+	const btTransform& chassisTrans = getChassisWorldTransform();
+	const btMatrix3x3& chassisBasis = chassisTrans.getBasis();
 
-	for (int i = 0; i < getNumWheels(); i++)
-		updateWheelTransform(i);
+	const int numWheels = getNumWheels();
+	if (numWheels > 0) {
+		const btVector3 wheelDirectionWS = chassisBasis * m_wheelInfo[0].m_wheelDirectionCS;
+		const btVector3 wheelAxleWS = chassisBasis * m_wheelInfo[0].m_wheelAxleCS;
+		for (int i = 0; i < numWheels; i++) {
+			btWheelInfoRL& wheel = m_wheelInfo[i];
+			wheel.m_raycastInfo.m_isInContact = false;
+			wheel.m_isInContactWithWorld = false;
+			wheel.m_raycastInfo.m_hardPointWS = chassisTrans(wheel.m_chassisConnectionPointCS);
+			wheel.m_raycastInfo.m_wheelDirectionWS = wheelDirectionWS;
+			wheel.m_raycastInfo.m_wheelAxleWS = wheelAxleWS;
 
-	//
-	// simulate suspension
-	//
-
-	int i = 0;
-	for (i = 0; i < m_wheelInfo.size(); i++) {
-		//float depth;
-		//depth =
-		rayCast(m_wheelInfo[i], grid);
+			rayCast(wheel, grid);
+			if (wheel.m_raycastInfo.m_groundObject != NULL)
+				updateWheelTransformFromWS(wheel);
+		}
 	}
 
 	calcFrictionImpulses(step);
@@ -353,7 +365,7 @@ void btVehicleRL::calcFrictionImpulses(float timeStep) {
 
 					btVector3
 						v1 = m_chassisBody->getVelocityInLocalPoint(carRelContactPoint),
-						v2 = groundObject->getVelocityInLocalPoint(carRelContactPoint);
+						v2 = groundObject->getVelocityInLocalPoint(groundObRelContactPoint);
 					btVector3 contactVel = v1 - v2;
 					float relVel = contactVel.dot(forwardDir);
 

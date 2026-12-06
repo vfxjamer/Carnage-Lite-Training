@@ -107,5 +107,5 @@ constexpr uint32_t __RS_GET_VERSION_ID() {
 
 #define RS_IS_BIG_ENDIAN (std::endian::native == std::endian::big)
 
-// TODO: Remove more permanently
+// SuspensionCollisionGrid trades curved/ground ray precision for a cell cache; keep disabled unless approximate mode is explicitly wanted.
 #define RS_NO_SUSPCOLGRID

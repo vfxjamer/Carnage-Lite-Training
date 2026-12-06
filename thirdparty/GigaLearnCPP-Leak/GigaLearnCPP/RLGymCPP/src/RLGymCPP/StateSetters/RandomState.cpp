@@ -5,7 +5,8 @@ using RocketSim::Math::RandFloat;
 using RLGC::Math::RandVec;
 
 Vec RandNormVec() {
-	return RandVec(Vec(-1, -1, -1), Vec(1, 1, 1)).Normalized();
+	Vec v = RandVec(Vec(-1, -1, -1), Vec(1, 1, 1));
+	return (v.LengthSq() > 1e-8f) ? v.Normalized() : Vec(1, 0, 0);
 }
 
 void RLGC::RandomState::ResetArena(Arena* arena) {
@@ -46,6 +47,7 @@ void RLGC::RandomState::ResetArena(Arena* arena) {
 		Angle angle = Angle(RandFloat(-YAW_MAX, YAW_MAX), RandFloat(-PITCH_MAX, PITCH_MAX), RandFloat(-ROLL_MAX, ROLL_MAX));
 
 		bool onGround = carsOnGround ? true : (RandFloat() > 0.5);
+		cs.isOnGround = onGround;
 		if (onGround) {
 			cs.pos.z = 17;
 			angle.pitch = angle.roll = 0;

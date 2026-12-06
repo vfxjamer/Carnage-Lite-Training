@@ -17,7 +17,7 @@ namespace GGL {
 		int tickSkip = 8;
 		int actionDelay = 7;
 
-		bool renderMode = true;
+		bool renderMode = false;
 		// If renderMode, this is the scaling of time for the game
 		// 1.0 = Run the game at real time
 		// 2.0 = Run the game twice as fast as real time
@@ -42,6 +42,7 @@ namespace GGL {
 		int64_t randomSeed = -1; // Set to -1 to use the current time
 		int checkpointsToKeep = 8; // Checkpoint storage limit before old checkpoints are deleted, set to -1 to disable
 		LearnerDeviceType deviceType = LearnerDeviceType::AUTO; // Auto will use your CUDA GPU if available
+		int cudaDeviceIndex = 0; // CUDA device index (e.g. 0 or 1 on dual-GPU setups)
 
 		// Standardize the obs values (doesn't seem to help much from my testing)
 		bool standardizeObs = false;

@@ -1,14 +1,8 @@
 import site
 import sys
+import sysconfig
 import json
 import os
-
-# Keep wandb quiet + non-interactive: no TTY prompt rendering, no progress bar
-# spamming stderr with tcsetattr errors when stdout is not a TTY.
-os.environ.setdefault("WANDB_CONSOLE", "off")
-os.environ.setdefault("WANDB_SILENT", "true")
-os.environ.setdefault("WANDB_MODE", "online")
-os.environ.setdefault("WANDB_PROGRAM", "carnage")
 
 wandb_run = None
 
@@ -23,9 +17,13 @@ def init(py_exec_path, project, group, name, id = None):
 	sys.executable = py_exec_path
 	
 	try:
-		site_packages_dir = os.path.join(os.path.join(os.path.dirname(py_exec_path), "Lib"), "site-packages")
-		sys.path.append(site_packages_dir)
-		site.addsitedir(site_packages_dir)
+		site_packages_candidates = [
+			sysconfig.get_path("purelib"),
+			os.path.join(os.path.dirname(py_exec_path), "Lib", "site-packages"),
+		]
+		for site_packages_dir in site_packages_candidates:
+			if site_packages_dir and os.path.isdir(site_packages_dir) and site_packages_dir not in sys.path:
+				site.addsitedir(site_packages_dir)
 		import wandb
 	except Exception as e:
 		raise Exception(f"""
@@ -43,9 +41,5 @@ def init(py_exec_path, project, group, name, id = None):
 
 def add_metrics(metrics):
 	global wandb_run
-	if wandb_run is None:
-		return
-	try:
+	if wandb_run is not None:
 		wandb_run.log(metrics)
-	except Exception as e:
-		print(f"[metric_receiver] wandb.log failed (ignored): {e!r}")

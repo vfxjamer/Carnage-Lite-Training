@@ -12,6 +12,7 @@ struct btRSBroadphaseProxy : public btBroadphaseProxy
 
 	int shapeType;
 	int m_nextFree;
+	int dynIdx = -1;
 
 	//	int			m_handleId;
 
@@ -23,7 +24,7 @@ struct btRSBroadphaseProxy : public btBroadphaseProxy
 		: btBroadphaseProxy(minpt, maxpt, userPtr, collisionFilterGroup, collisionFilterMask), 
 		isStatic(isStatic), 
 		cellIdx(cellIdx), iIdx(i), jIdx(j), kIdx(k),
-		shapeType(shapeType) {
+		shapeType(shapeType), dynIdx(-1) {
 	}
 
 	SIMD_FORCE_INLINE void SetNextFree(int next) { m_nextFree = next; }
@@ -52,6 +53,7 @@ public:
 	int totalItrs = 0;
 
 	std::vector<std::pair<btRSBroadphaseProxy*, btRSBroadphaseProxy*>> activePairs;
+	std::vector<btRSBroadphaseProxy*> m_dynProxies;
 
 	struct Cell {
 		constexpr static int RESERVED_SIZE = 4;
@@ -63,18 +65,20 @@ public:
 		}
 
 		void RemoveDyn(btRSBroadphaseProxy* proxy) {
-			for (int i = 0; i < dynHandles.size(); i++) {
+			for (size_t i = 0; i < dynHandles.size(); i++) {
 				if (dynHandles[i] == proxy) {
-					dynHandles.erase(dynHandles.begin() + i);
+					dynHandles[i] = dynHandles.back();
+					dynHandles.pop_back();
 					return;
 				}
 			}
 		}
 
 		void RemoveStatic(btRSBroadphaseProxy* proxy) {
-			for (int i = 0; i < staticHandles.size(); i++) {
+			for (size_t i = 0; i < staticHandles.size(); i++) {
 				if (staticHandles[i] == proxy) {
-					staticHandles.erase(staticHandles.begin() + i);
+					staticHandles[i] = staticHandles.back();
+					staticHandles.pop_back();
 					return;
 				}
 			}

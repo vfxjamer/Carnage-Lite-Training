@@ -16,9 +16,10 @@ namespace RLGC {
 			float velCoef = 1 / CommonValues::CAR_MAX_SPEED,
 			float angVelCoef = 1 / CommonValues::CAR_MAX_ANG_VEL
 		) : DefaultObs(posCoef, velCoef, angVelCoef), maxPlayers(maxPlayers) {
-
+			RG_ASSERT(maxPlayers > 0);
 		}
 
-		virtual FList BuildObs(const Player& player, const GameState& state);
+		virtual FList BuildObs(const Player& player, const GameState& state) override;
+		virtual void BuildObsInto(const Player& player, const GameState& state, float* outObs, int obsSize) override;
 	};
 }

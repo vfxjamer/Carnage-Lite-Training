@@ -7,12 +7,14 @@
 namespace GGL {
 	namespace Utils {
 		template <typename T>
-		nlohmann::json MakeJSONArray(const std::vector<T> list) {
+		nlohmann::json MakeJSONArray(const std::vector<T>& list) {
 			auto result = nlohmann::json::array();
 
 			for (T v : list) {
-				if (isnan(v))
-					RG_LOG("MakeJSONArray(): Failed to serialize JSON with NAN value (list size: " << list.size() << ")");
+				if constexpr (std::is_floating_point_v<T>) {
+					if (!std::isfinite(v))
+						RG_ERR_CLOSE("MakeJSONArray(): Refusing to serialize non-finite value into JSON (list size: " << list.size() << ")");
+				}
 				result.push_back(v);
 			}
 
@@ -45,14 +47,16 @@ namespace GGL {
 			std::stringstream stream;
 			stream.imbue(commaLocale);
 
-			T valMag = val;
-			if constexpr (std::is_signed<T>())
-				valMag = abs(val);
-
-			if ((valMag < 1e-3 && valMag > 0) || valMag >= 1e11) {
-				stream << std::scientific << val;
+			if constexpr (std::is_integral_v<T>) {
+				if (val >= (T)1e11 || (std::is_signed_v<T> && val <= (T)-1e11))
+					stream << std::scientific << (double)val;
+				else
+					stream << val;
 			} else {
-				if (val == (int64_t)val) {
+				double absVal = std::abs((double)val);
+				if ((absVal < 1e-3 && absVal > 0.0) || absVal >= 1e11) {
+					stream << std::scientific << val;
+				} else if (std::isfinite((double)val) && absVal < 9e18 && (double)val == std::trunc((double)val)) {
 					stream << (int64_t)val;
 				} else {
 					stream << std::fixed << std::setprecision(4) << val;

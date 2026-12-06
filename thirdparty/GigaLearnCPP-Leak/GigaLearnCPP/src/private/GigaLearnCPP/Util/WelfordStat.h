@@ -12,12 +12,16 @@ namespace GGL {
 		WelfordStat() {};
 
 		void Increment(const FList& samples) {
-			for (float sample : samples) {
-				double delta = (double)sample - runningMean;
-				double deltaN = delta / (count + 1);
+			Increment(samples.data(), (int64_t)samples.size());
+		}
+
+		void Increment(const float* samples, int64_t numSamples) {
+			for (int64_t i = 0; i < numSamples; i++) {
+				double delta = (double)samples[i] - runningMean;
+				double deltaN = delta / (double)(count + 1);
 
 				runningMean += deltaN;
-				runningVariance += delta * deltaN * count;
+				runningVariance += delta * deltaN * (double)count;
 				count++;
 			}
 		}
@@ -40,7 +44,7 @@ namespace GGL {
 			double curVar = runningVariance / (count - 1);
 			if (curVar == 0)
 				curVar = 1;
-			return sqrt(curVar);
+			return std::max(1e-6, sqrt(curVar));
 		}
 
 		nlohmann::json ToJSON() const {
@@ -69,12 +73,16 @@ namespace GGL {
 			runningVariances.resize(width);
 		};
 
-		void IncrementRow(float* samples) {
+		void IncrementRow(const float* samples) {
+			const double c = (double)count;
+			const double invCount1 = 1.0 / (c + 1.0);
+			const double weight = c * invCount1;
+			double* const mPtr = runningMeans.data();
+			double* const vPtr = runningVariances.data();
 			for (int i = 0; i < width; i++) {
-				double delta = samples[i] - runningMeans[i];
-				double deltaN = delta / (count + 1);
-				runningMeans[i] += deltaN;
-				runningVariances[i] += delta * deltaN * count;
+				double delta = (double)samples[i] - mPtr[i];
+				mPtr[i] += delta * invCount1;
+				vPtr[i] += delta * delta * weight;
 			}
 			count++;
 		}
@@ -88,19 +96,46 @@ namespace GGL {
 		}
 
 		std::vector<double> GetSTD() {
-			if (count < 2)
-				return std::vector<double>(width, 1);
-
-			std::vector<double> result = runningVariances;
-			for (double& d : result) {
-				d /= (count - 1);
-				if (d == 0)
-					d = 1;
-
-				d = sqrt(d);
-			}
-			
+			std::vector<double> result(width);
+			GetSTDInto(result);
 			return result;
+		}
+
+		void GetSTDInto(std::vector<double>& result) const {
+			result.resize(width);
+			if (count < 2) {
+				std::fill(result.begin(), result.end(), 1.0);
+				return;
+			}
+
+			const double invCountM1 = 1.0 / (double)(count - 1);
+			for (int i = 0; i < width; i++) {
+				double d = runningVariances[i] * invCountM1;
+				if (d <= 0.0 || !std::isfinite(d))
+					d = 1.0;
+				result[i] = sqrt(d);
+			}
+		}
+
+		void GetClampedMeanAndInvStd(double maxMeanRange, double minStd, float* outMean, float* outInvStd) const {
+			const double* mPtr = runningMeans.data();
+			const double* vPtr = runningVariances.data();
+			if (count < 2) {
+				for (int i = 0; i < width; i++) {
+					double m = RS_CLAMP(mPtr[i], -maxMeanRange, maxMeanRange);
+					outMean[i] = (float)m;
+					outInvStd[i] = (float)(1.0 / RS_MAX(1.0, minStd));
+				}
+				return;
+			}
+			const double invCountM1 = 1.0 / (double)(count - 1);
+			for (int i = 0; i < width; i++) {
+				double m = RS_CLAMP(mPtr[i], -maxMeanRange, maxMeanRange);
+				double d = vPtr[i] * invCountM1;
+				double s = (d <= 0.0 || !std::isfinite(d)) ? 1.0 : sqrt(d);
+				outMean[i] = (float)m;
+				outInvStd[i] = (float)(1.0 / RS_MAX(s, minStd));
+			}
 		}
 
 		nlohmann::json ToJSON() const {
@@ -112,9 +147,26 @@ namespace GGL {
 		}
 
 		void ReadFromJSON(const nlohmann::json& json) {
-			runningMeans = Utils::MakeVecFromJSON<double>(json["mean"]);
-			runningVariances = Utils::MakeVecFromJSON<double>(json["var"]);
-			count = json["count"];
+			const auto& meanNode = json.contains("means") ? json.at("means") : json.at("mean");
+			const auto& varNode = json.contains("vars") ? json.at("vars") : json.at("var");
+			auto loadedMeans = Utils::MakeVecFromJSON<double>(meanNode);
+			auto loadedVars = Utils::MakeVecFromJSON<double>(varNode);
+			if ((int)loadedMeans.size() != width || (int)loadedVars.size() != width) {
+				RG_ERR_CLOSE(
+					"BatchedWelfordStat::ReadFromJSON(): Size mismatch (expected " << width <<
+					", got means=" << loadedMeans.size() << ", vars=" << loadedVars.size() << ")"
+				);
+			}
+			for (int i = 0; i < width; i++) {
+				if (!std::isfinite(loadedMeans[i]) || !std::isfinite(loadedVars[i]) || loadedVars[i] < 0.0)
+					RG_ERR_CLOSE("BatchedWelfordStat::ReadFromJSON(): Invalid/negative stat entry at index " << i);
+			}
+			runningMeans = std::move(loadedMeans);
+			runningVariances = std::move(loadedVars);
+			int64_t c = json.at("count").get<int64_t>();
+			if (c < 0)
+				RG_ERR_CLOSE("BatchedWelfordStat::ReadFromJSON(): Negative sample count: " << c);
+			count = c;
 		}
 	};
 }

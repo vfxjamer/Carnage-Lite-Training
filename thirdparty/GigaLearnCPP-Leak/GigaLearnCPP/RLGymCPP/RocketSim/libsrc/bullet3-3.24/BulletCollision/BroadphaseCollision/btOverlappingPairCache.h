@@ -61,6 +61,8 @@ public:
 
 	virtual void cleanOverlappingPair(btBroadphasePair& pair, btCollisionDispatcher* dispatcher) = 0;
 
+	virtual void clearAllPairs(btCollisionDispatcher* dispatcher) { (void)dispatcher; }
+
 	virtual int getNumOverlappingPairs() const = 0;
 	virtual bool needsBroadphaseCollision(btBroadphaseProxy * proxy0, btBroadphaseProxy * proxy1) const = 0;
 	virtual btOverlapFilterCallback* getOverlapFilterCallback() = 0;
@@ -103,6 +105,8 @@ public:
 	virtual ~btHashedOverlappingPairCache();
 
 	void removeOverlappingPairsContainingProxy(btBroadphaseProxy * proxy, btCollisionDispatcher * dispatcher);
+
+	virtual void clearAllPairs(btCollisionDispatcher* dispatcher);
 
 	virtual void* removeOverlappingPair(btBroadphaseProxy * proxy0, btBroadphaseProxy * proxy1, btCollisionDispatcher * dispatcher);
 

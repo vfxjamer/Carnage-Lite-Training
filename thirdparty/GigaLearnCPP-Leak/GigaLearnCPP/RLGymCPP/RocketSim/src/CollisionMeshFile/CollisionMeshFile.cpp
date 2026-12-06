@@ -25,6 +25,13 @@ void CollisionMeshFile::ReadFromStream(DataStreamIn& in, bool silent, std::strin
 			"\" (bad triangle/vertex count: [" << numTris << ", " << numVertices << "])");
 	}
 
+	const size_t requiredBytes = (size_t)numTris * sizeof(Triangle) + (size_t)numVertices * sizeof(Vertex);
+	if (in.GetNumBytesLeft() < requiredBytes) {
+		RS_ERR_CLOSE(
+			ERROR_PREFIX_STR << "Invalid collision mesh file at \"" << filePath <<
+			"\" (expected " << requiredBytes << " bytes, got " << in.GetNumBytesLeft() << " bytes)");
+	}
+
 	tris.resize(numTris);
 	vertices.resize(numVertices);
 
@@ -34,7 +41,6 @@ void CollisionMeshFile::ReadFromStream(DataStreamIn& in, bool silent, std::strin
 	for (Vertex& vert : vertices)
 		vert = in.Read<Vertex>();
 
-#ifndef RS_MAX_SPEED
 	if (in.IsOverflown()) {
 		RS_ERR_CLOSE(
 			ERROR_PREFIX_STR << "Invalid collision mesh file at \"" << filePath <<
@@ -52,7 +58,6 @@ void CollisionMeshFile::ReadFromStream(DataStreamIn& in, bool silent, std::strin
 			}
 		}
 	}
-#endif
 
 	UpdateHash();
 
@@ -84,7 +89,8 @@ void CollisionMeshFile::UpdateHash() {
 	for (Triangle& tri : tris) {
 		for (int i = 0; i < 3; i++) {
 			for (int j = 0; j < 3; j++) {
-				uint32_t curVal = vertices[tri.vertexIndexes[i]][j];
+				uint32_t curVal = 0;
+				memcpy(&curVal, &vertices[tri.vertexIndexes[i]][j], sizeof(uint32_t));
 
 				for (int k = 0; k < 2; k++)
 					curVal = ((curVal >> 16) ^ curVal) * HASH_VAL_MUELLER;

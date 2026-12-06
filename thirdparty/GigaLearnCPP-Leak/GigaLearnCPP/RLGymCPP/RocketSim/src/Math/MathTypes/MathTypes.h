@@ -108,21 +108,21 @@ struct RS_ALIGN_16 Vec {
 		return *(btVector3*)(this);
 	}
 
-	RSAPI Vec operator+(const Vec& other) const;
-	RSAPI Vec operator-(const Vec& other) const;
-	RSAPI Vec operator*(const Vec& other) const;
-	RSAPI Vec operator/(const Vec& other) const;
+	Vec operator+(const Vec& other) const { return Vec(x + other.x, y + other.y, z + other.z, _w + other._w); }
+	Vec operator-(const Vec& other) const { return Vec(x - other.x, y - other.y, z - other.z, _w - other._w); }
+	Vec operator*(const Vec& other) const { return Vec(x * other.x, y * other.y, z * other.z, _w * other._w); }
+	Vec operator/(const Vec& other) const { return Vec(x / other.x, y / other.y, z / other.z, _w / other._w); }
 
-	RSAPI Vec& operator+=(const Vec& other);
-	RSAPI Vec& operator-=(const Vec& other);
-	RSAPI Vec& operator*=(const Vec& other);
-	RSAPI Vec& operator/=(const Vec& other);
+	Vec& operator+=(const Vec& other) { x += other.x; y += other.y; z += other.z; _w += other._w; return *this; }
+	Vec& operator-=(const Vec& other) { x -= other.x; y -= other.y; z -= other.z; _w -= other._w; return *this; }
+	Vec& operator*=(const Vec& other) { x *= other.x; y *= other.y; z *= other.z; _w *= other._w; return *this; }
+	Vec& operator/=(const Vec& other) { x /= other.x; y /= other.y; z /= other.z; _w /= other._w; return *this; }
 
-	RSAPI Vec operator*(float val) const;
-	RSAPI Vec operator/(float val) const;
+	Vec operator*(float val) const { return Vec(x * val, y * val, z * val, _w * val); }
+	Vec operator/(float val) const { return Vec(x / val, y / val, z / val, _w / val); }
 
-	RSAPI Vec& operator*=(float val);
-	RSAPI Vec& operator/=(float val);
+	Vec& operator*=(float val) { x *= val; y *= val; z *= val; _w *= val; return *this; }
+	Vec& operator/=(float val) { x /= val; y /= val; z /= val; _w /= val; return *this; }
 
 	bool operator<(const Vec& other) const {
 		return (x < other.x) && (y < other.y) && (z < other.z);
@@ -217,17 +217,17 @@ struct RS_ALIGN_16 RotMat {
 		return result;
 	}
 
-	RSAPI RotMat operator+(const RotMat& other) const;
-	RSAPI RotMat operator-(const RotMat& other) const;
+	RotMat operator+(const RotMat& other) const { return RotMat(forward + other.forward, right + other.right, up + other.up); }
+	RotMat operator-(const RotMat& other) const { return RotMat(forward - other.forward, right - other.right, up - other.up); }
 
-	RSAPI RotMat& operator+=(const RotMat& other);
-	RSAPI RotMat& operator-=(const RotMat& other);
+	RotMat& operator+=(const RotMat& other) { forward += other.forward; right += other.right; up += other.up; return *this; }
+	RotMat& operator-=(const RotMat& other) { forward -= other.forward; right -= other.right; up -= other.up; return *this; }
 
-	RSAPI RotMat operator*(float val) const;
-	RSAPI RotMat operator/(float val) const;
+	RotMat operator*(float val) const { return RotMat(forward * val, right * val, up * val); }
+	RotMat operator/(float val) const { return RotMat(forward / val, right / val, up / val); }
 
-	RSAPI RotMat& operator*=(float val);
-	RSAPI RotMat& operator/=(float val);
+	RotMat& operator*=(float val) { forward *= val; right *= val; up *= val; return *this; }
+	RotMat& operator/=(float val) { forward /= val; right /= val; up /= val; return *this; }
 
 	bool operator==(const RotMat& other) const {
 		return
@@ -249,12 +249,16 @@ struct RS_ALIGN_16 RotMat {
 	}
 
 	RotMat Dot(const RotMat& other) const {
-		RotMat result;
+		RotMat result = RotMat::GetIdentity();
 
-		for (int i = 0; i < 3; i++)
-			for (int j = 0; j < 3; j++)
+		for (int i = 0; i < 3; i++) {
+			for (int j = 0; j < 3; j++) {
+				float sum = 0.f;
 				for (int k = 0; k < 3; k++)
-					result[i][j] += (*this)[i][j] * other[k][j];
+					sum += (*this)[k][i] * other[j][k];
+				result[j][i] = sum;
+			}
+		}
 
 		return result;
 	}

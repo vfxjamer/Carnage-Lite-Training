@@ -1,4 +1,5 @@
 #include "BoostPadGrid.h"
+#include <cmath>
 
 RS_NS_START
 
@@ -6,27 +7,29 @@ void BoostPadGrid::CheckCollision(Car* car) {
 	if (car->_internalState.isDemoed || car->_internalState.boost >= 100)
 		return;
 
-	Vec carPos = car->_rigidBody.getWorldTransform().m_origin * BT_TO_UU;
-
-	if (carPos.z > EXTENT_Z)
+	const Vec carPosBT(car->_rigidBody.getWorldTransform().m_origin);
+	if (!std::isfinite(carPosBT.x) || !std::isfinite(carPosBT.y) || !std::isfinite(carPosBT.z) || carPosBT.z > EXTENT_Z_BT)
 		return;
 
-	int indexX = carPos.x / CELL_SIZE_X + (CELLS_X / 2);
-	int indexY = carPos.y / CELL_SIZE_Y + (CELLS_Y / 2);
+	int indexX = (int)std::floor(carPosBT.x * INV_CELL_SIZE_X_BT) + (CELLS_X / 2);
+	int indexY = (int)std::floor(carPosBT.y * INV_CELL_SIZE_Y_BT) + (CELLS_Y / 2);
 
-	for (int i = RS_MAX(indexX - 1, 0); i <= RS_MIN(indexX + 1, CELLS_X - 1); i++) {
-		for (int j = RS_MAX(indexY - 1, 0); j <= RS_MIN(indexY + 1, CELLS_Y - 1); j++) {
-			BoostPad* pad = pads[i][j];
-			if (pad) {
-				pad->_CheckCollide(car);
-			}
-		}
+	if ((unsigned)indexX >= (unsigned)CELLS_X)
+		indexX = (indexX < 0) ? 0 : (CELLS_X - 1);
+	if ((unsigned)indexY >= (unsigned)CELLS_Y)
+		indexY = (indexY < 0) ? 0 : (CELLS_Y - 1);
+
+	const CellNeighbors& nb = neighbors[indexX][indexY];
+	for (int k = 0; k < nb.count; k++) {
+		nb.pads[k]->_CheckCollidePos(car, carPosBT);
 	}
 }
 
 void BoostPadGrid::Add(BoostPad* pad) {
-	int indexX = pad->config.pos.x / CELL_SIZE_X + (CELLS_X / 2);
-	int indexY = pad->config.pos.y / CELL_SIZE_Y + (CELLS_Y / 2);
+	int indexX = (int)std::floor(pad->config.pos.x / CELL_SIZE_X) + (CELLS_X / 2);
+	int indexY = (int)std::floor(pad->config.pos.y / CELL_SIZE_Y) + (CELLS_Y / 2);
+	indexX = RS_CLAMP(indexX, 0, CELLS_X - 1);
+	indexY = RS_CLAMP(indexY, 0, CELLS_Y - 1);
 
 	BoostPad*& ptrInArray = pads[indexX][indexY];
 	if (ptrInArray != NULL) {
@@ -37,6 +40,13 @@ void BoostPadGrid::Add(BoostPad* pad) {
 		);
 	} else {
 		ptrInArray = pad;
+		for (int i = RS_MAX(indexX - 1, 0); i <= RS_MIN(indexX + 1, CELLS_X - 1); i++) {
+			for (int j = RS_MAX(indexY - 1, 0); j <= RS_MIN(indexY + 1, CELLS_Y - 1); j++) {
+				CellNeighbors& nb = neighbors[i][j];
+				if (nb.count < 9)
+					nb.pads[nb.count++] = pad;
+			}
+		}
 	}
 }
 

@@ -13,15 +13,14 @@ struct DataStreamOut {
 	DataStreamOut() = default;
 
 	void WriteBytes(const void* ptr, size_t amount) {
-		data.reserve(amount);
-		if (RS_IS_BIG_ENDIAN) {
-			byte* reversed = (byte*)malloc(amount);
-			memcpy(reversed, ptr, amount);
-			std::reverse(reversed, reversed + amount);
-			data.insert(data.end(), (byte*)reversed, (byte*)reversed + amount);
-			free(reversed);
+		data.reserve(data.size() + amount);
+		if (RS_IS_BIG_ENDIAN && amount > 1) {
+			const byte* asBytes = (const byte*)ptr;
+			size_t startIdx = data.size();
+			data.insert(data.end(), asBytes, asBytes + amount);
+			std::reverse(data.begin() + startIdx, data.begin() + startIdx + amount);
 		} else {
-			data.insert(data.end(), (byte*)ptr, (byte*)ptr + amount);
+			data.insert(data.end(), (const byte*)ptr, (const byte*)ptr + amount);
 		}
 
 		pos += amount;
@@ -50,12 +49,18 @@ struct DataStreamOut {
 
 		if (writeVersionCheck) {
 			uint32_t version = RS_VERSION_ID;
-			byte* versionBytes = (byte*)&version;
-			data.insert(data.begin(), versionBytes, versionBytes + sizeof(version));
+			byte versionBytes[sizeof(version)];
+			memcpy(versionBytes, &version, sizeof(version));
+			if (RS_IS_BIG_ENDIAN)
+				std::reverse(versionBytes, versionBytes + sizeof(version));
+			fileStream.write((const char*)versionBytes, sizeof(version));
 		}
 
 		if (!data.empty())
-			fileStream.write((char*)data.data(), data.size());
+			fileStream.write((const char*)data.data(), data.size());
+
+		if (!fileStream.good())
+			RS_ERR_CLOSE("Failed to write to file " << filePath << ", I/O write error.");
 	}
 };
 

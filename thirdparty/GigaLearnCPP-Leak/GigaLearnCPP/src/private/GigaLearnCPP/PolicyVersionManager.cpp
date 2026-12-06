@@ -8,10 +8,8 @@
 #include <RLGymCPP/TerminalConditions/GoalScoreCondition.h>
 
 #include <private/GigaLearnCPP/PPO/PPOLearner.h>
-
-#include <cmath>
-#include <fstream>
-#include <iomanip>
+#include <private/GigaLearnCPP/Util/WelfordStat.h>
+#include <private/GigaLearnCPP/Util/CPUKernels.h>
 
 using namespace nlohmann;
 
@@ -30,14 +28,38 @@ GGL::PolicyVersionManager::PolicyVersionManager(
 		RLGC::EnvSetConfig skillEnvSetConfig = envSetConfig;
 		skillEnvSetConfig.numArenas = skill.config.numArenas;
 		skill.envSet = new RLGC::EnvSet(skillEnvSetConfig);
-		for (int i = 0; i < skill.envSet->arenas.size(); i++) {
-			skill.envSet->rewards[i].clear();
-			skill.envSet->stateSetters[i] = { new RLGC::FuzzedKickoffState() };
-			skill.envSet->terminalConditions[i] = { new RLGC::GoalScoreCondition() };
+		// Free original setters/terminal conditions/rewards (deduplicated) before replacing with skill tracker objects
+		{
+			std::set<RLGC::StateSetter*> oldSetters;
+			std::set<RLGC::TerminalCondition*> oldConds;
+			std::set<RLGC::Reward*> oldRewards;
+			for (int i = 0; i < (int)skill.envSet->arenas.size(); i++) {
+				if (skill.envSet->stateSetters[i]) oldSetters.insert(skill.envSet->stateSetters[i]);
+				for (auto* c : skill.envSet->terminalConditions[i]) if (c) oldConds.insert(c);
+				for (auto& wr : skill.envSet->rewards[i]) if (wr.reward) oldRewards.insert(wr.reward);
+			}
+			for (auto* s : oldSetters) delete s;
+			for (auto* c : oldConds) delete c;
+			for (auto* r : oldRewards) delete r;
 		}
+		for (int i = 0; i < (int)skill.envSet->arenas.size(); i++) {
+			skill.envSet->rewards[i].clear();
+			skill.envSet->stateSetters[i] = new RLGC::FuzzedKickoffState();
+			skill.envSet->terminalConditions[i] = { new RLGC::GoalScoreCondition() };
+			skill.envSet->state.terminals[i] = RLGC::TerminalType::TRUNCATED;
+		}
+		skill.envSet->Reset();
 	} else {
 		skill.envSet = NULL;
 	}
+}
+
+GGL::PolicyVersionManager::~PolicyVersionManager() {
+	for (auto& version : versions)
+		version.models.Free();
+	versions.clear();
+	delete skill.envSet;
+	skill.envSet = NULL;
 }
 
 GGL::PolicyVersion& GGL::PolicyVersionManager::AddVersion(ModelSet modelsToClone, uint64_t timesteps) {
@@ -57,7 +79,8 @@ GGL::PolicyVersion& GGL::PolicyVersionManager::AddVersion(ModelSet modelsToClone
 	SortVersions();
 
 	// Remove old versions
-	while (versions.size() > maxVersions) {
+	const size_t maxCap = (size_t)RS_MAX(1, maxVersions);
+	while (versions.size() > maxCap) {
 		auto& toRemove = versions[0];
 		toRemove.models.Free();
 		versions.erase(versions.begin());
@@ -71,45 +94,45 @@ void GGL::PolicyVersionManager::SaveVersions() {
 
 	// Remove old saved versions
 	std::set<int64_t> allSavedTimesteps = Utils::FindNumberedDirs(saveFolder);
+	std::set<int64_t> keptSavedTimesteps = {};
 
 	for (int64_t savedTimesteps : allSavedTimesteps) {
 		bool matchesVersion = false;
 		for (auto& version : versions)
-			matchesVersion |= (savedTimesteps == version.timesteps);
+			matchesVersion |= (savedTimesteps == (int64_t)version.timesteps);
 
 		if (matchesVersion) {
-			// We want to keep this
-			allSavedTimesteps.insert(savedTimesteps);
+			keptSavedTimesteps.insert(savedTimesteps);
 		} else {
-			// Get rid of it
 			std::filesystem::remove_all(saveFolder / std::to_string(savedTimesteps));
 		}
 	}
 
 	for (auto& version : versions) {
-		if (allSavedTimesteps.contains(version.timesteps))
-			continue;
 		auto versionSaveFolder = saveFolder / std::to_string(version.timesteps);
-		auto tempVersionSaveFolder = saveFolder / (std::to_string(version.timesteps) + ".tmp");
-		if (std::filesystem::exists(tempVersionSaveFolder))
-			std::filesystem::remove_all(tempVersionSaveFolder);
-		std::filesystem::create_directories(tempVersionSaveFolder);
-
-		version.models.Save(tempVersionSaveFolder, false);
-
-		{ // Save JSON
-			auto jsonPath = tempVersionSaveFolder / "STATS.json";
-
-			std::ofstream fOut(jsonPath);
-			RG_ASSERT(fOut.good());
-
-			json j = {};
-			j["skill_ratings"] = version.ratings.ToJSON();
-			std::string jStr = j.dump(4);
-			fOut << jStr;
+		if (!keptSavedTimesteps.contains((int64_t)version.timesteps)) {
+			std::filesystem::create_directories(versionSaveFolder);
+			version.models.Save(versionSaveFolder, false);
 		}
 
-		std::filesystem::rename(tempVersionSaveFolder, versionSaveFolder);
+		{ // Save/update JSON atomically (preserves updated Elo ratings on existing checkpoints)
+			auto jsonPath = versionSaveFolder / "STATS.json";
+			auto tmpJsonPath = jsonPath;
+			tmpJsonPath += ".tmp";
+
+			{
+				std::ofstream fOut(tmpJsonPath, std::ios::trunc);
+				RG_ASSERT(fOut.good());
+
+				json j = {};
+				j["skill_ratings"] = version.ratings.ToJSON();
+				std::string jStr = j.dump(4);
+				fOut << jStr;
+				fOut.flush();
+				RG_ASSERT(fOut.good());
+			}
+			std::filesystem::rename(tmpJsonPath, jsonPath);
+		}
 	}
 }
 
@@ -127,7 +150,7 @@ void GGL::PolicyVersionManager::LoadVersions(ModelSet modelsTemplate, uint64_t c
 
 	for (int64_t savedTimesteps : allSavedTimesteps) {
 
-		if (savedTimesteps > curTimesteps) {
+		if (savedTimesteps > (int64_t)curTimesteps) {
 			RG_ERR_CLOSE(
 				"Tried to load saved policy version that is newer than our current model (" << savedTimesteps << " > " << curTimesteps << ")!\n" <<
 				"If you deleted some checkpoints, make sure to delete that far back in the saved policy versions as well");
@@ -163,8 +186,10 @@ void GGL::PolicyVersionManager::SortVersions() {
 
 /////////////////////////////////////////////////////////////////////
 
-void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report, int64_t totalTimesteps) {
+void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report, const BatchedWelfordStat* obsStat, double maxObsMeanRange, double minObsSTD) {
 	RG_NO_GRAD;
+	if (!skill.envSet || versions.empty())
+		return;
 	
 	auto fnUpdateRatings = [this](SkillRating& winner, SkillRating& loser, RLGC::GameState& state) {
 		float& winnerRating = winner.GetRating(state, skill.config.initialRating);
@@ -188,19 +213,11 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 		newTeam = skill.prevNewTeam;
 		totalSimTime = skill.prevSimTime;
 	} else {
-		std::vector<int> olderVersionIndices;
-		for (int i = 0; i < versions.size(); i++) {
-			if (versions[i].timesteps < static_cast<uint64_t>(totalTimesteps))
-				olderVersionIndices.push_back(i);
-		}
-		if (olderVersionIndices.empty()) {
-			RG_LOG("Skipping checkpoint ELO: no older policy version is available.");
-			return;
-		}
-		oldVersionIndex = olderVersionIndices[Math::RandInt(0, olderVersionIndices.size())];
+		oldVersionIndex = Math::RandInt(0, versions.size());
 		newTeam = (Team)Math::RandInt(0, 2);
 		totalSimTime = 0;
 
+		std::fill(skill.envSet->state.terminals.begin(), skill.envSet->state.terminals.end(), RLGC::TerminalType::TRUNCATED);
 		skill.envSet->Reset();
 	}
 	skill.doContinuation = false;
@@ -238,6 +255,14 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 		skill.envSet->Reset();
 
 		torch::Tensor tStates = DIMLIST2_TO_TENSOR<float>(skill.envSet->state.obs);
+		if (obsStat && obsStat->width == tStates.size(1)) {
+			std::vector<float> meanF32(obsStat->width), invStdF32(obsStat->width);
+			obsStat->GetClampedMeanAndInvStd(maxObsMeanRange, minObsSTD, meanF32.data(), invStdF32.data());
+			CPUKernels::StandardizeObsAVX2(
+				tStates.data_ptr<float>(), tStates.const_data_ptr<float>(),
+				meanF32.data(), invStdF32.data(), (int)tStates.size(0), obsStat->width
+			);
+		}
 		torch::Tensor tActionMasks = DIMLIST2_TO_TENSOR<uint8_t>(skill.envSet->state.actionMasks);
 
 		torch::Tensor tNewStates = tStates.index_select(0, tNewPlayers);
@@ -291,27 +316,19 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 			renderSender->Send(skill.envSet->state.gameStates[0]);
 	}
 
-	const std::string modeName = SkillRating::GetModeName(skill.envSet->state.gameStates[0]);
-	const float currentRating = skill.curRatings.GetRating(modeName, skill.config.initialRating);
-	const float previousRating = prevCurRatings.GetRating(modeName, skill.config.initialRating);
-	RG_LOG("Checkpoint ELO @ " << totalTimesteps << " timesteps (" << modeName << "): "
-		<< currentRating << " (" << (currentRating - previousRating >= 0 ? '+' : '-')
-		<< std::abs(currentRating - previousRating) << ")");
-	report["Rating/" + modeName] = currentRating;
+	for (auto& pair : skill.curRatings.data) {
+		float prevRating = prevCurRatings.GetRating(pair.first, skill.config.initialRating);
+		float delta = pair.second - prevRating;
 
-	for (auto& version : versions) {
-		if (version.timesteps == static_cast<uint64_t>(totalTimesteps)) {
-			version.ratings = skill.curRatings;
-			break;
-		}
+		std::stringstream ratingLine;
+		ratingLine << " > " << pair.first << " = " << prevRating;
+		if (delta != 0)
+			ratingLine << " (" << (delta >= 0 ? '+' : '-') << abs(delta) << ")";
+
+		RG_LOG(" > " << ratingLine.str());
+
+		report["Rating/" + pair.first] = pair.second;
 	}
-
-	const auto eloPath = saveFolder.parent_path() / "elo_history.csv";
-	const bool writeHeader = !std::filesystem::exists(eloPath) || std::filesystem::file_size(eloPath) == 0;
-	std::ofstream eloOut(eloPath, std::ios::app);
-	if (writeHeader)
-		eloOut << "total_timesteps,mode,elo\n";
-	eloOut << totalTimesteps << ',' << modeName << ',' << std::setprecision(8) << currentRating << '\n';
 
 	if (skill.curGoals < skill.envSet->arenas.size() && totalSimTime < skill.config.maxSimTime) {
 		// Not enough goals were scored, we will force a continuation where the same models keep playing from the end position
@@ -326,7 +343,7 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 	}
 }
 
-void GGL::PolicyVersionManager::OnIteration(struct PPOLearner* ppo, Report& report, int64_t totalTimesteps, int64_t prevTotalTimesteps) {
+void GGL::PolicyVersionManager::OnIteration(struct PPOLearner* ppo, Report& report, int64_t totalTimesteps, int64_t prevTotalTimesteps, const BatchedWelfordStat* obsStat, double maxObsMeanRange, double minObsSTD) {
 	const bool savedNewVersion = Carnage::Training::CrossedCheckpoint(
 		static_cast<uint64_t>(prevTotalTimesteps),
 		static_cast<uint64_t>(totalTimesteps),
@@ -340,51 +357,24 @@ void GGL::PolicyVersionManager::OnIteration(struct PPOLearner* ppo, Report& repo
 	if (skill.config.enabled) {
 		if (skill.config.updateOnNewVersion) {
 			if (savedNewVersion && versions.size() > 1)
-				RunSkillMatches(ppo, report, totalTimesteps);
+				RunSkillMatches(ppo, report, obsStat, maxObsMeanRange, minObsSTD);
 		} else {
 			skill.iterationsSinceRan++;
 			if (skill.iterationsSinceRan >= skill.config.updateInterval && !versions.empty()) {
 				skill.iterationsSinceRan = 0;
-				RunSkillMatches(ppo, report, totalTimesteps);
+				RunSkillMatches(ppo, report, obsStat, maxObsMeanRange, minObsSTD);
 			}
 		}
 	}
 }
 
 void GGL::PolicyVersionManager::AddRunningStatsToJSON(nlohmann::json& json) {
-	if (skill.config.enabled) {
+	if (skill.config.enabled)
 		json["skill_ratings"] = skill.curRatings.ToJSON();
-		nlohmann::json versionRatings = nlohmann::json::object();
-		for (const auto& version : versions)
-			versionRatings[std::to_string(version.timesteps)] = version.ratings.ToJSON();
-		json["policy_version_ratings"] = std::move(versionRatings);
-	}
 }
 
 void GGL::PolicyVersionManager::LoadRunningStatsFromJSON(const nlohmann::json& json) {
-	if (skill.config.enabled) {
+	if (skill.config.enabled)
 		if (json.contains("skill_ratings"))
 			skill.curRatings.ReadFromJSON(json["skill_ratings"]);
-		if (json.contains("policy_version_ratings") && json["policy_version_ratings"].is_object())
-			skill.pendingVersionRatings = json["policy_version_ratings"];
-		else
-			skill.pendingVersionRatings = nlohmann::json::object();
-	}
-}
-
-bool GGL::PolicyVersionManager::HasPendingVersionRating(uint64_t timesteps) const {
-	return skill.pendingVersionRatings.is_object()
-		&& skill.pendingVersionRatings.contains(std::to_string(timesteps));
-}
-
-void GGL::PolicyVersionManager::ApplyPendingVersionRatings() {
-	if (!skill.config.enabled || !skill.pendingVersionRatings.is_object())
-		return;
-
-	for (auto& version : versions) {
-		const auto key = std::to_string(version.timesteps);
-		if (skill.pendingVersionRatings.contains(key))
-			version.ratings.ReadFromJSON(skill.pendingVersionRatings[key]);
-	}
-	skill.pendingVersionRatings = nlohmann::json::object();
 }

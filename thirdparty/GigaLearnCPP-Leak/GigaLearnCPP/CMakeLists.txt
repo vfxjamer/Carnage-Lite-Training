@@ -35,6 +35,13 @@ endif()
 # Set C++ version to 20
 set_target_properties(GigaLearnCPP PROPERTIES LINKER_LANGUAGE CXX)
 set_target_properties(GigaLearnCPP PROPERTIES CXX_STANDARD 20)
+if (MSVC)
+	target_compile_options(GigaLearnCPP PRIVATE $<$<CONFIG:Release>:/O2 /arch:AVX2 /Ob3 /GL>)
+	target_link_options(GigaLearnCPP PRIVATE $<$<CONFIG:Release>:/LTCG>)
+else()
+	target_compile_options(GigaLearnCPP PRIVATE $<$<CONFIG:Release>:-O3 -march=native -flto>)
+	target_link_options(GigaLearnCPP PRIVATE $<$<CONFIG:Release>:-flto>)
+endif()
 
 # Include RLGymCPP
 add_subdirectory(RLGymCPP)

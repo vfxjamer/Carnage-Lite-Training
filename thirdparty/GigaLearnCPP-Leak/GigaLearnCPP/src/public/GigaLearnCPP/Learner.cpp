@@ -6,7 +6,32 @@
 #include <torch/cuda.h>
 #include <nlohmann/json.hpp>
 #include <pybind11/embed.h>
-#include <csignal>
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <random>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <cstdlib>
+
+static void ConfigureWindowsProcessPerformance() {
+	_putenv_s("KMP_BLOCKTIME", "0");
+	_putenv_s("OMP_WAIT_POLICY", "PASSIVE");
+	PROCESS_POWER_THROTTLING_STATE powerThrottling{};
+	powerThrottling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+	powerThrottling.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+	powerThrottling.StateMask = 0; // Disable EcoQoS speed throttling
+	SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &powerThrottling, sizeof(powerThrottling));
+	SetProcessPriorityBoost(GetCurrentProcess(), TRUE);
+}
+#endif
 
 #ifdef RG_CUDA_SUPPORT
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -16,23 +41,20 @@
 #include <private/GigaLearnCPP/PolicyVersionManager.h>
 
 #include "Util/KeyPressDetector.h"
+#include <private/GigaLearnCPP/Util/CPUKernels.h>
 #include <private/GigaLearnCPP/Util/WelfordStat.h>
 #include "Util/AvgTracker.h"
 
 using namespace RLGC;
 
-namespace {
-	volatile std::sig_atomic_t gTrainingStopSignal = 0;
-
-	void HandleTrainingStopSignal(int signalValue) {
-		gTrainingStopSignal = signalValue;
-	}
-}
-
 GGL::Learner::Learner(EnvCreateFn envCreateFn, LearnerConfig config, StepCallbackFn stepCallback) :
 	envCreateFn(envCreateFn), config(config), stepCallback(stepCallback)
 {
-	pybind11::initialize_interpreter();
+#ifdef _WIN32
+	ConfigureWindowsProcessPerformance();
+#endif
+	if (!Py_IsInitialized())
+		pybind11::initialize_interpreter();
 
 #ifndef NDEBUG
 	RG_LOG("===========================");
@@ -53,19 +75,25 @@ GGL::Learner::Learner(EnvCreateFn envCreateFn, LearnerConfig config, StepCallbac
 
 	torch::manual_seed(config.randomSeed);
 
+	EnforceStrictFP32();
+
 	at::Device device = at::Device(at::kCPU);
 	if (
 		config.deviceType == LearnerDeviceType::GPU_CUDA || 
 		(config.deviceType == LearnerDeviceType::AUTO && torch::cuda::is_available())
 		) {
-		RG_LOG("\tUsing CUDA GPU device...");
+		RG_LOG("\tUsing CUDA GPU device " << config.cudaDeviceIndex << " (strict FP32, TF32 disabled)...");
 
-		// Test out moving a tensor to GPU and back to make sure the device is working
 		torch::Tensor t;
 		bool deviceTestFailed = false;
 		try {
-			t = torch::tensor(0);
-			t = t.to(at::Device(at::kCUDA));
+			device = at::Device(at::kCUDA, config.cudaDeviceIndex);
+#ifdef RG_CUDA_SUPPORT
+			c10::cuda::CUDAGuard devGuard(device);
+#endif
+			EnforceStrictFP32();
+			t = torch::zeros({ 1 }, torch::kFloat32);
+			t = t.to(device);
 			t = t.cpu();
 		} catch (...) {
 			deviceTestFailed = true;
@@ -77,9 +105,8 @@ GGL::Learner::Learner(EnvCreateFn envCreateFn, LearnerConfig config, StepCallbac
 				(torch::cuda::is_available() ? "libtorch cannot access the GPU" : "CUDA is not available to libtorch") << ".\n" <<
 				"Make sure your libtorch comes with CUDA support, and that CUDA is installed properly."
 			)
-		device = at::Device(at::kCUDA);
 	} else {
-		RG_LOG("\tUsing CPU device...");
+		RG_LOG("\tUsing CPU device (strict FP32)...");
 		device = at::Device(at::kCPU);
 	}
 
@@ -150,12 +177,6 @@ GGL::Learner::Learner(EnvCreateFn envCreateFn, LearnerConfig config, StepCallbac
 			RG_ERR_CLOSE("Cannot save/load old policy versions with no checkpoint save folder");
 		auto models = ppo->GetPolicyModels();
 		versionMgr->LoadVersions(models, totalTimesteps);
-		const bool checkpointVersionIsMissing = !versionMgr->versions.empty()
-			&& versionMgr->versions.back().timesteps < totalTimesteps
-			&& versionMgr->HasPendingVersionRating(totalTimesteps);
-		if (versionMgr->versions.empty() || checkpointVersionIsMissing)
-			versionMgr->AddVersion(ppo->GetPolicyModels(), totalTimesteps);
-		versionMgr->ApplyPendingVersionRatings();
 	}
 
 	if (config.sendMetrics && !config.renderMode) {
@@ -169,39 +190,42 @@ GGL::Learner::Learner(EnvCreateFn envCreateFn, LearnerConfig config, StepCallbac
 	RG_LOG(RG_DIVIDER);
 }
 
-uint64_t GGL::Learner::GetModelParameterCount() const {
-	uint64_t parameterCount = 0;
-	for (Model* model : ppo->models)
-		parameterCount += model->GetParamCount();
-	return parameterCount;
-}
-
 void GGL::Learner::SaveStats(std::filesystem::path path) {
 	using namespace nlohmann;
 
 	constexpr const char* ERROR_PREFIX = "Learner::SaveStats(): ";
 
-	std::ofstream fOut(path);
-	if (!fOut.good())
-		RG_ERR_CLOSE(ERROR_PREFIX << "Can't open file at " << path);
-
 	json j = {};
 	j["total_timesteps"] = totalTimesteps;
 	j["total_iterations"] = totalIterations;
 
-	if (config.sendMetrics)
+	if (config.sendMetrics && metricSender)
 		j["run_id"] = metricSender->curRunID;
 
 	if (returnStat)
 		j["return_stat"] = returnStat->ToJSON();
 	if (obsStat)
 		j["obs_stat"] = obsStat->ToJSON();
+	j["min_obs_std"] = config.minObsSTD;
+	j["max_obs_mean_range"] = config.maxObsMeanRange;
 
 	if (versionMgr)
 		versionMgr->AddRunningStatsToJSON(j);
 
 	std::string jStr = j.dump(4);
-	fOut << jStr;
+
+	std::filesystem::path tmpPath = path;
+	tmpPath += ".tmp";
+	{
+		std::ofstream fOut(tmpPath, std::ios::trunc);
+		if (!fOut.good())
+			RG_ERR_CLOSE(ERROR_PREFIX << "Can't open file at " << tmpPath);
+		fOut << jStr;
+		fOut.flush();
+		if (!fOut.good())
+			RG_ERR_CLOSE(ERROR_PREFIX << "Failed writing file at " << tmpPath);
+	}
+	std::filesystem::rename(tmpPath, path);
 }
 
 void GGL::Learner::LoadStats(std::filesystem::path path) {
@@ -221,9 +245,9 @@ void GGL::Learner::LoadStats(std::filesystem::path path) {
 	if (j.contains("run_id"))
 		runID = j["run_id"];
 
-	if (returnStat)
+	if (returnStat && j.contains("return_stat"))
 		returnStat->ReadFromJSON(j["return_stat"]);
-	if (obsStat)
+	if (obsStat && j.contains("obs_stat"))
 		obsStat->ReadFromJSON(j["obs_stat"]);
 
 	if (versionMgr)
@@ -238,17 +262,11 @@ void GGL::Learner::Save() {
 		RG_ERR_CLOSE("Learner::Save(): Cannot save because config.checkpointSaveFolder is not set");
 
 	std::filesystem::path saveFolder = config.checkpointFolder / std::to_string(totalTimesteps);
-	std::filesystem::path tempSaveFolder = config.checkpointFolder / (std::to_string(totalTimesteps) + ".tmp");
-	if (std::filesystem::exists(tempSaveFolder))
-		std::filesystem::remove_all(tempSaveFolder);
-	std::filesystem::create_directories(tempSaveFolder);
+	std::filesystem::create_directories(saveFolder);
 
 	RG_LOG("Saving to folder " << saveFolder << "...");
-	SaveStats(tempSaveFolder / STATS_FILE_NAME);
-	ppo->SaveTo(tempSaveFolder);
-	if (std::filesystem::exists(saveFolder))
-		std::filesystem::remove_all(saveFolder);
-	std::filesystem::rename(tempSaveFolder, saveFolder);
+	SaveStats(saveFolder / STATS_FILE_NAME);
+	ppo->SaveTo(saveFolder);
 
 	// Remove old checkpoints
 	if (config.checkpointsToKeep != -1) {
@@ -301,12 +319,41 @@ void GGL::Learner::StartQuitKeyThread(bool& quitPressed, std::thread& outThread)
 
 	RG_LOG("Press 'Q' to save and quit!");
 	outThread = std::thread(
-		[&] {
-			while (true) {
-				char c = toupper(KeyPressDetector::GetPressedChar());
-				if (c == 'Q') {
+		[&quitPressed] {
+			while (!quitPressed) {
+				unsigned char raw = (unsigned char)KeyPressDetector::GetPressedChar();
+				if (raw == 0 || raw == (unsigned char)EOF) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(50));
+					continue;
+				}
+				if (std::toupper(raw) == 'Q') {
 					RG_LOG("Save queued, will save and exit next iteration.");
 					quitPressed = true;
+					return;
+				}
+			}
+		}
+	);
+
+	outThread.detach();
+}
+
+void GGL::Learner::StartQuitKeyThread(const std::shared_ptr<std::atomic<bool>>& quitPressed, std::thread& outThread) {
+	quitPressed->store(false, std::memory_order_release);
+
+	RG_LOG("Press 'Q' to save and quit!");
+	outThread = std::thread(
+		[quitPressed] {
+			while (!quitPressed->load(std::memory_order_acquire)) {
+				unsigned char raw = (unsigned char)KeyPressDetector::GetPressedChar();
+				if (raw == 0 || raw == (unsigned char)EOF) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(50));
+					continue;
+				}
+				if (std::toupper(raw) == 'Q') {
+					RG_LOG("Save queued, will save and exit next iteration.");
+					quitPressed->store(true, std::memory_order_release);
+					return;
 				}
 			}
 		}
@@ -326,8 +373,8 @@ void GGL::Learner::StartTransferLearn(const TransferLearnConfig& tlConfig) {
 		oldObsBuilders.push_back(tlConfig.makeOldObsFn());
 
 	// Reset all obs builders initially
-	for (int i = 0; i < envSet->arenas.size(); i++)
-		oldObsBuilders[i]->Reset(envSet->state.gameStates[0]);
+	for (size_t i = 0; i < envSet->arenas.size(); i++)
+		oldObsBuilders[i]->Reset(envSet->state.gameStates[i]);
 
 	std::vector<ActionParser*> oldActionParsers = {};
 	for (int i = 0; i < envSet->arenas.size(); i++)
@@ -337,6 +384,8 @@ void GGL::Learner::StartTransferLearn(const TransferLearnConfig& tlConfig) {
 
 	if (oldNumActions != numActions) {
 		if (!tlConfig.mapActsFn) {
+			for (auto* b : oldObsBuilders) delete b;
+			for (auto* a : oldActionParsers) delete a;
 			RG_ERR_CLOSE(
 				"StartTransferLearn: Old and new action parsers have a different number of actions, but tlConfig.mapActsFn is NULL.\n" <<
 				"You must implement this function to translate the action indices."
@@ -359,10 +408,22 @@ void GGL::Learner::StartTransferLearn(const TransferLearnConfig& tlConfig) {
 		oldModels.Load(tlConfig.oldModelsPath, false, false);
 	}
 
+	struct TLCleanup {
+		std::vector<ObsBuilder*>& builders;
+		std::vector<ActionParser*>& parsers;
+		ModelSet& models;
+		~TLCleanup() {
+			models.Free();
+			for (auto* b : builders) delete b;
+			for (auto* p : parsers) delete p;
+		}
+	} tlCleanup{ oldObsBuilders, oldActionParsers, oldModels };
+
 	try {
-		bool saveQueued;
+		auto saveQueued = std::make_shared<std::atomic<bool>>(false);
 		std::thread keyPressThread;
 		StartQuitKeyThread(saveQueued, keyPressThread);
+		int64_t iterationsThisRun = 0;
 
 		while (true) {
 			Report report = {};
@@ -372,7 +433,7 @@ void GGL::Learner::StartTransferLearn(const TransferLearnConfig& tlConfig) {
 			std::vector<float> allOldObs = {};
 			std::vector<uint8_t> allNewActionMasks = {};
 			std::vector<uint8_t> allOldActionMasks = {};
-			std::vector<int> allActionMaps = {};
+			std::vector<int64_t> allActionMaps = {};
 			int stepsCollected;
 			{
 				RG_NO_GRAD;
@@ -405,13 +466,25 @@ void GGL::Learner::StartTransferLearn(const TransferLearnConfig& tlConfig) {
 								auto curMap = tlConfig.mapActsFn(player, gs);
 								if (curMap.size() != numActions)
 									RG_ERR_CLOSE("StartTransferLearn: Your action map must have the same size as the new action parser's actions");
-								allActionMaps += curMap;
+								for (int v : curMap)
+									allActionMaps.push_back((int64_t)v);
 							}
 						}
 					}
 
+					torch::Tensor tInferStates = tStates;
+					if (obsStat) {
+						std::vector<float> meanF32(obsSize), invStdF32(obsSize);
+						obsStat->GetClampedMeanAndInvStd(config.maxObsMeanRange, config.minObsSTD, meanF32.data(), invStdF32.data());
+						tInferStates = torch::empty_like(tStates);
+						CPUKernels::StandardizeObsAVX2(
+							tInferStates.data_ptr<float>(), tStates.const_data_ptr<float>(),
+							meanF32.data(), invStdF32.data(), (int64_t)tStates.size(0), obsSize
+						);
+					}
+
 					ppo->InferActions(
-						tStates.to(ppo->device, true), tActionMasks.to(ppo->device, true), 
+						tInferStates.to(ppo->device, true), tActionMasks.to(ppo->device, true), 
 						&tActions, &tLogProbs
 					);
 
@@ -433,6 +506,17 @@ void GGL::Learner::StartTransferLearn(const TransferLearnConfig& tlConfig) {
 			report["Total Iterations"] = totalIterations;
 
 			// Make tensors
+			if (obsStat) {
+				int64_t totalNewRows = (int64_t)allNewObs.size() / obsSize;
+				int numSamples = (config.maxObsSamples > 0) ? RS_MIN((int)totalNewRows, config.maxObsSamples) : (int)totalNewRows;
+				for (int i = 0; i < numSamples; i++) {
+					int row = Math::RandInt(0, (int)totalNewRows);
+					obsStat->IncrementRow(allNewObs.data() + (size_t)row * obsSize);
+				}
+				std::vector<float> meanF32(obsSize), invStdF32(obsSize);
+				obsStat->GetClampedMeanAndInvStd(config.maxObsMeanRange, config.minObsSTD, meanF32.data(), invStdF32.data());
+				CPUKernels::StandardizeObsAVX2(allNewObs.data(), allNewObs.data(), meanF32.data(), invStdF32.data(), totalNewRows, obsSize);
+			}
 			torch::Tensor tNewObs = torch::tensor(allNewObs).reshape({ -1, obsSize }).to(ppo->device);
 			torch::Tensor tOldObs = torch::tensor(allOldObs).reshape({ -1, oldObsSize }).to(ppo->device);
 			torch::Tensor tNewActionMasks = torch::tensor(allNewActionMasks).reshape({ -1, numActions }).to(ppo->device);
@@ -446,9 +530,9 @@ void GGL::Learner::StartTransferLearn(const TransferLearnConfig& tlConfig) {
 			ppo->TransferLearn(oldModels, tNewObs, tOldObs, tNewActionMasks, tOldActionMasks, tActionMaps, report, tlConfig);
 
 			if (versionMgr)
-				versionMgr->OnIteration(ppo, report, totalTimesteps, prevTimesteps);
+				versionMgr->OnIteration(ppo, report, totalTimesteps, prevTimesteps, obsStat, config.maxObsMeanRange, config.minObsSTD);
 
-			if (saveQueued) {
+			if (saveQueued->load(std::memory_order_acquire)) {
 				if (!config.checkpointFolder.empty())
 					Save();
 				exit(0);
@@ -487,381 +571,453 @@ void GGL::Learner::StartTransferLearn(const TransferLearnConfig& tlConfig) {
 	}
 }
 
-void GGL::Learner::Start() {
+uint64_t GGL::Learner::GetModelParameterCount() const {
+	uint64_t parameterCount = 0;
+	for (Model* model : ppo->models)
+		parameterCount += model->GetParamCount();
+	return parameterCount;
+}
 
+void GGL::Learner::Start() {
+	if (config.maxTotalTimesteps > 0 && (int64_t)totalTimesteps >= config.maxTotalTimesteps) {
+		RG_LOG("Training target already reached at " << totalTimesteps << " timesteps.");
+		return;
+	}
 	bool render = config.renderMode;
 
 	RG_LOG("Learner::Start():");
 	RG_LOG("\tObs size: " << obsSize);
 	RG_LOG("\tAction amount: " << numActions);
-	if (config.maxTotalTimesteps > 0 && totalTimesteps >= config.maxTotalTimesteps) {
-		RG_LOG("Training target already reached at " << totalTimesteps << " timesteps.");
+
+	if (render) {
+		RG_LOG("\t(Render mode enabled)");
+		StartRender();
 		return;
 	}
 
-	const auto previousSigInt = std::signal(SIGINT, HandleTrainingStopSignal);
-	const auto previousSigTerm = std::signal(SIGTERM, HandleTrainingStopSignal);
-	gTrainingStopSignal = 0;
+#ifdef RG_CUDA_SUPPORT
+	if (ppo->device.is_cuda()) {
+		try {
+			c10::cuda::CUDAGuard devGuard(ppo->device);
+			EnforceStrictFP32();
 
-	if (render)
-		RG_LOG("\t(Render mode enabled)");
+			auto saveQueued = std::make_shared<std::atomic<bool>>(false);
+			std::thread keyPressThread;
+			StartQuitKeyThread(saveQueued, keyPressThread);
+			int64_t iterationsThisRun = 0;
 
-	try {
-		bool saveQueued;
-		std::thread keyPressThread;
-		StartQuitKeyThread(saveQueued, keyPressThread);
+			const int numPlayers = envSet->state.numPlayers;
+			const int numArenas = (int)envSet->arenas.size();
+			const int groupPlayers[2] = { envSet->groups[0].NumPlayers(), envSet->groups[1].NumPlayers() };
+			const bool hasGroup1 = (groupPlayers[1] > 0);
+			const int maxEpisodeLength = (int)(config.ppo.maxEpisodeDuration * (120.f / config.tickSkip));
 
-		ExperienceBuffer experience = ExperienceBuffer(config.randomSeed, torch::kCPU);
-		int64_t iterationsThisRun = 0;
+			struct PinnedGroupStage {
+				torch::Tensor obs, actionMasks, rewards, terminals, actions, lastObs;
+				RLGC::GroupStepBuffers ptrs{};
+			};
+			PinnedGroupStage pinned[2];
 
-		int numPlayers = envSet->state.numPlayers;
+			const int64_t minRolloutSteps = std::max<int64_t>(config.ppo.tsPerItr, config.ppo.batchSize);
+			const int64_t stepsPerItr = (minRolloutSteps + numPlayers - 1) / numPlayers;
+			const int64_t totalBufferSlots = stepsPerItr * numPlayers;
+			const int64_t maxTruncSlots = std::max<int64_t>({ (int64_t)2048, totalBufferSlots / 4, (int64_t)numArenas * 4 });
 
-		struct Trajectory {
-			FList states, nextStates, rewards, logProbs;
-			std::vector<uint8_t> actionMasks;
-			std::vector<int8_t> terminals;
-			std::vector<int32_t> actions;
+			auto pinF32 = torch::TensorOptions().dtype(torch::kFloat32).pinned_memory(true);
+			auto pinU8  = torch::TensorOptions().dtype(torch::kUInt8).pinned_memory(true);
+			auto pinI32 = torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true);
+			auto pinI64 = torch::TensorOptions().dtype(torch::kInt64).pinned_memory(true);
 
-			void Clear() {
-				*this = Trajectory();
+			for (int g = 0; g < 2; g++) {
+				int gp = groupPlayers[g];
+				if (gp <= 0)
+					continue;
+				pinned[g].obs         = torch::empty({ gp, obsSize }, pinF32);
+				pinned[g].actionMasks = torch::empty({ gp, numActions }, pinU8);
+				pinned[g].rewards     = torch::empty({ gp }, pinF32);
+				pinned[g].terminals   = torch::empty({ gp }, pinU8);
+				pinned[g].actions     = torch::empty({ gp }, pinI32);
+				pinned[g].lastObs     = torch::empty({ gp, obsSize }, pinF32);
+
+				pinned[g].ptrs.obsPtr        = pinned[g].obs.data_ptr<float>();
+				pinned[g].ptrs.actionMaskPtr = pinned[g].actionMasks.data_ptr<uint8_t>();
+				pinned[g].ptrs.rewardPtr     = pinned[g].rewards.data_ptr<float>();
+				pinned[g].ptrs.terminalPtr   = pinned[g].terminals.data_ptr<uint8_t>();
+				pinned[g].ptrs.actionPtr     = pinned[g].actions.const_data_ptr<int32_t>();
 			}
 
-			void Append(const Trajectory& other) {
-				states += other.states;
-				nextStates += other.nextStates;
-				rewards += other.rewards;
-				logProbs += other.logProbs;
-				actionMasks += other.actionMasks;
-				terminals += other.terminals;
-				actions += other.actions;
-			}
+			torch::Tensor pinnedTruncObs         = torch::empty({ maxTruncSlots, obsSize }, pinF32);
+			torch::Tensor pinnedTruncFlatIndices = torch::empty({ maxTruncSlots }, pinI64);
+			float* truncObsPtr = pinnedTruncObs.data_ptr<float>();
+			int64_t* truncIdxPtr = pinnedTruncFlatIndices.data_ptr<int64_t>();
 
-			size_t Length() const {
-				return actions.size();
-			}
-		};
-
-		auto trajectories = std::vector<Trajectory>(numPlayers, Trajectory{});
-		int maxEpisodeLength = (int)(config.ppo.maxEpisodeDuration * (120.f / config.tickSkip));
-
-		while (true) {
-			Report report = {};
-
-			bool isFirstIteration = (totalTimesteps == 0);
-
-			// TODO: Old version switching messes up the gameplay potentially
-			GGL::PolicyVersion* oldVersion = NULL;
-			std::vector<bool> oldVersionPlayerMask;
-			std::vector<int> newPlayerIndices = {}, oldPlayerIndices = {};
-			torch::Tensor tNewPlayerIndices, tOldPlayerIndices;
-
-			for (int i = 0; i < numPlayers; i++)
-				newPlayerIndices.push_back(i);
-
-			if (config.trainAgainstOldVersions) {
-				RG_ASSERT(config.trainAgainstOldChance >= 0 && config.trainAgainstOldChance <= 1);
-				bool shouldTrainAgainstOld =
-					(RocketSim::Math::RandFloat() < config.trainAgainstOldChance)
-					&& !versionMgr->versions.empty()
-					&& !render;
-
-				if (shouldTrainAgainstOld) {
-					// Set up training against old versions
-
-					int oldVersionIdx = RocketSim::Math::RandInt(0, versionMgr->versions.size());
-					oldVersion = &versionMgr->versions[oldVersionIdx];
-
-					Team oldVersionTeam = Team(RocketSim::Math::RandInt(0, 2)); 
-					
-					newPlayerIndices.clear();
-					oldVersionPlayerMask.resize(numPlayers);
-					int i = 0;
-					for (auto& state : envSet->state.gameStates) {
-						for (auto& player : state.players) {
-							if (player.team == oldVersionTeam) {
-								oldVersionPlayerMask[i] = true;
-								oldPlayerIndices.push_back(i);
-							} else {
-								oldVersionPlayerMask[i] = false;
-								newPlayerIndices.push_back(i);
-							}
-							i++;
-						}
-					}
-
-					tNewPlayerIndices = torch::tensor(newPlayerIndices);
-					tOldPlayerIndices = torch::tensor(oldPlayerIndices);
+			torch::Tensor pinnedObsMeanStd[2];
+			std::vector<double> obsStdScratch;
+			if (obsStat) {
+				for (int g = 0; g < 2; g++) {
+					if (groupPlayers[g] <= 0)
+						continue;
+					pinnedObsMeanStd[g] = torch::empty({ 2, obsSize }, pinF32);
+					pinnedObsMeanStd[g][0].zero_();
+					pinnedObsMeanStd[g][1].fill_(1.0f);
 				}
 			}
 
-			int numRealPlayers = oldVersion ? newPlayerIndices.size() : envSet->state.numPlayers;
+			ExperienceBuffer experience(config.randomSeed, ppo->device);
+			experience.Allocate(totalBufferSlots, numPlayers, obsSize, numActions, maxTruncSlots);
+			ppo->InitRolloutPipeline(groupPlayers[0], groupPlayers[1], obsStat != nullptr);
 
-			int stepsCollected = 0;
-			{ // Generate experience
+			std::vector<int32_t> episodeStepCounts(numPlayers, 0);
+			std::vector<RLGC::GameState> callbackStates, callbackPrevStates;
+			if (stepCallback) {
+				callbackStates.resize(numArenas);
+				callbackPrevStates.resize(numArenas);
+			}
 
-				// Only contains complete episodes
-				auto combinedTraj = Trajectory();
+			std::vector<int> playerToRealSlot(numPlayers, 0);
+			torch::Tensor groupOldMask[2];
+			torch::Tensor groupNewLocalIdx[2];
 
-				Timer collectionTimer = {};
-				{ // Collect timesteps
-					RG_NO_GRAD;
+			envSet->WriteGroupInitialObs(0, pinned[0].ptrs);
+			envSet->StepGroupFirstHalf(0, true);
+			if (hasGroup1) {
+				envSet->WriteGroupInitialObs(1, pinned[1].ptrs);
+				envSet->StepGroupFirstHalf(1, true);
+			}
 
-					float inferTime = 0;
-					float envStepTime = 0;
+			auto updateObsNormForGroup = [&](int g) {
+				if (!obsStat || groupPlayers[g] <= 0)
+					return;
+				int gp = groupPlayers[g];
+				int numSamples = (config.maxObsSamples > 0) ? RS_MIN(gp, RS_MAX(1, config.maxObsSamples / 2)) : gp;
+				float* obsBase = pinned[g].ptrs.obsPtr;
+				for (int s = 0; s < numSamples; s++) {
+					int row = Math::RandInt(0, gp);
+					obsStat->IncrementRow(obsBase + (size_t)row * obsSize);
+				}
+				const auto& mean = obsStat->GetMean();
+				obsStat->GetSTDInto(obsStdScratch);
+				float* mPtr = pinnedObsMeanStd[g].data_ptr<float>();
+				float* sPtr = mPtr + obsSize;
+				for (int j = 0; j < obsSize; j++) {
+					mPtr[j] = (float)RS_CLAMP(mean[j], -config.maxObsMeanRange, config.maxObsMeanRange);
+					sPtr[j] = (float)RS_MAX(obsStdScratch[j], config.minObsSTD);
+				}
+				ppo->UpdateObsNormStatsAsync(g, pinnedObsMeanStd[g]);
+			};
 
-					for (int step = 0; combinedTraj.Length() < config.ppo.tsPerItr || render; step++, stepsCollected += numRealPlayers) {
-						Timer stepTimer = {};
-						envSet->Reset();
-						envStepTime += stepTimer.Elapsed();
+			while (true) {
+				// Overlap previous iter's final StepGroupFirstHalf with GAE + Learn; wait right before step 0 infer
+				envSet->Sync();
 
-						for (float f : envSet->state.obs.data)
-							if (isnan(f) || isinf(f))
-								RG_ERR_CLOSE("Obs builder produced a NaN/inf value");
+				Report report = {};
+				bool isFirstIteration = (totalTimesteps == 0);
 
-						if (!render && obsStat) {
-							// TODO: This samples from old versions too
-							int numSamples = RS_MAX(envSet->state.numPlayers, config.maxObsSamples);
-							for (int i = 0; i < numSamples; i++) {
-								int idx = Math::RandInt(0, envSet->state.numPlayers);
-								obsStat->IncrementRow(&envSet->state.obs.At(idx, 0));
-							}
+				GGL::PolicyVersion* oldVersion = nullptr;
+				int64_t activeSteps = stepsPerItr;
+				int64_t activePlayers = numPlayers;
 
-							std::vector<double> mean = obsStat->GetMean();
-							std::vector<double> std = obsStat->GetSTD();
-							for (double& f : mean)
-								f = RS_CLAMP(f, -config.maxObsMeanRange, config.maxObsMeanRange);
-							for (double& f : std)
-								f = RS_MAX(f, config.minObsSTD);
-							for (int i = 0; i < envSet->state.numPlayers; i++) {
-								for (int j = 0; j < obsSize; j++) {
-									float& obsVal = envSet->state.obs.At(i, j);
-									obsVal = (obsVal - mean[j]) / std[j];
+				if (config.trainAgainstOldVersions && versionMgr && !versionMgr->versions.empty()) {
+					RG_ASSERT(config.trainAgainstOldChance >= 0 && config.trainAgainstOldChance <= 1);
+					if (RocketSim::Math::RandFloat() < config.trainAgainstOldChance) {
+						int oldVersionIdx = RocketSim::Math::RandInt(0, (int)versionMgr->versions.size());
+						oldVersion = &versionMgr->versions[oldVersionIdx];
+						Team oldTeam = Team(RocketSim::Math::RandInt(0, 2));
+
+						int newCount = 0;
+						std::vector<int64_t> localNew[2];
+						std::vector<uint8_t> localOldMask[2];
+						{
+							c10::cuda::CUDAStreamGuard h2dGuard(ppo->GetH2DStream());
+							for (int g = 0; g < 2; g++) {
+								localOldMask[g].resize(groupPlayers[g], 0);
+								for (int a = envSet->groups[g].arenaStart; a < envSet->groups[g].arenaEnd; a++) {
+									int startP = envSet->state.arenaPlayerStartIdx[a];
+									auto& players = envSet->state.gameStates[a].players;
+									for (int p = 0; p < (int)players.size(); p++) {
+										int globalP = startP + p;
+										int localP = globalP - envSet->groups[g].playerStart;
+										if (players[p].team == oldTeam) {
+											localOldMask[g][localP] = 1;
+											playerToRealSlot[globalP] = -1;
+										} else {
+											localNew[g].push_back(localP);
+											playerToRealSlot[globalP] = newCount++;
+										}
+									}
 								}
+								groupOldMask[g] = torch::tensor(localOldMask[g], torch::kUInt8).to(torch::kBool).to(ppo->device, true);
+								groupNewLocalIdx[g] = torch::tensor(localNew[g], torch::kInt64).to(ppo->device, true);
 							}
 						}
 
-						torch::Tensor tActions, tLogProbs;
-						torch::Tensor tStates = DIMLIST2_TO_TENSOR<float>(envSet->state.obs);
-						torch::Tensor tActionMasks = DIMLIST2_TO_TENSOR<uint8_t>(envSet->state.actionMasks);
-
-						if (!render) {
-							for (int newPlayerIdx : newPlayerIndices) {
-								trajectories[newPlayerIdx].states += envSet->state.obs.GetRow(newPlayerIdx);
-								trajectories[newPlayerIdx].actionMasks += envSet->state.actionMasks.GetRow(newPlayerIdx);
-							}
-						}
-
-						envSet->StepFirstHalf(true);
-
-						Timer inferTimer = {};
-
-						if (oldVersion) {
-							torch::Tensor tdNewStates = tStates.index_select(0, tNewPlayerIndices).to(ppo->device, true);
-							torch::Tensor tdOldStates = tStates.index_select(0, tOldPlayerIndices).to(ppo->device, true);
-							torch::Tensor tdNewActionMasks = tActionMasks.index_select(0, tNewPlayerIndices).to(ppo->device, true);
-							torch::Tensor tdOldActionMasks = tActionMasks.index_select(0, tOldPlayerIndices).to(ppo->device, true);
-
-							torch::Tensor tNewActions;
-							torch::Tensor tOldActions;
-
-							ppo->InferActions(tdNewStates, tdNewActionMasks, &tNewActions, &tLogProbs);
-							ppo->InferActions(tdOldStates, tdOldActionMasks, &tOldActions, NULL, &oldVersion->models);
-
-							tActions = torch::zeros(numPlayers, tNewActions.dtype());
-							tActions.index_copy_(0, tNewPlayerIndices, tNewActions.cpu());
-							tActions.index_copy_(0, tOldPlayerIndices, tOldActions.cpu());
+						if (newCount > 0 && (totalBufferSlots % newCount == 0)) {
+							activePlayers = newCount;
+							activeSteps = totalBufferSlots / newCount;
 						} else {
-							torch::Tensor tdStates = tStates.to(ppo->device, true);
-							torch::Tensor tdActionMasks = tActionMasks.to(ppo->device, true);
-							ppo->InferActions(tdStates, tdActionMasks, &tActions, &tLogProbs);
-							tActions = tActions.cpu();
-						}
-						inferTime += inferTimer.Elapsed();
-
-						auto curActions = TENSOR_TO_VEC<int>(tActions);
-						FList newLogProbs;
-						if (tLogProbs.defined() && !render)
-							newLogProbs = TENSOR_TO_VEC<float>(tLogProbs);	
-
-						stepTimer.Reset();
-						envSet->Sync(); // Make sure the first half is done
-						envSet->StepSecondHalf(curActions, false);
-						envStepTime += stepTimer.Elapsed();
-
-						if (stepCallback)
-							stepCallback(this, envSet->state.gameStates, report);
-
-						if (render) {
-							renderSender->Send(envSet->state.gameStates[0]);
-							continue;
-						}
-
-						// Calc average rewards
-						if (config.addRewardsToMetrics && (Math::RandInt(0, config.rewardSampleRandInterval) == 0)) {
-							int numSamples = RS_MIN(envSet->arenas.size(), config.maxRewardSamples);
-							std::unordered_map<std::string, AvgTracker> avgRewards = {};
-							for (int i = 0; i < numSamples; i++) {
-								int arenaIdx = Math::RandInt(0, envSet->arenas.size());
-								auto& prevRewards = envSet->state.lastRewards[i];
-
-								for (int j = 0; j < envSet->rewards[arenaIdx].size(); j++) {
-									std::string rewardName = envSet->rewards[arenaIdx][j].reward->GetName();
-									avgRewards[rewardName] += prevRewards[j];
-								}
-							}
-
-							for (auto& pair : avgRewards)
-								report.AddAvg("Rewards/" + pair.first, pair.second.Get());
-						}
-
-						// Now that we've inferred and stepped the env, we can add that stuff to the trajectories
-						int i = 0;
-						for (int newPlayerIdx : newPlayerIndices) {
-							trajectories[newPlayerIdx].actions.push_back(curActions[newPlayerIdx]);
-							trajectories[newPlayerIdx].rewards += envSet->state.rewards[newPlayerIdx];
-							trajectories[newPlayerIdx].logProbs += newLogProbs[i];
-							i++;
-						}
-
-						auto curTerminals = std::vector<uint8_t>(numPlayers, 0);
-						for (int idx = 0; idx < envSet->arenas.size(); idx++) {
-							uint8_t terminalType = envSet->state.terminals[idx];
-							if (!terminalType)
-								continue;
-
-							auto playerStartIdx = envSet->state.arenaPlayerStartIdx[idx];
-							int playersInArena = envSet->state.gameStates[idx].players.size();
-							for (int i = 0; i < playersInArena; i++)
-								curTerminals[playerStartIdx + i] = terminalType;
-						}
-
-						for (int newPlayerIdx : newPlayerIndices) {
-							int8_t terminalType = curTerminals[newPlayerIdx];
-							auto& traj = trajectories[newPlayerIdx];
-
-							if (!terminalType && traj.Length() >= maxEpisodeLength) {
-								// Episode is too long, truncate it here
-								// This won't actually reset the env, but rather will just add it to experience buffer as truncated
-								terminalType = RLGC::TerminalType::TRUNCATED;
-							}
-
-							traj.terminals.push_back(terminalType);
-							if (terminalType) {
-
-								if (terminalType == RLGC::TerminalType::TRUNCATED) {
-									// Truncation requires an additional next state for the critic
-									traj.nextStates += envSet->state.obs.GetRow(newPlayerIdx);
-								}
-
-								combinedTraj.Append(traj);
-								traj.Clear();
-							}
+							oldVersion = nullptr;
 						}
 					}
-
-					report["Inference Time"] = inferTime;
-					report["Env Step Time"] = envStepTime;
 				}
+
+				if (!oldVersion) {
+					for (int p = 0; p < numPlayers; p++)
+						playerToRealSlot[p] = p;
+					groupOldMask[0] = {};
+					groupOldMask[1] = {};
+					groupNewLocalIdx[0] = {};
+					groupNewLocalIdx[1] = {};
+				}
+
+				const int64_t g0Active = oldVersion ? (int64_t)groupNewLocalIdx[0].numel() : (int64_t)groupPlayers[0];
+				const int64_t g1Active = oldVersion ? (int64_t)groupNewLocalIdx[1].numel() : (int64_t)groupPlayers[1];
+				experience.BindRolloutShape(activeSteps, activePlayers, g0Active, g1Active);
+
+				std::atomic<int64_t> atomicTruncCount{ 0 };
+				Timer collectionTimer = {};
+				float inferWaitTime = 0.0f;
+				float cpuStepTime = 0.0f;
+
+				auto advanceGroupCPU = [&](int g, int64_t stepIdx, bool isLastStep) {
+					Timer waitTimer = {};
+					ppo->WaitForGroupActions(g);
+					if (stepIdx > 0)
+						ppo->WaitForGroupRewTermH2D(g);
+					inferWaitTime += waitTimer.Elapsed();
+
+					Timer stepTimer = {};
+					const int64_t dstOffset = (g == 0) ? 0 : g0Active;
+
+					if (!isLastStep && !stepCallback) {
+						envSet->AdvanceGroupFused(
+							g, pinned[g].ptrs, stepIdx, activePlayers, maxEpisodeLength,
+							playerToRealSlot.data(), episodeStepCounts.data(),
+							truncObsPtr, truncIdxPtr, atomicTruncCount, maxTruncSlots,
+							/*stepFirstHalfAfter=*/true, /*async=*/false
+						);
+					} else {
+						envSet->AdvanceRangeFused(
+							envSet->groups[g].arenaStart,
+							envSet->groups[g].NumArenas(),
+							envSet->groups[g].playerStart,
+							pinned[g].ptrs, stepIdx, activePlayers, maxEpisodeLength,
+							playerToRealSlot.data(), episodeStepCounts.data(),
+							isLastStep ? nullptr : truncObsPtr,
+							isLastStep ? nullptr : truncIdxPtr,
+							atomicTruncCount, maxTruncSlots,
+							/*writePostObsOnTerminal=*/isLastStep,
+							/*resetTerminals=*/false,
+							/*stepFirstHalfAfter=*/false,
+							/*async=*/false
+						);
+
+						if (stepCallback) {
+							for (int a = envSet->groups[g].arenaStart; a < envSet->groups[g].arenaEnd; a++) {
+								callbackStates[a] = envSet->state.gameStates[a];
+								if (envSet->state.prevGameStates[a].IsEmpty()) {
+									callbackPrevStates[a].MakeEmpty();
+									callbackStates[a].prev = nullptr;
+									for (auto& pl : callbackStates[a].players)
+										pl.prev = nullptr;
+								} else {
+									callbackPrevStates[a] = envSet->state.prevGameStates[a];
+									callbackStates[a].prev = &callbackPrevStates[a];
+									const size_t nP = std::min(callbackStates[a].players.size(), callbackPrevStates[a].players.size());
+									for (size_t pi = 0; pi < nP; pi++)
+										callbackStates[a].players[pi].prev = &callbackPrevStates[a].players[pi];
+								}
+							}
+						}
+						if (isLastStep)
+							std::memcpy(pinned[g].lastObs.data_ptr<float>(), pinned[g].ptrs.obsPtr, (size_t)groupPlayers[g] * obsSize * sizeof(float));
+
+						envSet->ResetGroup(g, pinned[g].ptrs, false);
+						envSet->StepGroupFirstHalf(g, isLastStep);
+					}
+
+					if (config.addRewardsToMetrics && (Math::RandInt(0, config.rewardSampleRandInterval) == 0)) {
+						const auto& grp = envSet->groups[g];
+						int numSamples = RS_MIN(grp.NumArenas(), config.maxRewardSamples / 2 + 1);
+						std::unordered_map<std::string, AvgTracker> avgRewards;
+						for (int s = 0; s < numSamples; s++) {
+							int arenaIdx = Math::RandInt(grp.arenaStart, grp.arenaEnd);
+							auto& prevRewards = envSet->state.lastRewards[arenaIdx];
+							for (int j = 0; j < (int)envSet->rewards[arenaIdx].size(); j++)
+								avgRewards[envSet->rewards[arenaIdx][j].reward->GetName()] += prevRewards[j];
+						}
+						for (auto& pair : avgRewards)
+							report.AddAvg("Rewards/" + pair.first, pair.second.Get());
+					}
+
+					ppo->UploadGroupRewardsTerminalsAsync(
+						g, stepIdx,
+						pinned[g].rewards, pinned[g].terminals,
+						experience,
+						groupNewLocalIdx[g], dstOffset
+					);
+
+					cpuStepTime += stepTimer.Elapsed();
+				};
+
+				updateObsNormForGroup(0);
+				ppo->LaunchGroupInferAsync(
+					0, 0,
+					pinned[0].obs, pinned[0].actionMasks, pinned[0].actions,
+					experience,
+					oldVersion ? &oldVersion->models : nullptr,
+					groupOldMask[0], groupNewLocalIdx[0], 0
+				);
+
+				for (int64_t t = 0; t < activeSteps; t++) {
+					const bool isLastStep = (t == activeSteps - 1);
+
+					if (hasGroup1) {
+						updateObsNormForGroup(1);
+						ppo->LaunchGroupInferAsync(
+							1, t,
+							pinned[1].obs, pinned[1].actionMasks, pinned[1].actions,
+							experience,
+							oldVersion ? &oldVersion->models : nullptr,
+							groupOldMask[1], groupNewLocalIdx[1], g0Active
+						);
+					}
+
+					advanceGroupCPU(0, t, isLastStep);
+
+					if (!isLastStep) {
+						updateObsNormForGroup(0);
+						ppo->LaunchGroupInferAsync(
+							0, t + 1,
+							pinned[0].obs, pinned[0].actionMasks, pinned[0].actions,
+							experience,
+							oldVersion ? &oldVersion->models : nullptr,
+							groupOldMask[0], groupNewLocalIdx[0], 0
+						);
+					}
+
+					if (hasGroup1)
+						advanceGroupCPU(1, t, isLastStep);
+
+					if (stepCallback)
+						stepCallback(this, callbackStates, report);
+				}
+
+				// Defer envSet->Sync() to top of next iteration so StepGroupFirstHalf overlaps GAE & Learn
+				const int64_t truncCount = std::min<int64_t>(atomicTruncCount.load(std::memory_order_relaxed), maxTruncSlots);
+				const int64_t stepsCollected = activeSteps * activePlayers;
 				float collectionTime = collectionTimer.Elapsed();
+				report["Infer Wait Time"] = inferWaitTime;
+				report["Env Step Time"] = cpuStepTime;
 
 				Timer consumptionTimer = {};
-				{ // Process timesteps
+				{
 					RG_NO_GRAD;
+					c10::cuda::CUDAStreamGuard trainGuard(ppo->GetTrainStream());
+					ppo->GetInferCopyDoneEvent(0).block(ppo->GetTrainStream());
+					ppo->GetRewTermH2DEvent(0).block(ppo->GetTrainStream());
+					if (hasGroup1) {
+						ppo->GetInferCopyDoneEvent(1).block(ppo->GetTrainStream());
+						ppo->GetRewTermH2DEvent(1).block(ppo->GetTrainStream());
+					}
 
-					// Make and transpose tensors
-					torch::Tensor tStates = torch::tensor(combinedTraj.states).reshape({ -1, obsSize });
-					torch::Tensor tActionMasks = torch::tensor(combinedTraj.actionMasks).reshape({ -1, numActions });
-					torch::Tensor tActions = torch::tensor(combinedTraj.actions);
-					torch::Tensor tLogProbs = torch::tensor(combinedTraj.logProbs);
-					torch::Tensor tRewards = torch::tensor(combinedTraj.rewards);
-					torch::Tensor tTerminals = torch::tensor(combinedTraj.terminals);
-
-					// States we truncated at (there could be none)
-					torch::Tensor tNextTruncStates;
-					if (!combinedTraj.nextStates.empty())
-						tNextTruncStates = torch::tensor(combinedTraj.nextStates).reshape({ -1, obsSize });
-
-					report["Average Step Reward"] = tRewards.mean().item<float>();
-					report["Collected Timesteps"] = stepsCollected;
-					
-					torch::Tensor tValPreds;
-					torch::Tensor tTruncValPreds;
-
-					if (ppo->device.is_cpu()) {
-						// Predict values all at once
-						tValPreds = ppo->InferCritic(tStates.to(ppo->device, true, true)).cpu();
-						if (tNextTruncStates.defined())
-							tTruncValPreds = ppo->InferCritic(tNextTruncStates.to(ppo->device, true, true)).cpu();
+					if (!oldVersion) {
+						if (g0Active > 0)
+							experience.data.lastObs.slice(0, 0, g0Active).copy_(pinned[0].lastObs, true);
+						if (hasGroup1 && g1Active > 0)
+							experience.data.lastObs.slice(0, g0Active, numPlayers).copy_(pinned[1].lastObs, true);
 					} else {
-						// Predict values using minibatching
-						tValPreds = torch::zeros({ (int64_t)combinedTraj.Length() });
-						for (int i = 0; i < combinedTraj.Length(); i += ppo->config.miniBatchSize) {
-							int start = i;
-							int end = RS_MIN(i + ppo->config.miniBatchSize, combinedTraj.Length());
-							torch::Tensor tStatesPart = tStates.slice(0, start, end);
-
-							auto valPredsPart = ppo->InferCritic(tStatesPart.to(ppo->device, true, true)).cpu();
-							RG_ASSERT(valPredsPart.size(0) == (end - start));
-							tValPreds.slice(0, start, end).copy_(valPredsPart, true);
+						if (g0Active > 0) {
+							torch::Tensor g0Last = pinned[0].lastObs.to(ppo->device, true).index_select(0, groupNewLocalIdx[0]);
+							experience.data.lastObs.slice(0, 0, g0Active).copy_(g0Last);
 						}
-
-						if (tNextTruncStates.defined()) {
-							// This really just should never happen
-							// If this is ever actually a real problem in a legitimate use case, ping Zealan in the dead of night
-							RG_ASSERT(tNextTruncStates.size(0) <= ppo->config.miniBatchSize);
-
-							tTruncValPreds = ppo->InferCritic(tNextTruncStates.to(ppo->device, true, true)).cpu();
+						if (hasGroup1 && g1Active > 0) {
+							torch::Tensor g1Last = pinned[1].lastObs.to(ppo->device, true).index_select(0, groupNewLocalIdx[1]);
+							experience.data.lastObs.slice(0, g0Active, activePlayers).copy_(g1Last);
 						}
 					}
 
-					report["Episode Length"] = 1.f / (tTerminals == 1).to(torch::kFloat32).mean().item<float>();
+					torch::Tensor lastMeanGPU, lastStdGPU;
+					if (obsStat)
+						ppo->SyncTrainToLastObsNorm(lastMeanGPU, lastStdGPU);
+
+					torch::Tensor activeLastObs = experience.data.lastObs.slice(0, 0, activePlayers);
+					torch::Tensor activeLastVals = experience.data.lastValues.slice(0, 0, activePlayers);
+					if (obsStat)
+						activeLastObs = (activeLastObs - lastMeanGPU) / lastStdGPU;
+
+					ppo->InferCriticBatchedGPU(activeLastObs, activeLastVals);
+
+					torch::Tensor activeTruncIdx, activeTruncVals;
+					if (truncCount > 0) {
+						torch::Tensor gpuTruncObs = experience.data.truncObs.slice(0, 0, truncCount);
+						activeTruncIdx = experience.data.truncFlatIndices.slice(0, 0, truncCount);
+						activeTruncVals = experience.data.truncValues.slice(0, 0, truncCount);
+
+						gpuTruncObs.copy_(pinnedTruncObs.slice(0, 0, truncCount), true);
+						activeTruncIdx.copy_(pinnedTruncFlatIndices.slice(0, 0, truncCount), true);
+
+						if (obsStat)
+							gpuTruncObs = (gpuTruncObs - lastMeanGPU) / lastStdGPU;
+						ppo->InferCriticBatchedGPU(gpuTruncObs, activeTruncVals);
+					}
 
 					Timer gaeTimer = {};
-					// Run GAE
-					torch::Tensor tAdvantages, tTargetVals, tReturns;
-					float rewClipPortion;
-					GAE::Compute(
-						tRewards, tTerminals, tValPreds, tTruncValPreds,
-						tAdvantages, tTargetVals, tReturns, rewClipPortion,
-						config.ppo.gaeGamma, config.ppo.gaeLambda, returnStat ? returnStat->GetSTD() : 1, config.ppo.rewardClipRange
+					float rewClipPortion = 0.0f;
+					float rawAdvAbsMean = 0.0f;
+					GAE::ComputeVectorized(
+						experience.active.rewards,
+						experience.active.terminals,
+						experience.active.values,
+						activeLastVals,
+						activeTruncIdx,
+						activeTruncVals,
+						experience.active.advantages,
+						experience.active.targetValues,
+						experience.active.returns,
+						rewClipPortion,
+						rawAdvAbsMean,
+						config.ppo.gaeGamma,
+						config.ppo.gaeLambda,
+						returnStat ? (float)returnStat->GetSTD() : 0.0f,
+						config.ppo.rewardClipRange,
+						config.ppo.normalizeAdvantages,
+						&ppo->GetGAEGraphState()
 					);
 					report["GAE Time"] = gaeTimer.Elapsed();
 					report["Clipped Reward Portion"] = rewClipPortion;
 
 					if (returnStat) {
 						report["GAE/Returns STD"] = returnStat->GetSTD();
-
-						int numToIncrement = RS_MIN(config.maxReturnSamples, tReturns.size(0));
+						int numToIncrement = RS_MIN(config.maxReturnSamples, (int)experience.active.totalSteps);
 						if (numToIncrement > 0) {
-							auto selectedReturns = tReturns.index_select(0, torch::randint(tReturns.size(0), { (int64_t)numToIncrement }));
-							returnStat->Increment(TENSOR_TO_VEC<float>(selectedReturns));
+							auto flatReturns = experience.active.returns.view({ -1 });
+							auto selIdx = torch::randint(flatReturns.size(0), { (int64_t)numToIncrement }, flatReturns.options().dtype(torch::kInt64));
+							auto selCPU = flatReturns.index_select(0, selIdx).cpu();
+							const float* selPtr = selCPU.const_data_ptr<float>();
+							returnStat->Increment(selPtr, selCPU.numel());
 						}
 					}
-					report["GAE/Avg Return"] = tReturns.abs().mean().item<float>();
-					report["GAE/Avg Advantage"] = tAdvantages.abs().mean().item<float>();
-					report["GAE/Avg Val Target"] = tTargetVals.abs().mean().item<float>();
 
-					// Set experience buffer
-					experience.data.actions = tActions;
-					experience.data.logProbs = tLogProbs;
-					experience.data.actionMasks = tActionMasks;
-					experience.data.states = tStates;
-					experience.data.advantages = tAdvantages;
-					experience.data.targetValues = tTargetVals;
+					// Batched scalar readback
+					torch::Tensor summaryGPU = torch::stack({
+						experience.active.rewards.mean(),
+						(experience.active.terminals == (uint8_t)RLGC::TerminalType::NORMAL).to(torch::kFloat32).mean(),
+						experience.active.returns.abs().mean(),
+						experience.active.targetValues.abs().mean()
+					}).cpu();
+					const float* sumPtr = summaryGPU.const_data_ptr<float>();
+					report["Average Step Reward"] = sumPtr[0];
+					report["Collected Timesteps"] = stepsCollected;
+					report["Episode Length"] = (sumPtr[1] > 0.f) ? (1.f / sumPtr[1]) : 0.f;
+					report["GAE/Avg Return"] = sumPtr[2];
+					report["GAE/Avg Advantage"] = rawAdvAbsMean;
+					report["GAE/Avg Val Target"] = sumPtr[3];
 				}
 
-				// Free CUDA cache
-#ifdef RG_CUDA_SUPPORT
-				if (ppo->device.is_cuda())
-					c10::cuda::CUDACachingAllocator::emptyCache();
-#endif
-
-				// Learn
 				Timer learnTimer = {};
 				ppo->Learn(experience, report, isFirstIteration);
 				report["PPO Learn Time"] = learnTimer.Elapsed();
 
-				// Set metrics
 				float consumptionTime = consumptionTimer.Elapsed();
 				report["Collection Time"] = collectionTime;
 				report["Consumption Time"] = consumptionTime;
@@ -877,28 +1033,21 @@ void GGL::Learner::Start() {
 				report["Total Iterations"] = totalIterations;
 
 				if (versionMgr)
-					versionMgr->OnIteration(ppo, report, totalTimesteps, prevTimesteps);
+					versionMgr->OnIteration(ppo, report, totalTimesteps, prevTimesteps, obsStat, config.maxObsMeanRange, config.minObsSTD);
 
-				if (saveQueued) {
-					if (!config.checkpointFolder.empty())
+				const bool reachedTimestepLimit = config.maxTotalTimesteps > 0 && (int64_t)totalTimesteps >= config.maxTotalTimesteps;
+				const bool reachedIterationLimit = config.maxIterations > 0 && iterationsThisRun >= config.maxIterations;
+				const bool shouldStop = reachedTimestepLimit || reachedIterationLimit || saveQueued->load(std::memory_order_acquire);
+
+				if (!config.checkpointFolder.empty()) {
+					if ((totalTimesteps / config.tsPerSave > prevTimesteps / config.tsPerSave) || shouldStop)
 						Save();
-					exit(0);
 				}
 
-				const bool hitCheckpointBoundary =
-					totalTimesteps / config.tsPerSave > prevTimesteps / config.tsPerSave;
-				const bool reachedTimestepLimit = config.maxTotalTimesteps > 0
-					&& totalTimesteps >= config.maxTotalTimesteps;
-				const bool reachedIterationLimit = config.maxIterations > 0
-					&& iterationsThisRun >= config.maxIterations;
-				const bool requestedStop = gTrainingStopSignal != 0;
-				const bool shouldStop = reachedTimestepLimit || reachedIterationLimit || requestedStop;
-
-				if (!config.checkpointFolder.empty() && (hitCheckpointBoundary || shouldStop))
-					Save();
+				if (saveQueued->load(std::memory_order_acquire))
+					exit(0);
 
 				report.Finish();
-
 				if (metricSender)
 					metricSender->Send(report);
 
@@ -906,20 +1055,17 @@ void GGL::Learner::Start() {
 					{
 						"Average Step Reward",
 						"Policy Entropy",
-						"SB3 Clip Fraction",
-						"KL Div Loss",
-						"First Accuracy",
+						"Mean KL Divergence",
 						"",
 						"Policy Update Magnitude",
 						"Critic Update Magnitude",
-						"Shared Head Update Magnitude",
 						"",
 						"Collection Steps/Second",
 						"Consumption Steps/Second",
 						"Overall Steps/Second",
 						"",
 						"Collection Time",
-						"-Inference Time",
+						"-Infer Wait Time",
 						"-Env Step Time",
 						"Consumption Time",
 						"-GAE Time",
@@ -927,31 +1073,403 @@ void GGL::Learner::Start() {
 						"",
 						"Collected Timesteps",
 						"Total Timesteps",
-						"Total Iterations",
-						"Rating/1v1",
-						"Rating/2v2",
-						"Training/TeamSpirit"
+						"Total Iterations"
 					}
 				);
 
-				if (shouldStop) {
-					RG_LOG("Training stopped cleanly at " << totalTimesteps << " timesteps.");
-					break;
+				if (shouldStop)
+					return;
+			}
+		} catch (std::exception& e) {
+			RG_ERR_CLOSE("Exception thrown during main learner loop: " << e.what());
+		}
+		return;
+	}
+#endif
+
+	StartCPU();
+}
+
+void GGL::Learner::StartCPU() {
+	try {
+		EnforceStrictFP32();
+
+		auto saveQueued = std::make_shared<std::atomic<bool>>(false);
+		std::thread keyPressThread;
+		StartQuitKeyThread(saveQueued, keyPressThread);
+		int64_t iterationsThisRun = 0;
+
+		const int numPlayers = envSet->state.numPlayers;
+		const int numArenas = (int)envSet->arenas.size();
+		const int maxEpisodeLength = (int)(config.ppo.maxEpisodeDuration * (120.f / config.tickSkip));
+
+		const int64_t minRolloutSteps = std::max<int64_t>(config.ppo.tsPerItr, config.ppo.batchSize);
+		const int64_t stepsPerItr = (minRolloutSteps + numPlayers - 1) / numPlayers;
+		const int64_t totalBufferSlots = stepsPerItr * numPlayers;
+		const int64_t maxTruncSlots = std::max<int64_t>({ (int64_t)2048, totalBufferSlots / 4, (int64_t)numArenas * 4 });
+
+		ExperienceBuffer experience(config.randomSeed, torch::kCPU);
+		experience.Allocate(totalBufferSlots, numPlayers, obsSize, numActions, maxTruncSlots);
+		experience.BindRolloutShape(stepsPerItr, numPlayers);
+
+		torch::Tensor actionsI32Buf = torch::empty({ numPlayers }, torch::kInt32);
+		int32_t* actionsI32Ptr = actionsI32Buf.data_ptr<int32_t>();
+
+		torch::Tensor nextObsMasksBuf = torch::empty({ numPlayers, numActions }, torch::kUInt8);
+		torch::Tensor truncObsBuf = torch::empty({ maxTruncSlots, obsSize }, torch::kFloat32);
+		torch::Tensor truncIdxBuf = torch::empty({ maxTruncSlots }, torch::kInt64);
+		float* truncObsPtr = truncObsBuf.data_ptr<float>();
+		int64_t* truncIdxPtr = truncIdxBuf.data_ptr<int64_t>();
+
+		std::vector<int32_t> episodeStepCounts(numPlayers, 0);
+		std::vector<int> playerToRealSlot(numPlayers, 0);
+		for (int p = 0; p < numPlayers; p++)
+			playerToRealSlot[p] = p;
+
+		std::mt19937_64 cpuRng((uint64_t)config.randomSeed);
+		std::vector<float> obsMeanF32(obsSize), obsInvStdF32(obsSize);
+		std::vector<float> returnSampleScratch;
+		torch::Tensor normLastObsBuf = obsStat ? torch::empty({ numPlayers, obsSize }, torch::kFloat32) : torch::Tensor();
+		const int learnTorchThreads = std::max(1, (int)std::thread::hardware_concurrency());
+
+		// Write initial post-reset obs and masks directly into step 0
+		RLGC::GroupStepBuffers initBufs{};
+		initBufs.obsPtr = experience.active.states.data_ptr<float>();
+		initBufs.actionMaskPtr = experience.active.actionMasks.data_ptr<uint8_t>();
+		envSet->WriteGroupInitialObs(0, initBufs);
+		if (envSet->groups[1].NumArenas() > 0) {
+			RLGC::GroupStepBuffers initBufs1{};
+			initBufs1.obsPtr = initBufs.obsPtr + (size_t)envSet->groups[1].playerStart * obsSize;
+			initBufs1.actionMaskPtr = initBufs.actionMaskPtr + (size_t)envSet->groups[1].playerStart * numActions;
+			envSet->WriteGroupInitialObs(1, initBufs1);
+		}
+		bool carryFromPrevIter = false;
+
+		while (true) {
+			Report report = {};
+			bool isFirstIteration = (totalTimesteps == 0);
+
+			// Prevent LibTorch OpenMP thread oversubscription against RLGymCPP's ThreadPool during CPU rollouts
+			at::set_num_threads(1);
+
+			float* const baseStatesPtr = experience.active.states.data_ptr<float>();
+			uint8_t* const baseMaskPtr = experience.active.actionMasks.data_ptr<uint8_t>();
+			int64_t* const baseActPtr  = experience.active.actions.data_ptr<int64_t>();
+			float* const baseLpPtr     = experience.active.logProbs.data_ptr<float>();
+			float* const baseValPtr    = experience.active.values.data_ptr<float>();
+			float* const baseRewPtr    = experience.active.rewards.data_ptr<float>();
+			uint8_t* const baseTermPtr = experience.active.terminals.data_ptr<uint8_t>();
+			const int64_t stepObsStride  = (int64_t)numPlayers * obsSize;
+			const int64_t stepMaskStride = (int64_t)numPlayers * numActions;
+
+			std::atomic<int64_t> atomicTruncCount{ 0 };
+			float inferTime = 0.0f;
+			float envStepTime = 0.0f;
+			Timer collectionTimer = {};
+
+			if (carryFromPrevIter) {
+				std::memcpy(baseStatesPtr, experience.data.lastObs.const_data_ptr<float>(), (size_t)stepObsStride * sizeof(float));
+				std::memcpy(baseMaskPtr, nextObsMasksBuf.const_data_ptr<uint8_t>(), (size_t)stepMaskStride);
+				RLGC::GroupStepBuffers resetBufs{};
+				resetBufs.obsPtr = baseStatesPtr;
+				resetBufs.actionMaskPtr = baseMaskPtr;
+				Timer resetStepTimer = {};
+				envSet->ResetAndStepFirstHalf(resetBufs, false);
+				envStepTime += resetStepTimer.Elapsed();
+			} else {
+				Timer firstStepTimer = {};
+				envSet->StepFirstHalf(false);
+				envStepTime += firstStepTimer.Elapsed();
+			}
+
+			for (int64_t t = 0; t < stepsPerItr; t++) {
+				const bool isLastStep = (t == stepsPerItr - 1);
+				float* curObsPtr       = baseStatesPtr + t * stepObsStride;
+				const uint8_t* curMask = baseMaskPtr + t * stepMaskStride;
+				int64_t* curActI64     = baseActPtr + t * numPlayers;
+				float* curLp           = baseLpPtr + t * numPlayers;
+				float* curVal          = baseValPtr + t * numPlayers;
+
+				if (obsStat) {
+					int numSamples = (config.maxObsSamples > 0) ? RS_MIN(numPlayers, config.maxObsSamples) : numPlayers;
+					for (int i = 0; i < numSamples; i++) {
+						int idx = Math::RandInt(0, numPlayers);
+						obsStat->IncrementRow(curObsPtr + (size_t)idx * obsSize);
+					}
+					obsStat->GetClampedMeanAndInvStd(config.maxObsMeanRange, config.minObsSTD, obsMeanF32.data(), obsInvStdF32.data());
+					CPUKernels::StandardizeObsAVX2(curObsPtr, curObsPtr, obsMeanF32.data(), obsInvStdF32.data(), numPlayers, obsSize);
+				}
+
+				Timer inferTimer = {};
+				ppo->InferRolloutStepCPURaw(
+					curObsPtr, curMask,
+					curActI64, actionsI32Ptr, curLp, curVal,
+					numPlayers, cpuRng
+				);
+				inferTime += inferTimer.Elapsed();
+
+				RLGC::GroupStepBuffers stepBufs{};
+				stepBufs.actionPtr = actionsI32Ptr;
+				stepBufs.rewardPtr = baseRewPtr + t * numPlayers;
+				stepBufs.terminalPtr = baseTermPtr + t * numPlayers;
+				stepBufs.obsPtr = isLastStep ? experience.data.lastObs.data_ptr<float>() : (baseStatesPtr + (t + 1) * stepObsStride);
+				stepBufs.actionMaskPtr = isLastStep ? nextObsMasksBuf.data_ptr<uint8_t>() : (baseMaskPtr + (t + 1) * stepMaskStride);
+
+				const bool fuseNextFirstHalf = (!isLastStep && !stepCallback);
+				Timer stepTimer = {};
+				envSet->AdvanceRangeFused(
+					0, numArenas, 0,
+					stepBufs, t, numPlayers, maxEpisodeLength,
+					playerToRealSlot.data(), episodeStepCounts.data(),
+					isLastStep ? nullptr : truncObsPtr,
+					isLastStep ? nullptr : truncIdxPtr,
+					atomicTruncCount, maxTruncSlots,
+					/*writePostObsOnTerminal=*/isLastStep,
+					/*resetTerminals=*/(!isLastStep && !stepCallback),
+					/*stepFirstHalfAfter=*/fuseNextFirstHalf,
+					/*async=*/false
+				);
+				envStepTime += stepTimer.Elapsed();
+
+				if (stepCallback) {
+					stepCallback(this, envSet->state.gameStates, report);
+					if (!isLastStep) {
+						Timer postStepTimer = {};
+						envSet->ResetAndStepFirstHalf(stepBufs, false);
+						envStepTime += postStepTimer.Elapsed();
+					}
+				}
+
+				if (config.addRewardsToMetrics && (Math::RandInt(0, config.rewardSampleRandInterval) == 0)) {
+					int numSamples = RS_MIN(numArenas, config.maxRewardSamples);
+					std::unordered_map<std::string, AvgTracker> avgRewards;
+					for (int i = 0; i < numSamples; i++) {
+						int arenaIdx = Math::RandInt(0, numArenas);
+						auto& prevRewards = envSet->state.lastRewards[arenaIdx];
+						for (int j = 0; j < (int)envSet->rewards[arenaIdx].size(); j++)
+							avgRewards[envSet->rewards[arenaIdx][j].reward->GetName()] += prevRewards[j];
+					}
+					for (auto& pair : avgRewards)
+						report.AddAvg("Rewards/" + pair.first, pair.second.Get());
 				}
 			}
+
+			carryFromPrevIter = true;
+			const int64_t truncCount = std::min<int64_t>(atomicTruncCount.load(std::memory_order_relaxed), maxTruncSlots);
+			const int64_t stepsCollected = totalBufferSlots;
+			float collectionTime = collectionTimer.Elapsed();
+			report["Inference Time"] = inferTime;
+			report["Env Step Time"] = envStepTime;
+
+			Timer consumptionTimer = {};
+			{
+				c10::InferenceMode inferGuard(true);
+				torch::Tensor lastObsIn = experience.data.lastObs;
+				if (obsStat) {
+					obsStat->GetClampedMeanAndInvStd(config.maxObsMeanRange, config.minObsSTD, obsMeanF32.data(), obsInvStdF32.data());
+					CPUKernels::StandardizeObsAVX2(
+						normLastObsBuf.data_ptr<float>(),
+						lastObsIn.const_data_ptr<float>(),
+						obsMeanF32.data(),
+						obsInvStdF32.data(),
+						numPlayers,
+						obsSize
+					);
+					lastObsIn = normLastObsBuf;
+				}
+				experience.data.lastValues.copy_(ppo->InferCritic(lastObsIn));
+
+				torch::Tensor activeTruncIdx, activeTruncVals;
+				if (truncCount > 0) {
+					torch::Tensor truncObsSlice = truncObsBuf.slice(0, 0, truncCount);
+					if (obsStat) {
+						CPUKernels::StandardizeObsAVX2(
+							truncObsSlice.data_ptr<float>(),
+							truncObsSlice.const_data_ptr<float>(),
+							obsMeanF32.data(),
+							obsInvStdF32.data(),
+							truncCount,
+							obsSize
+						);
+					}
+					activeTruncIdx = truncIdxBuf.slice(0, 0, truncCount);
+					activeTruncVals = ppo->InferCritic(truncObsSlice);
+				}
+
+				Timer gaeTimer = {};
+				float rewClipPortion = 0.0f;
+				float rawAdvAbsMean = 0.0f;
+				GAE::SummaryStats gaeStats;
+				GAE::ComputeVectorized(
+					experience.active.rewards,
+					experience.active.terminals,
+					experience.active.values,
+					experience.data.lastValues,
+					activeTruncIdx,
+					activeTruncVals,
+					experience.active.advantages,
+					experience.active.targetValues,
+					experience.active.returns,
+					rewClipPortion,
+					rawAdvAbsMean,
+					config.ppo.gaeGamma,
+					config.ppo.gaeLambda,
+					returnStat ? (float)returnStat->GetSTD() : 0.0f,
+					config.ppo.rewardClipRange,
+					config.ppo.normalizeAdvantages,
+					nullptr,
+					&gaeStats
+				);
+				report["GAE Time"] = gaeTimer.Elapsed();
+				report["Clipped Reward Portion"] = rewClipPortion;
+
+				if (returnStat) {
+					report["GAE/Returns STD"] = returnStat->GetSTD();
+					int numToIncrement = RS_MIN(config.maxReturnSamples, (int)experience.active.totalSteps);
+					if (numToIncrement > 0) {
+						const float* flatRetPtr = experience.active.returns.const_data_ptr<float>();
+						const uint64_t totalRetElems = (uint64_t)experience.active.totalSteps;
+						returnSampleScratch.resize((size_t)numToIncrement);
+						for (int i = 0; i < numToIncrement; i++)
+							returnSampleScratch[i] = flatRetPtr[cpuRng() % totalRetElems];
+						returnStat->Increment(returnSampleScratch.data(), numToIncrement);
+					}
+				}
+
+				report["Average Step Reward"] = gaeStats.avgStepReward;
+				report["Collected Timesteps"] = stepsCollected;
+				report["Episode Length"] = (gaeStats.normalTermFrac > 0.f) ? (1.f / gaeStats.normalTermFrac) : 0.f;
+				report["GAE/Avg Return"] = gaeStats.avgAbsReturn;
+				report["GAE/Avg Advantage"] = rawAdvAbsMean;
+				report["GAE/Avg Val Target"] = gaeStats.avgAbsTargetVal;
+			}
+
+			at::set_num_threads(learnTorchThreads);
+			Timer learnTimer = {};
+			ppo->Learn(experience, report, isFirstIteration);
+			report["PPO Learn Time"] = learnTimer.Elapsed();
+			at::set_num_threads(1);
+
+			float consumptionTime = consumptionTimer.Elapsed();
+			report["Collection Time"] = collectionTime;
+			report["Consumption Time"] = consumptionTime;
+			report["Collection Steps/Second"] = stepsCollected / collectionTime;
+			report["Consumption Steps/Second"] = stepsCollected / consumptionTime;
+			report["Overall Steps/Second"] = stepsCollected / (collectionTime + consumptionTime);
+
+			uint64_t prevTimesteps = totalTimesteps;
+			totalTimesteps += stepsCollected;
+			report["Total Timesteps"] = totalTimesteps;
+			totalIterations++;
+			iterationsThisRun++;
+			report["Total Iterations"] = totalIterations;
+
+			if (versionMgr)
+				versionMgr->OnIteration(ppo, report, totalTimesteps, prevTimesteps, obsStat, config.maxObsMeanRange, config.minObsSTD);
+
+			const bool reachedTimestepLimit = config.maxTotalTimesteps > 0 && (int64_t)totalTimesteps >= config.maxTotalTimesteps;
+			const bool reachedIterationLimit = config.maxIterations > 0 && iterationsThisRun >= config.maxIterations;
+			const bool shouldStop = reachedTimestepLimit || reachedIterationLimit || saveQueued->load(std::memory_order_acquire);
+
+			if (!config.checkpointFolder.empty()) {
+				if ((totalTimesteps / config.tsPerSave > prevTimesteps / config.tsPerSave) || shouldStop)
+					Save();
+			}
+
+			if (saveQueued->load(std::memory_order_acquire))
+				exit(0);
+
+			report.Finish();
+			if (metricSender)
+				metricSender->Send(report);
+
+			report.Display(
+				{
+					"Average Step Reward",
+					"Policy Entropy",
+					"Mean KL Divergence",
+					"",
+					"Policy Update Magnitude",
+					"Critic Update Magnitude",
+					"",
+					"Collection Steps/Second",
+					"Consumption Steps/Second",
+					"Overall Steps/Second",
+					"",
+					"Collection Time",
+					"-Inference Time",
+					"-Env Step Time",
+					"Consumption Time",
+					"-GAE Time",
+					"-PPO Learn Time",
+					"",
+					"Collected Timesteps",
+					"Total Timesteps",
+					"Total Iterations"
+				}
+			);
+
+			if (shouldStop)
+				return;
 		}
-		std::signal(SIGINT, previousSigInt);
-		std::signal(SIGTERM, previousSigTerm);
-		
 	} catch (std::exception& e) {
-		RG_ERR_CLOSE("Exception thrown during main learner loop: " << e.what());
+		RG_ERR_CLOSE("Exception thrown during CPU learner loop: " << e.what());
+	}
+}
+
+void GGL::Learner::StartRender() {
+	try {
+		auto saveQueued = std::make_shared<std::atomic<bool>>(false);
+		std::thread keyPressThread;
+		StartQuitKeyThread(saveQueued, keyPressThread);
+		int64_t iterationsThisRun = 0;
+
+		while (true) {
+			Report report = {};
+			RG_NO_GRAD;
+
+			envSet->Reset();
+			torch::Tensor tStates = DIMLIST2_TO_TENSOR<float>(envSet->state.obs);
+			if (obsStat) {
+				std::vector<float> meanF32(obsSize), invStdF32(obsSize);
+				obsStat->GetClampedMeanAndInvStd(config.maxObsMeanRange, config.minObsSTD, meanF32.data(), invStdF32.data());
+				CPUKernels::StandardizeObsAVX2(
+					tStates.data_ptr<float>(), tStates.const_data_ptr<float>(),
+					meanF32.data(), invStdF32.data(), (int)tStates.size(0), obsSize
+				);
+			}
+			torch::Tensor tActionMasks = DIMLIST2_TO_TENSOR<uint8_t>(envSet->state.actionMasks);
+
+			envSet->StepFirstHalf(true);
+			torch::Tensor tActions, tLogProbs;
+			ppo->InferActions(tStates.to(ppo->device, true), tActionMasks.to(ppo->device, true), &tActions, &tLogProbs);
+			auto curActions = TENSOR_TO_VEC<int>(tActions.cpu());
+
+			envSet->Sync();
+			envSet->StepSecondHalf(curActions, false);
+
+			if (stepCallback)
+				stepCallback(this, envSet->state.gameStates, report);
+
+			renderSender->Send(envSet->state.gameStates[0]);
+
+			if (saveQueued->load(std::memory_order_acquire)) {
+				if (!config.checkpointFolder.empty())
+					Save();
+				exit(0);
+			}
+		}
+	} catch (std::exception& e) {
+		RG_ERR_CLOSE("Exception thrown during render loop: " << e.what());
 	}
 }
 
 GGL::Learner::~Learner() {
 	delete ppo;
+	delete envSet;
 	delete versionMgr;
 	delete metricSender;
 	delete renderSender;
-	pybind11::finalize_interpreter();
+	delete returnStat;
+	delete obsStat;
 }

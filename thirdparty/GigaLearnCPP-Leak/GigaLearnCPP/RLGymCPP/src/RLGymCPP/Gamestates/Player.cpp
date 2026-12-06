@@ -16,8 +16,9 @@ namespace RLGC {
 		*(CarState*)this = car->GetState();
 
 		if (ballHitInfo.isValid) {
-			ballTouchedStep = ballHitInfo.tickCountWhenHit >= (tickCount - tickSkip);
-			ballTouchedTick = ballHitInfo.tickCountWhenHit == (tickCount - 1);
+			uint64_t minStepTick = (tickCount >= (uint64_t)tickSkip) ? (tickCount - (uint64_t)tickSkip) : 0;
+			ballTouchedStep = ballHitInfo.tickCountWhenHit >= minStepTick;
+			ballTouchedTick = (tickCount > 0) && (ballHitInfo.tickCountWhenHit == (tickCount - 1));
 		} else {
 			ballTouchedStep = ballTouchedTick = false;
 		}

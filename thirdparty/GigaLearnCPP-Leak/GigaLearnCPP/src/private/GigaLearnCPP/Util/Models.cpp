@@ -3,25 +3,28 @@
 #include <torch/csrc/api/include/torch/serialize.h>
 #include <torch/csrc/api/include/torch/nn/utils/convert_parameters.h>
 #include <torch/nn/modules/normalization.h>
+#include <torch/nn/modules/linear.h>
+#include <cmath>
+#include <cstring>
 
 GGL::Model::Model(
 	const char* modelName,
 	ModelConfig config,
-	torch::Device device) : 
-	modelName(modelName), device(device), seq({}), seqHalf({}), config(config) {
+	torch::Device device) :
+	modelName(modelName), device(device), seq({}), config(config) {
 
 	if (!config.IsValid())
 		RG_ERR_CLOSE("Failed to create model \"" << modelName << "\" with invalid config");
 
 	int lastSize = config.numInputs;
-	for (int i = 0; i < config.layerSizes.size(); i++) {
+	for (int i = 0; i < (int)config.layerSizes.size(); i++) {
 		seq->push_back(torch::nn::Linear(lastSize, config.layerSizes[i]));
 		if (config.addLayerNorm)
-			seq->push_back(torch::nn::LayerNorm(torch::nn::LayerNormOptions({(int64_t)config.layerSizes[i]})));
+			seq->push_back(torch::nn::LayerNorm(torch::nn::LayerNormOptions({ (int64_t)config.layerSizes[i] })));
 		lastSize = config.layerSizes[i];
 		AddActivationFunc(seq, config.activationType);
 	}
-	
+
 	if (config.addOutputLayer) {
 		seq->push_back(torch::nn::Linear(lastSize, config.numOutputs));
 	} else {
@@ -29,72 +32,454 @@ GGL::Model::Model(
 	}
 
 	register_module("seq", seq);
-	seq->to(device);
+	seq->to(device, torch::kFloat32);
 	optim = MakeOptimizer(config.optimType, this->parameters(), 0);
+	fastAdamSupported = (config.optimType == ModelOptimType::ADAM || config.optimType == ModelOptimType::ADAMW);
+	fastAdamIsAdamW = (config.optimType == ModelOptimType::ADAMW);
 }
 
-torch::Tensor GGL::Model::Forward(torch::Tensor input, bool halfPrec) {
+const GGL::CPUKernels::PackedMLP& GGL::Model::GetOrBuildPackedMLP() {
+	if (cpuPackedVersion == cpuWeightVersion && cpuPackedMLP.valid)
+		return cpuPackedMLP;
 
-	if (torch::GradMode::is_enabled())
-		halfPrec = false;
+	cpuPackedMLP.layers.clear();
+	cpuPackedMLP.maxDim = 0;
+	cpuPackedMLP.valid = false;
 
-	if (halfPrec) {
+	const int numMods = (int)seq->size();
+	for (int i = 0; i < numMods; i++) {
+		auto mod = seq->ptr(i);
+		if (auto* lin = dynamic_cast<torch::nn::LinearImpl*>(mod.get())) {
+			CPUKernels::PackedLayer layer;
+			torch::Tensor w = lin->weight.detach().contiguous();
+			if (w.device().is_cuda() || w.scalar_type() != torch::kFloat32) {
+				cpuPackedMLP.valid = false;
+				return cpuPackedMLP;
+			}
+			layer.outDim = (int)w.size(0);
+			layer.inDim = (int)w.size(1);
+			layer.outPadded = (layer.outDim + 15) & ~15;
+			layer.hasBias = lin->bias.defined();
 
-		if (_seqHalfOutdated) {
-			_seqHalfOutdated = false;
+			// Transpose [out, in] -> [in, outPadded]
+			layer.weightT.assign((size_t)layer.inDim * layer.outPadded, 0.0f);
+			const float* srcW = w.const_data_ptr<float>();
+			for (int o = 0; o < layer.outDim; o++) {
+				for (int k = 0; k < layer.inDim; k++)
+					layer.weightT[(size_t)k * layer.outPadded + o] = srcW[(size_t)o * layer.inDim + k];
+			}
 
-			if (seqHalf->size() == 0) {
-				for (auto& mod : *seq)
-					seqHalf->push_back(mod.clone());
-				seqHalf->to(RG_HALFPERC_TYPE, true);
-			} else {
-				auto fromParams = seq->parameters();
-				auto toParams = seqHalf->parameters();
-				for (int i = 0; i < fromParams.size(); i++) {
-					auto scaledParams = fromParams[i].to(RG_HALFPERC_TYPE, true);
-					toParams[i].copy_(scaledParams, true);
+			layer.bias.assign((size_t)layer.outPadded, 0.0f);
+			if (layer.hasBias) {
+				torch::Tensor b = lin->bias.detach().contiguous();
+				std::memcpy(layer.bias.data(), b.const_data_ptr<float>(), (size_t)layer.outDim * sizeof(float));
+			}
+
+			// Fuse optional subsequent LayerNorm and Activation into this layer
+			if (i + 1 < numMods) {
+				if (auto* ln = dynamic_cast<torch::nn::LayerNormImpl*>(seq->ptr(i + 1).get())) {
+					if (ln->options.normalized_shape().size() != 1 || ln->options.normalized_shape()[0] != layer.outDim) {
+						cpuPackedMLP.valid = false;
+						return cpuPackedMLP;
+					}
+					layer.hasLayerNorm = true;
+					layer.lnEps = (float)ln->options.eps();
+					layer.lnAffine = ln->options.elementwise_affine();
+					if (layer.lnAffine) {
+						torch::Tensor g = ln->weight.detach().contiguous();
+						torch::Tensor beta = ln->bias.detach().contiguous();
+						layer.lnGamma.assign(g.const_data_ptr<float>(), g.const_data_ptr<float>() + layer.outDim);
+						layer.lnBeta.assign(beta.const_data_ptr<float>(), beta.const_data_ptr<float>() + layer.outDim);
+					}
+					i++;
 				}
 			}
+
+			if (i + 1 < numMods) {
+				auto nextMod = seq->ptr(i + 1);
+				if (dynamic_cast<torch::nn::ReLUImpl*>(nextMod.get())) {
+					layer.act = CPUKernels::ActKind::RELU;
+					i++;
+				} else if (auto* lrelu = dynamic_cast<torch::nn::LeakyReLUImpl*>(nextMod.get())) {
+					layer.act = CPUKernels::ActKind::LEAKY_RELU;
+					layer.leakySlope = (float)lrelu->options.negative_slope();
+					i++;
+				} else if (dynamic_cast<torch::nn::SigmoidImpl*>(nextMod.get())) {
+					layer.act = CPUKernels::ActKind::SIGMOID;
+					i++;
+				} else if (dynamic_cast<torch::nn::TanhImpl*>(nextMod.get())) {
+					layer.act = CPUKernels::ActKind::TANH;
+					i++;
+				}
+			}
+
+			cpuPackedMLP.maxDim = std::max(cpuPackedMLP.maxDim, layer.outDim);
+			cpuPackedMLP.layers.push_back(std::move(layer));
+		} else {
+			// Unknown module layout -> fallback cleanly to LibTorch Forward
+			cpuPackedMLP.valid = false;
+			return cpuPackedMLP;
 		}
-		
-		auto halfInput = input.to(RG_HALFPERC_TYPE);
-		auto halfOutput = seqHalf->forward(halfInput);
-		return halfOutput.to(torch::kFloat);
-	} else {
-		return seq->forward(input);
 	}
+
+	cpuPackedMLP.valid = !cpuPackedMLP.layers.empty();
+	cpuPackedVersion = cpuWeightVersion;
+	return cpuPackedMLP;
 }
 
-// Get sizes of all parameters in a sequence
-std::vector<uint64_t> GetSeqSizes(torch::nn::Sequential& seq) {
-	std::vector<uint64_t> result = {};
+GGL::CPUKernels::TrainMLPView& GGL::Model::GetOrBuildTrainView() {
+	if (!cpuTrainMLP.layers.empty() && cpuTrainMLP.valid) {
+		if (cpuTrainVersion != cpuWeightVersion) {
+			cpuTrainMLP.RefreshWeights();
+			cpuTrainVersion = cpuWeightVersion;
+		}
+		return cpuTrainMLP;
+	}
 
-	for (int i = 0; i < seq->size(); i++)
+	cpuTrainMLP.layers.clear();
+	cpuTrainMLP.maxDim = 0;
+	cpuTrainMLP.valid = false;
+
+	auto ensureGradPtr = [](torch::Tensor& p) -> float* {
+		if (!p.defined() || !p.requires_grad())
+			return nullptr;
+		if (!p.grad().defined())
+			p.mutable_grad() = torch::zeros_like(p);
+		if (!p.grad().is_contiguous())
+			p.mutable_grad() = p.grad().contiguous();
+		return p.grad().data_ptr<float>();
+	};
+
+	const int numMods = (int)seq->size();
+	for (int i = 0; i < numMods; i++) {
+		auto mod = seq->ptr(i);
+		if (auto* lin = dynamic_cast<torch::nn::LinearImpl*>(mod.get())) {
+			if (!lin->weight.is_cpu() || lin->weight.scalar_type() != torch::kFloat32 || !lin->weight.is_contiguous()) {
+				cpuTrainMLP.valid = false;
+				return cpuTrainMLP;
+			}
+			CPUKernels::TrainLayerView layer;
+			layer.outDim = (int)lin->weight.size(0);
+			layer.inDim = (int)lin->weight.size(1);
+			layer.weightOrig = lin->weight.const_data_ptr<float>();
+			layer.gradWeight = ensureGradPtr(lin->weight);
+			layer.hasBias = lin->bias.defined();
+			if (layer.hasBias) {
+				if (!lin->bias.is_contiguous()) {
+					cpuTrainMLP.valid = false;
+					return cpuTrainMLP;
+				}
+				layer.bias = lin->bias.const_data_ptr<float>();
+				layer.gradBias = ensureGradPtr(lin->bias);
+			}
+
+			if (i + 1 < numMods) {
+				if (auto* ln = dynamic_cast<torch::nn::LayerNormImpl*>(seq->ptr(i + 1).get())) {
+					if (ln->options.normalized_shape().size() != 1 || ln->options.normalized_shape()[0] != layer.outDim) {
+						cpuTrainMLP.valid = false;
+						return cpuTrainMLP;
+					}
+					layer.hasLayerNorm = true;
+					layer.lnEps = (float)ln->options.eps();
+					layer.lnAffine = ln->options.elementwise_affine();
+					if (layer.lnAffine) {
+						if (!ln->weight.is_contiguous() || !ln->bias.is_contiguous()) {
+							cpuTrainMLP.valid = false;
+							return cpuTrainMLP;
+						}
+						layer.lnGamma = ln->weight.const_data_ptr<float>();
+						layer.lnBeta = ln->bias.const_data_ptr<float>();
+						layer.gradGamma = ensureGradPtr(ln->weight);
+						layer.gradBeta = ensureGradPtr(ln->bias);
+					}
+					i++;
+				}
+			}
+
+			if (i + 1 < numMods) {
+				auto nextMod = seq->ptr(i + 1);
+				if (dynamic_cast<torch::nn::ReLUImpl*>(nextMod.get())) {
+					layer.act = CPUKernels::ActKind::RELU;
+					i++;
+				} else if (auto* lrelu = dynamic_cast<torch::nn::LeakyReLUImpl*>(nextMod.get())) {
+					layer.act = CPUKernels::ActKind::LEAKY_RELU;
+					layer.leakySlope = (float)lrelu->options.negative_slope();
+					i++;
+				} else if (dynamic_cast<torch::nn::SigmoidImpl*>(nextMod.get())) {
+					layer.act = CPUKernels::ActKind::SIGMOID;
+					i++;
+				} else if (dynamic_cast<torch::nn::TanhImpl*>(nextMod.get())) {
+					layer.act = CPUKernels::ActKind::TANH;
+					i++;
+				}
+			}
+
+			layer.SyncWeightsFromTorch();
+			cpuTrainMLP.maxDim = std::max(cpuTrainMLP.maxDim, layer.outDim);
+			cpuTrainMLP.layers.push_back(std::move(layer));
+		} else {
+			cpuTrainMLP.valid = false;
+			return cpuTrainMLP;
+		}
+	}
+
+	cpuTrainMLP.valid = !cpuTrainMLP.layers.empty();
+	cpuTrainVersion = cpuWeightVersion;
+	return cpuTrainMLP;
+}
+
+void GGL::Model::EnsureFastAdamCache() {
+	if (fastAdamBuilt || !fastAdamSupported)
+		return;
+
+	auto& groups = optim->param_groups();
+	if (groups.size() != 1) {
+		fastAdamSupported = false;
+		return;
+	}
+
+	auto& group = groups[0];
+	if (fastAdamIsAdamW) {
+		const auto& opt = static_cast<const torch::optim::AdamWOptions&>(group.options());
+		if (opt.amsgrad()) { fastAdamSupported = false; return; }
+		fastBeta1 = (float)std::get<0>(opt.betas());
+		fastBeta2 = (float)std::get<1>(opt.betas());
+		fastEps = (float)opt.eps();
+		fastWeightDecay = (float)opt.weight_decay();
+	} else {
+		const auto& opt = static_cast<const torch::optim::AdamOptions&>(group.options());
+		if (opt.amsgrad()) { fastAdamSupported = false; return; }
+		fastBeta1 = (float)std::get<0>(opt.betas());
+		fastBeta2 = (float)std::get<1>(opt.betas());
+		fastEps = (float)opt.eps();
+		fastWeightDecay = (float)opt.weight_decay();
+	}
+
+	fastAdamEntries.clear();
+	fastParams.clear();
+	fastGrads.clear();
+	fastExpAvgs.clear();
+	fastExpAvgSqs.clear();
+	fastStateSteps.clear();
+
+	auto& stateMap = optim->state();
+	for (const auto& p : group.params()) {
+		if (!p.requires_grad())
+			continue;
+		if (!p.grad().defined())
+			return;
+	}
+
+	for (const auto& p : group.params()) {
+		if (!p.requires_grad())
+			continue;
+		void* key = p.unsafeGetTensorImpl();
+		auto it = stateMap.find(key);
+		torch::Tensor expAvg, expAvgSq;
+		int64_t stepVal = 0;
+
+		if (it == stateMap.end()) {
+			if (fastAdamIsAdamW) {
+				auto st = std::make_unique<torch::optim::AdamWParamState>();
+				st->step(0);
+				st->exp_avg(torch::zeros_like(p, torch::MemoryFormat::Preserve));
+				st->exp_avg_sq(torch::zeros_like(p, torch::MemoryFormat::Preserve));
+				expAvg = st->exp_avg();
+				expAvgSq = st->exp_avg_sq();
+				it = stateMap.emplace(key, std::move(st)).first;
+			} else {
+				auto st = std::make_unique<torch::optim::AdamParamState>();
+				st->step(0);
+				st->exp_avg(torch::zeros_like(p, torch::MemoryFormat::Preserve));
+				st->exp_avg_sq(torch::zeros_like(p, torch::MemoryFormat::Preserve));
+				expAvg = st->exp_avg();
+				expAvgSq = st->exp_avg_sq();
+				it = stateMap.emplace(key, std::move(st)).first;
+			}
+		} else {
+			if (fastAdamIsAdamW) {
+				auto* st = dynamic_cast<torch::optim::AdamWParamState*>(it->second.get());
+				if (!st) { fastAdamSupported = false; return; }
+				stepVal = st->step();
+				if (!st->exp_avg().defined()) st->exp_avg(torch::zeros_like(p, torch::MemoryFormat::Preserve));
+				if (!st->exp_avg_sq().defined()) st->exp_avg_sq(torch::zeros_like(p, torch::MemoryFormat::Preserve));
+				expAvg = st->exp_avg();
+				expAvgSq = st->exp_avg_sq();
+			} else {
+				auto* st = dynamic_cast<torch::optim::AdamParamState*>(it->second.get());
+				if (!st) { fastAdamSupported = false; return; }
+				stepVal = st->step();
+				if (!st->exp_avg().defined()) st->exp_avg(torch::zeros_like(p, torch::MemoryFormat::Preserve));
+				if (!st->exp_avg_sq().defined()) st->exp_avg_sq(torch::zeros_like(p, torch::MemoryFormat::Preserve));
+				expAvg = st->exp_avg();
+				expAvgSq = st->exp_avg_sq();
+			}
+		}
+
+		FastAdamEntry entry;
+		entry.param = p;
+		entry.statePtr = it->second.get();
+		entry.numel = p.numel();
+		if (p.is_cpu()) {
+			entry.mPtr = expAvg.data_ptr<float>();
+			entry.vPtr = expAvgSq.data_ptr<float>();
+		}
+		fastAdamEntries.push_back(entry);
+
+		fastParams.push_back(p);
+		fastGrads.push_back(p.grad());
+		fastExpAvgs.push_back(expAvg);
+		fastExpAvgSqs.push_back(expAvgSq);
+		if (p.is_cuda())
+			fastStateSteps.push_back(torch::full({}, (float)stepVal, p.options().dtype(torch::kFloat32)));
+	}
+
+	if (!fastParams.empty() && fastParams[0].is_cuda())
+		fastLrTensor = torch::full({}, currentLR, fastParams[0].options().dtype(torch::kFloat32));
+
+	fastAdamBuilt = true;
+}
+
+void GGL::Model::SyncCudaStepCountsToOptim() {
+	if (!cudaOptimDirty || !fastAdamBuilt)
+		return;
+	for (size_t i = 0; i < fastAdamEntries.size() && i < fastStateSteps.size(); i++) {
+		int64_t stepVal = (int64_t)std::llround(fastStateSteps[i].item<float>());
+		if (fastAdamIsAdamW)
+			static_cast<torch::optim::AdamWParamState*>(fastAdamEntries[i].statePtr)->step(stepVal);
+		else
+			static_cast<torch::optim::AdamParamState*>(fastAdamEntries[i].statePtr)->step(stepVal);
+	}
+	cudaOptimDirty = false;
+}
+
+torch::Tensor GGL::Model::Forward(torch::Tensor input, bool /*halfPrec*/) {
+	if (input.scalar_type() != torch::kFloat32)
+		input = input.to(torch::kFloat32);
+	return seq->forward(input);
+}
+
+std::vector<std::vector<int64_t>> GetSeqShapes(torch::nn::Sequential& seq) {
+	std::vector<std::vector<int64_t>> result = {};
+	for (int i = 0; i < (int)seq->size(); i++)
 		for (auto param : seq[i]->parameters())
-			result.push_back(param.numel());
-
+			result.push_back(param.sizes().vec());
 	return result;
 }
 
 void GGL::Model::SetOptimLR(float newLR) {
+	currentLR = newLR;
 	SetOptimizerLR(optim, config.optimType, newLR);
+	if (fastLrTensor.defined())
+		fastLrTensor.fill_(newLR);
+}
+
+void GGL::Model::ZeroGrads(bool setToNone) {
+	if (!setToNone && fastAdamBuilt && !fastGrads.empty()) {
+		if (device.is_cpu()) {
+			for (const auto& g : fastGrads) {
+				if (!g.defined()) {
+					optim->zero_grad(false);
+					return;
+				}
+				std::memset(g.data_ptr<float>(), 0, (size_t)g.numel() * sizeof(float));
+			}
+			return;
+		}
+#ifdef RG_CUDA_SUPPORT
+		at::_foreach_zero_(fastGrads);
+		return;
+#endif
+	}
+	optim->zero_grad(setToNone);
 }
 
 void GGL::Model::StepOptim() {
+	if (fastAdamSupported) {
+		EnsureFastAdamCache();
+		if (fastAdamBuilt) {
+			if (device.is_cpu()) {
+				for (size_t i = 0; i < fastAdamEntries.size(); i++) {
+					FastAdamEntry& e = fastAdamEntries[i];
+					const torch::Tensor& g = e.param.grad();
+					if (!g.defined())
+						continue;
+					int64_t stepVal = 0;
+					if (fastAdamIsAdamW) {
+						auto* st = static_cast<torch::optim::AdamWParamState*>(e.statePtr);
+						stepVal = st->step() + 1;
+						st->step(stepVal);
+					} else {
+						auto* st = static_cast<torch::optim::AdamParamState*>(e.statePtr);
+						stepVal = st->step() + 1;
+						st->step(stepVal);
+					}
+					CPUKernels::FusedAdamStepCPU(
+						e.param.data_ptr<float>(),
+						g.const_data_ptr<float>(),
+						e.mPtr,
+						e.vPtr,
+						e.numel,
+						currentLR,
+						fastBeta1,
+						fastBeta2,
+						fastEps,
+						fastWeightDecay,
+						fastAdamIsAdamW,
+						(double)stepVal
+					);
+				}
+				cpuWeightVersion++;
+				return;
+			}
+#ifdef RG_CUDA_SUPPORT
+			if (!fastParams.empty()) {
+				RG_NO_GRAD;
+				fastGrads.clear();
+				for (const auto& p : fastParams)
+					fastGrads.push_back(p.grad());
+				at::_foreach_add_(fastStateSteps, 1);
+				if (fastAdamIsAdamW) {
+					at::_fused_adamw_(fastParams, fastGrads, fastExpAvgs, fastExpAvgSqs, {}, fastStateSteps, fastLrTensor,
+						fastBeta1, fastBeta2, fastWeightDecay, fastEps, false, false);
+				} else {
+					at::_fused_adam_(fastParams, fastGrads, fastExpAvgs, fastExpAvgSqs, {}, fastStateSteps, fastLrTensor,
+						fastBeta1, fastBeta2, fastWeightDecay, fastEps, false, false);
+				}
+				cudaOptimDirty = true;
+				return;
+			}
+#endif
+		}
+	}
 	optim->step();
-	optim->zero_grad();
-	_seqHalfOutdated = true;
+	cpuWeightVersion++;
 }
 
 void GGL::Model::Save(std::filesystem::path folder, bool saveOptim) {
 	std::filesystem::path path = GetSavePath(folder);
-	auto streamOut = std::ofstream(path, std::ios::binary);
-	torch::save(seq, streamOut);
+	std::filesystem::path tmpPath = path;
+	tmpPath += ".tmp";
+	{
+		auto streamOut = std::ofstream(tmpPath, std::ios::binary | std::ios::trunc);
+		if (!streamOut.good())
+			RG_ERR_CLOSE("Failed to open temporary save file: " << tmpPath);
+		torch::save(seq, streamOut);
+		streamOut.flush();
+		if (!streamOut.good())
+			RG_ERR_CLOSE("Failed to write model checkpoint: " << tmpPath);
+	}
+	std::filesystem::rename(tmpPath, path);
 
 	if (saveOptim) {
+		SyncCudaStepCountsToOptim();
+		std::filesystem::path optimPath = GetOptimSavePath(folder);
+		std::filesystem::path tmpOptimPath = optimPath;
+		tmpOptimPath += ".tmp";
 		torch::serialize::OutputArchive optimArchive;
 		optim->save(optimArchive);
-		optimArchive.save_to(GetOptimSavePath(folder).string());
+		optimArchive.save_to(tmpOptimPath.string());
+		std::filesystem::rename(tmpOptimPath, optimPath);
 	}
 }
 
@@ -116,48 +501,85 @@ void GGL::Model::Load(std::filesystem::path folder, bool allowNotExist, bool loa
 	if (!streamIn.good())
 		RG_ERR_CLOSE("Failed to load from " << path << ", file does not exist or can't be accessed");
 
-	auto sizesBefore = GetSeqSizes(seq);
+	auto shapesBefore = GetSeqShapes(seq);
 
 	try {
 		torch::load(this->seq, streamIn, device);
+		this->seq->to(device, torch::kFloat32);
 	} catch (std::exception& e) {
 		RG_ERR_CLOSE(
-			"Failed to load model \"" << modelName << ", checkpoint may be corrupt or of different model arch.\n" <<
+			"Failed to load model \"" << modelName << "\", checkpoint may be corrupt or of different model arch.\n" <<
 			"Exception: " << e.what()
 		);
 	}
 
-	// Torch will happily load in a model of a totally different size, then we will crash when we try to use it
-	// So we need to manually check if it is the same size
-	auto sizesAfter = GetSeqSizes(seq);
-	if (!std::equal(sizesBefore.begin(), sizesBefore.end(), sizesAfter.begin(), sizesAfter.end())) {
-		std::stringstream stream;
-		stream << "Saved model has different size than current model, cannot load model from " << path << ":\n";
+	for (const auto& param : this->parameters())
+		RG_ASSERT(param.scalar_type() == torch::kFloat32);
 
+	fastAdamBuilt = false;
+	cudaOptimDirty = false;
+	cpuTrainMLP.layers.clear();
+	cpuTrainMLP.valid = false;
+	cpuWeightVersion++;
+
+	auto shapesAfter = GetSeqShapes(seq);
+	if (shapesBefore != shapesAfter) {
+		std::stringstream stream;
+		stream << "Saved model has different shape than current model, cannot load model from " << path << ":\n";
 		for (int i = 0; i < 2; i++) {
 			stream << " > " << (i ? "Saved model:   [ " : "Current model: [ ");
-			for (uint64_t size : (i ? sizesAfter : sizesBefore))
-				stream << size << ' ';
-
-			stream << " ]";
+			for (const auto& dims : (i ? shapesAfter : shapesBefore)) {
+				stream << "(";
+				for (size_t d = 0; d < dims.size(); d++)
+					stream << (d ? "," : "") << dims[d];
+				stream << ") ";
+			}
+			stream << "]";
 			if (i == 0)
 				stream << ",\n";
 		}
-
 		RG_ERR_CLOSE(stream.str());
 	}
 
-	/////////////////////////////
-
 	if (loadOptim) {
 		std::filesystem::path optimPath = GetOptimSavePath(folder);
-
 		if (std::filesystem::exists(optimPath)) {
 			std::ifstream testStream = std::ifstream(optimPath, std::istream::ate | std::ios::binary);
 			if (testStream.tellg() > 0) {
 				torch::serialize::InputArchive optimArchive;
 				optimArchive.load_from(optimPath.string(), device);
 				optim->load(optimArchive);
+
+				for (auto& kv : optim->state()) {
+					if (auto* adamState = dynamic_cast<torch::optim::AdamParamState*>(kv.second.get())) {
+						if (adamState->exp_avg().defined())
+							adamState->exp_avg(adamState->exp_avg().to(device, torch::kFloat32));
+						if (adamState->exp_avg_sq().defined())
+							adamState->exp_avg_sq(adamState->exp_avg_sq().to(device, torch::kFloat32));
+						if (adamState->max_exp_avg_sq().defined())
+							adamState->max_exp_avg_sq(adamState->max_exp_avg_sq().to(device, torch::kFloat32));
+					} else if (auto* adamwState = dynamic_cast<torch::optim::AdamWParamState*>(kv.second.get())) {
+						if (adamwState->exp_avg().defined())
+							adamwState->exp_avg(adamwState->exp_avg().to(device, torch::kFloat32));
+						if (adamwState->exp_avg_sq().defined())
+							adamwState->exp_avg_sq(adamwState->exp_avg_sq().to(device, torch::kFloat32));
+						if (adamwState->max_exp_avg_sq().defined())
+							adamwState->max_exp_avg_sq(adamwState->max_exp_avg_sq().to(device, torch::kFloat32));
+					} else if (auto* adagradState = dynamic_cast<torch::optim::AdagradParamState*>(kv.second.get())) {
+						if (adagradState->sum().defined())
+							adagradState->sum(adagradState->sum().to(device, torch::kFloat32));
+					} else if (auto* rmsState = dynamic_cast<torch::optim::RMSpropParamState*>(kv.second.get())) {
+						if (rmsState->square_avg().defined())
+							rmsState->square_avg(rmsState->square_avg().to(device, torch::kFloat32));
+						if (rmsState->momentum_buffer().defined())
+							rmsState->momentum_buffer(rmsState->momentum_buffer().to(device, torch::kFloat32));
+						if (rmsState->grad_avg().defined())
+							rmsState->grad_avg(rmsState->grad_avg().to(device, torch::kFloat32));
+					} else if (auto* sgdState = dynamic_cast<torch::optim::SGDParamState*>(kv.second.get())) {
+						if (sgdState->momentum_buffer().defined())
+							sgdState->momentum_buffer(sgdState->momentum_buffer().to(device, torch::kFloat32));
+					}
+				}
 			} else {
 				RG_LOG("WARNING: Saved optimizer at " << optimPath << " is empty, optimizer will be reset");
 			}
@@ -169,4 +591,9 @@ void GGL::Model::Load(std::filesystem::path folder, bool allowNotExist, bool loa
 
 torch::Tensor GGL::Model::CopyParams() const {
 	return torch::nn::utils::parameters_to_vector(parameters()).cpu();
+}
+
+torch::Tensor GGL::Model::CopyParamsDevice() const {
+	RG_NO_GRAD;
+	return torch::nn::utils::parameters_to_vector(parameters()).detach();
 }

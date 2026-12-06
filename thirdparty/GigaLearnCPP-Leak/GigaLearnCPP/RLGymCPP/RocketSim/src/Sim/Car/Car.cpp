@@ -31,6 +31,17 @@ void Car::SetState(const CarState& state) {
 
 	_velocityImpulseCache = { 0, 0, 0 };
 
+	for (int i = 0; i < _bulletVehicle.getNumWheels(); i++) {
+		auto& w = _bulletVehicle.getWheelInfo(i);
+		w.m_engineForce = 0;
+		w.m_brake = 0;
+		w.m_steering = 0;
+		w.m_latFriction = 0;
+		w.m_longFriction = 0;
+		w.m_impulse = { 0, 0, 0 };
+		w.m_raycastInfo.m_isInContact = false;
+	}
+
 	_internalState = state;
 	_internalState.updateCounter = 0;
 }
@@ -88,8 +99,6 @@ void Car::_PreTickUpdate(GameMode gameMode, float tickTime, const MutatorConfig&
 
 	// Do first part of the btVehicleRL update (update wheel transforms, do traces, calculate friction impulses) 
 	_bulletVehicle.updateVehicleFirst(tickTime, grid);
-
-	btMatrix3x3 basis = _rigidBody.getWorldTransform().m_basis;
 
 	bool jumpPressed = controls.jump && !_internalState.lastControls.jump;
 
@@ -204,6 +213,7 @@ void Car::_BulletSetup(GameMode gameMode, btDynamicsWorld* bulletWorld, const Mu
 
 	btVector3 localInertia(0, 0, 0);
 	_childHitboxShape.calculateLocalInertia(RLConst::CAR_MASS_BT, localInertia);
+	_localInertia = localInertia;
 
 	btRigidBody::btRigidBodyConstructionInfo rbInfo
 		= btRigidBody::btRigidBodyConstructionInfo(RLConst::CAR_MASS_BT, NULL, &_compoundShape, localInertia);
@@ -407,13 +417,15 @@ void Car::_UpdateWheels(float tickTime, const MutatorConfig& mutatorConfig, int 
 	}
 
 	{ // Update friction
+		const btVector3& vel = _rigidBody.m_linearVelocity;
+		const btVector3& angularVel = _rigidBody.m_angularVelocity;
+		const btVector3& carOrigin = _rigidBody.getWorldTransform().m_origin;
+		const bool isContactSticky = realThrottle != 0;
+		const float handbrakeAmount = _internalState.handbrakeVal;
+
 		for (int i = 0; i < 4; i++) {
 			auto& wheel = _bulletVehicle.m_wheelInfo[i];
 			if (wheel.m_raycastInfo.m_groundObject) {
-
-				btVector3
-					vel = _rigidBody.m_linearVelocity,
-					angularVel = _rigidBody.m_angularVelocity;
 
 				btVector3
 					latDir = wheel.m_worldTransform.getBasis().getColumn(1),
@@ -421,7 +433,7 @@ void Car::_UpdateWheels(float tickTime, const MutatorConfig& mutatorConfig, int 
 
 				float frictionCurveInput = 0;
 
-				btVector3 wheelDelta = wheel.m_raycastInfo.m_hardPointWS - _rigidBody.getWorldTransform().m_origin;
+				btVector3 wheelDelta = wheel.m_raycastInfo.m_hardPointWS - carOrigin;
 
 				auto crossVec = (angularVel.cross(wheelDelta) + vel) * BT_TO_UU;
 
@@ -432,18 +444,14 @@ void Car::_UpdateWheels(float tickTime, const MutatorConfig& mutatorConfig, int 
 					frictionCurveInput = baseFriction / (abs(crossVec.dot(longDir)) + baseFriction);
 
 				float latFriction = LAT_FRICTION_CURVE.GetOutput(frictionCurveInput);
-				float longFriction = LONG_FRICTION_CURVE.GetOutput(frictionCurveInput);
+				float longFriction = 1.0f;
 
-				if (_internalState.handbrakeVal) {
-					float handbrakeAmount = _internalState.handbrakeVal;
+				if (handbrakeAmount) {
+					longFriction = LONG_FRICTION_CURVE.GetOutput(frictionCurveInput);
 
 					latFriction *= (HANDBRAKE_LAT_FRICTION_FACTOR_CURVE.GetOutput(frictionCurveInput) - 1) * handbrakeAmount + 1;
 					longFriction *= (HANDBRAKE_LONG_FRICTION_FACTOR_CURVE.GetOutput(frictionCurveInput) - 1) * handbrakeAmount + 1;
-				} else {
-					longFriction = 1; // If we aren't powersliding, it's not scaled down
 				}
-
-				bool isContactSticky = realThrottle != 0;
 
 				if (isContactSticky) {
 					// Keep current friction values
@@ -587,7 +595,7 @@ void Car::_UpdateAirTorque(float tickTime, const MutatorConfig& mutatorConfig, b
 			relDodgeTorque.y() *= pitchScale;
 
 			btVector3 dodgeTorque = relDodgeTorque * btVector3(FLIP_TORQUE_X, FLIP_TORQUE_Y, 0);
-			_rigidBody.applyTorque(_rigidBody.m_invInertiaTensorWorld.inverse() * _rigidBody.getWorldTransform().m_basis * dodgeTorque);
+			_rigidBody.applyTorque(_rigidBody.getWorldTransform().m_basis * (_localInertia * dodgeTorque));
 		} else {
 			// Stall, allow air control
 			doAirControl = true;
@@ -633,7 +641,8 @@ void Car::_UpdateAirTorque(float tickTime, const MutatorConfig& mutatorConfig, b
 			(dirYaw_up * dampYaw) +
 			(dirPitch_right * dampPitch) +
 			(dirRoll_forward * dampRoll);
-		_rigidBody.applyTorque(_rigidBody.m_invInertiaTensorWorld.inverse() * (torque - damping) * CAR_TORQUE_SCALE);
+		const btMatrix3x3& carBasis = _rigidBody.getWorldTransform().m_basis;
+		_rigidBody.applyTorque(carBasis * (_localInertia * (((torque - damping) * CAR_TORQUE_SCALE) * carBasis)));
 	}
 
 	if (controls.throttle != 0)
@@ -829,7 +838,8 @@ void Car::_UpdateAutoRoll(float tickTime, const MutatorConfig& mutatorConfig, in
 	Vec torqueForward = torqueDirForward * forwardTorqueFactor;
 
 	_rigidBody.applyCentralForce(groundDownDir * RLConst::CAR_AUTOROLL_FORCE * UU_TO_BT * CAR_MASS_BT);
-	_rigidBody.applyTorque(_rigidBody.m_invInertiaTensorWorld.inverse() * (torqueForward + torqueRight) * RLConst::CAR_AUTOROLL_TORQUE);
+	const btMatrix3x3& carBasis = _rigidBody.getWorldTransform().m_basis;
+	_rigidBody.applyTorque(carBasis * (_localInertia * (((btVector3)(torqueForward + torqueRight) * RLConst::CAR_AUTOROLL_TORQUE) * carBasis)));
 }
 
 RS_NS_END

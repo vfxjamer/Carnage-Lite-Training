@@ -156,6 +156,7 @@ public:
 	btRigidBody _rigidBody;
 	btCompoundShape _compoundShape;
 	btBoxShape _childHitboxShape;
+	btVector3 _localInertia = btVector3(0, 0, 0);
 
 	// NOTE: Not all values are updated because they are unneeded for internal simulation
 	// Those values are only updated when GetState() is called

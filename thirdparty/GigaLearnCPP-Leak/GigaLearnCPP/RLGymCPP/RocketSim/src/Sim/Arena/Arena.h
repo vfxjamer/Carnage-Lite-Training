@@ -33,6 +33,7 @@ public:
 
 	uint32_t _lastCarID = 0;
 	std::unordered_set<Car*> _cars;
+	std::vector<Car*> _carsVec;
 	bool ownsCars = true; // If true, deleting this arena instance deletes all cars
 
 	std::unordered_map<uint32_t, Car*> _carIDMap;
@@ -76,6 +77,8 @@ public:
 	// Returns false if the car was not found in the cars list
 	// NOTE: If the car was removed, the car will be freed and the pointer will be made invalid
 	bool RemoveCar(Car* car) {
+		if (!car)
+			return false;
 		return RemoveCar(car->id);
 	}
 

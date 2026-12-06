@@ -239,9 +239,8 @@ void btDiscreteDynamicsWorld::saveKinematicState(btScalar timeStep)
 	// ROCKETSIM CHANGE: Don't check if kinematic, just use m_nonStaticRigidBodies
 	for (int i = 0; i < m_nonStaticRigidBodies.size(); i++)
 	{
-		btCollisionObject* colObj = m_collisionObjects[i];
-		btRigidBody* body = btRigidBody::upcast(colObj);
-		if (body && body->getActivationState() != ISLAND_SLEEPING)
+		btRigidBody* body = m_nonStaticRigidBodies[i];
+		if (body && body->getActivationState() != ISLAND_SLEEPING && body->isKinematicObject())
 		{
 			//to calculate velocities next frame
 			body->saveKinematicState(timeStep);
@@ -622,20 +621,23 @@ void btDiscreteDynamicsWorld::solveConstraints(btContactSolverInfo& solverInfo)
 {
 	BT_PROFILE("solveConstraints");
 
-	m_sortedConstraints.resize(m_constraints.size());
-	int i;
-	for (i = 0; i < getNumConstraints(); i++)
+	btTypedConstraint** constraintsPtr = 0;
+	int numSortedConstraints = 0;
+	if (m_constraints.size() > 0)
 	{
-		m_sortedConstraints[i] = m_constraints[i];
+		m_sortedConstraints.resize(m_constraints.size());
+		for (int i = 0; i < getNumConstraints(); i++)
+		{
+			m_sortedConstraints[i] = m_constraints[i];
+		}
+
+		m_sortedConstraints.quickSort(btSortConstraintOnIslandPredicate());
+
+		constraintsPtr = &m_sortedConstraints[0];
+		numSortedConstraints = m_sortedConstraints.size();
 	}
 
-	//	btAssert(0);
-
-	m_sortedConstraints.quickSort(btSortConstraintOnIslandPredicate());
-
-	btTypedConstraint** constraintsPtr = getNumConstraints() ? &m_sortedConstraints[0] : 0;
-
-	m_solverIslandCallback->setup(&solverInfo, constraintsPtr, m_sortedConstraints.size());
+	m_solverIslandCallback->setup(&solverInfo, constraintsPtr, numSortedConstraints);
 	/// solve all the constraints for this island
 	m_islandManager->buildAndProcessIslands(getCollisionWorld()->getDispatcher(), getCollisionWorld(), m_solverIslandCallback);
 
@@ -787,18 +789,28 @@ int gNumClampedCcdMotions = 0;
 void btDiscreteDynamicsWorld::createPredictiveContactsInternal(btRigidBody** bodies, int numBodies, btScalar timeStep)
 {
 	btTransform predictedTrans;
+	const bool useCcd = getDispatchInfo().m_useContinuous != 0;
+	if (!useCcd)
+	{
+		for (int i = 0; i < numBodies; i++)
+		{
+			bodies[i]->setHitFraction(1.f);
+		}
+		return;
+	}
+
 	for (int i = 0; i < numBodies; i++)
 	{
 		btRigidBody* body = bodies[i];
 		body->setHitFraction(1.f);
 
-		if (body->isActive() && (!body->isStaticOrKinematicObject()))
+		if (body->isActive() && (!body->isStaticOrKinematicObject()) && body->getCcdSquareMotionThreshold())
 		{
 			body->predictIntegratedTransform(timeStep, predictedTrans);
 
 			btScalar squareMotion = (predictedTrans.getOrigin() - body->getWorldTransform().getOrigin()).length2();
 
-			if (getDispatchInfo().m_useContinuous && body->getCcdSquareMotionThreshold() && body->getCcdSquareMotionThreshold() < squareMotion)
+			if (body->getCcdSquareMotionThreshold() < squareMotion)
 			{
 				BT_PROFILE("predictive convexSweepTest");
 				if (body->getCollisionShape()->isConvex())
@@ -879,8 +891,9 @@ void btDiscreteDynamicsWorld::releasePredictiveContacts()
 void btDiscreteDynamicsWorld::createPredictiveContacts(btScalar timeStep)
 {
 	BT_PROFILE("createPredictiveContacts");
-	releasePredictiveContacts();
-	if (m_nonStaticRigidBodies.size() > 0)
+	if (m_predictiveManifolds.size() > 0)
+		releasePredictiveContacts();
+	if (getDispatchInfo().m_useContinuous && m_nonStaticRigidBodies.size() > 0)
 	{
 		createPredictiveContactsInternal(&m_nonStaticRigidBodies[0], m_nonStaticRigidBodies.size(), timeStep);
 	}
@@ -889,6 +902,7 @@ void btDiscreteDynamicsWorld::createPredictiveContacts(btScalar timeStep)
 void btDiscreteDynamicsWorld::integrateTransformsInternal(btRigidBody** bodies, int numBodies, btScalar timeStep)
 {
 	btTransform predictedTrans;
+	const bool useCcd = getDispatchInfo().m_useContinuous != 0;
 	for (int i = 0; i < numBodies; i++)
 	{
 		btRigidBody* body = bodies[i];
@@ -898,9 +912,8 @@ void btDiscreteDynamicsWorld::integrateTransformsInternal(btRigidBody** bodies, 
 		{
 			body->predictIntegratedTransform(timeStep, predictedTrans);
 
-			btScalar squareMotion = (predictedTrans.getOrigin() - body->getWorldTransform().getOrigin()).length2();
-
-			if (getDispatchInfo().m_useContinuous && body->getCcdSquareMotionThreshold() && body->getCcdSquareMotionThreshold() < squareMotion)
+			if (useCcd && body->getCcdSquareMotionThreshold() &&
+				body->getCcdSquareMotionThreshold() < (predictedTrans.getOrigin() - body->getWorldTransform().getOrigin()).length2())
 			{
 				BT_PROFILE("CCD motion clamping");
 				if (body->getCollisionShape()->isConvex())
@@ -1032,7 +1045,7 @@ void btDiscreteDynamicsWorld::predictUnconstraintMotion(btScalar timeStep)
 	for (int i = 0; i < m_nonStaticRigidBodies.size(); i++)
 	{
 		btRigidBody* body = m_nonStaticRigidBodies[i];
-		if (!body->isStaticOrKinematicObject())
+		if (body->isActive() && !body->isStaticOrKinematicObject())
 		{
 			//don't integrate/update velocities here, it happens in the constraint solver
 

@@ -1169,6 +1169,9 @@ void btSequentialImpulseConstraintSolver::convertContactSpecial(btCollisionObjec
 	// Calculate average distance and normal
 	float distance = obj.m_specialResolveInfo.m_totalDist / obj.m_specialResolveInfo.m_numSpecialCollisions;
 	btVector3 normal = obj.m_specialResolveInfo.m_totalNormal / obj.m_specialResolveInfo.m_numSpecialCollisions;
+	normal.safeNormalize();
+	if (normal.fuzzyZero())
+		return;
 
 	// Create a temporary manifold for this collision
 	btManifoldPoint specialTempManifold = {};
@@ -1205,6 +1208,7 @@ void btSequentialImpulseConstraintSolver::convertContactSpecial(btCollisionObjec
 
 	float relaxation = 0, rollingFriction = 0;
 	setupContactConstraint(solverConstraint, solverBodyIdA, solverBodyIdB, specialTempManifold, infoGlobal, relaxation, rel_pos1, rel_pos2);
+	solverConstraint.m_frictionIndex = m_tmpSolverContactFrictionConstraintPool.size();
 	convertContactInner(infoGlobal, specialTempManifold, solverConstraint,
 		&obj, NULL, &solverBodyA, &solverBodyB, solverBodyIdA, solverBodyIdB,
 		rel_pos1, rel_pos2, frictionIndex, relaxation, rollingFriction);
@@ -1571,25 +1575,25 @@ btScalar btSequentialImpulseConstraintSolver::solveGroupCacheFriendlySetup(btCol
 	int numConstraintPool = m_tmpSolverContactConstraintPool.size();
 	int numFrictionPool = m_tmpSolverContactFrictionConstraintPool.size();
 
-	///@todo: use stack allocator for such temporarily memory, same for solver bodies/constraints
-	m_orderNonContactConstraintPool.resizeNoInitialize(numNonContactPool);
-	if ((infoGlobal.m_solverMode & SOLVER_USE_2_FRICTION_DIRECTIONS))
-		m_orderTmpConstraintPool.resizeNoInitialize(numConstraintPool * 2);
-	else
-		m_orderTmpConstraintPool.resizeNoInitialize(numConstraintPool);
-
-	m_orderFrictionConstraintPool.resizeNoInitialize(numFrictionPool);
+	if (infoGlobal.m_solverMode & SOLVER_RANDMIZE_ORDER)
 	{
-		int i;
-		for (i = 0; i < numNonContactPool; i++)
+		///@todo: use stack allocator for such temporarily memory, same for solver bodies/constraints
+		m_orderNonContactConstraintPool.resizeNoInitialize(numNonContactPool);
+		if ((infoGlobal.m_solverMode & SOLVER_USE_2_FRICTION_DIRECTIONS))
+			m_orderTmpConstraintPool.resizeNoInitialize(numConstraintPool * 2);
+		else
+			m_orderTmpConstraintPool.resizeNoInitialize(numConstraintPool);
+
+		m_orderFrictionConstraintPool.resizeNoInitialize(numFrictionPool);
+		for (int i = 0; i < numNonContactPool; i++)
 		{
 			m_orderNonContactConstraintPool[i] = i;
 		}
-		for (i = 0; i < numConstraintPool; i++)
+		for (int i = 0; i < numConstraintPool; i++)
 		{
 			m_orderTmpConstraintPool[i] = i;
 		}
-		for (i = 0; i < numFrictionPool; i++)
+		for (int i = 0; i < numFrictionPool; i++)
 		{
 			m_orderFrictionConstraintPool[i] = i;
 		}
@@ -1606,8 +1610,9 @@ btScalar btSequentialImpulseConstraintSolver::solveSingleIteration(int iteration
 	int numNonContactPool = m_tmpSolverNonContactConstraintPool.size();
 	int numConstraintPool = m_tmpSolverContactConstraintPool.size();
 	int numFrictionPool = m_tmpSolverContactFrictionConstraintPool.size();
+	const bool randomizeOrder = (infoGlobal.m_solverMode & SOLVER_RANDMIZE_ORDER) != 0;
 
-	if (infoGlobal.m_solverMode & SOLVER_RANDMIZE_ORDER)
+	if (randomizeOrder)
 	{
 		if (1)  // uncomment this for a bit less random ((iteration & 7) == 0)
 		{
@@ -1642,9 +1647,10 @@ btScalar btSequentialImpulseConstraintSolver::solveSingleIteration(int iteration
 	}
 
 	///solve all joint constraints
-	for (int j = 0; j < m_tmpSolverNonContactConstraintPool.size(); j++)
+	for (int j = 0; j < numNonContactPool; j++)
 	{
-		btSolverConstraint& constraint = m_tmpSolverNonContactConstraintPool[m_orderNonContactConstraintPool[j]];
+		const int idx = randomizeOrder ? m_orderNonContactConstraintPool[j] : j;
+		btSolverConstraint& constraint = m_tmpSolverNonContactConstraintPool[idx];
 		if (iteration < constraint.m_overrideNumSolverIterations)
 		{
 			btScalar residual = resolveSingleConstraintRowGeneric(m_tmpSolverBodyPool[constraint.m_solverBodyIdA], m_tmpSolverBodyPool[constraint.m_solverBodyIdB], constraint);
@@ -1667,88 +1673,76 @@ btScalar btSequentialImpulseConstraintSolver::solveSingleIteration(int iteration
 		}
 
 		///solve all contact constraints
-		if (infoGlobal.m_solverMode & SOLVER_INTERLEAVE_CONTACT_AND_FRICTION_CONSTRAINTS)
+		if (numConstraintPool > 0)
 		{
-			int numPoolConstraints = m_tmpSolverContactConstraintPool.size();
-			int multiplier = (infoGlobal.m_solverMode & SOLVER_USE_2_FRICTION_DIRECTIONS) ? 2 : 1;
-
-			for (int c = 0; c < numPoolConstraints; c++)
+			if (infoGlobal.m_solverMode & SOLVER_INTERLEAVE_CONTACT_AND_FRICTION_CONSTRAINTS)
 			{
-				btScalar totalImpulse = 0;
+				const bool twoFriction = (infoGlobal.m_solverMode & SOLVER_USE_2_FRICTION_DIRECTIONS) != 0;
+				const int multiplier = twoFriction ? 2 : 1;
 
+				for (int c = 0; c < numConstraintPool; c++)
 				{
-					const btSolverConstraint& solveManifold = m_tmpSolverContactConstraintPool[m_orderTmpConstraintPool[c]];
-					if (!solveManifold.m_isSpecial) // ROCKETSIM CHANGE: Only resolve non-special manifolds
+					const int idxC = randomizeOrder ? m_orderTmpConstraintPool[c] : c;
+					const btSolverConstraint& solveManifold = m_tmpSolverContactConstraintPool[idxC];
+					if (solveManifold.m_isSpecial) // ROCKETSIM CHANGE: Only resolve non-special manifolds
 						continue;
 
 					btScalar residual = resolveSingleConstraintRowLowerLimit(m_tmpSolverBodyPool[solveManifold.m_solverBodyIdA], m_tmpSolverBodyPool[solveManifold.m_solverBodyIdB], solveManifold);
 					leastSquaresResidual = btMax(leastSquaresResidual, residual * residual);
 
-					totalImpulse = solveManifold.m_appliedImpulse;
-				}
-				bool applyFriction = true;
-				if (applyFriction)
-				{
+					btScalar totalImpulse = solveManifold.m_appliedImpulse;
+					if (totalImpulse > btScalar(0))
 					{
-						btSolverConstraint& solveManifold = m_tmpSolverContactFrictionConstraintPool[m_orderFrictionConstraintPool[c * multiplier]];
-
-						if (totalImpulse > btScalar(0))
 						{
-							solveManifold.m_lowerLimit = -(solveManifold.m_friction * totalImpulse);
-							solveManifold.m_upperLimit = solveManifold.m_friction * totalImpulse;
+							const int idxF0 = randomizeOrder ? m_orderFrictionConstraintPool[c * multiplier] : (c * multiplier);
+							btSolverConstraint& fricManifold = m_tmpSolverContactFrictionConstraintPool[idxF0];
+							fricManifold.m_lowerLimit = -(fricManifold.m_friction * totalImpulse);
+							fricManifold.m_upperLimit = fricManifold.m_friction * totalImpulse;
 
-							btScalar residual = resolveSingleConstraintRowGeneric(m_tmpSolverBodyPool[solveManifold.m_solverBodyIdA], m_tmpSolverBodyPool[solveManifold.m_solverBodyIdB], solveManifold);
-							leastSquaresResidual = btMax(leastSquaresResidual, residual * residual);
+							btScalar r0 = resolveSingleConstraintRowGeneric(m_tmpSolverBodyPool[fricManifold.m_solverBodyIdA], m_tmpSolverBodyPool[fricManifold.m_solverBodyIdB], fricManifold);
+							leastSquaresResidual = btMax(leastSquaresResidual, r0 * r0);
 						}
-					}
 
-					if (infoGlobal.m_solverMode & SOLVER_USE_2_FRICTION_DIRECTIONS)
-					{
-						btSolverConstraint& solveManifold = m_tmpSolverContactFrictionConstraintPool[m_orderFrictionConstraintPool[c * multiplier + 1]];
-
-						if (totalImpulse > btScalar(0))
+						if (twoFriction)
 						{
-							solveManifold.m_lowerLimit = -(solveManifold.m_friction * totalImpulse);
-							solveManifold.m_upperLimit = solveManifold.m_friction * totalImpulse;
+							const int idxF1 = randomizeOrder ? m_orderFrictionConstraintPool[c * multiplier + 1] : (c * multiplier + 1);
+							btSolverConstraint& fricManifold = m_tmpSolverContactFrictionConstraintPool[idxF1];
+							fricManifold.m_lowerLimit = -(fricManifold.m_friction * totalImpulse);
+							fricManifold.m_upperLimit = fricManifold.m_friction * totalImpulse;
 
-							btScalar residual = resolveSingleConstraintRowGeneric(m_tmpSolverBodyPool[solveManifold.m_solverBodyIdA], m_tmpSolverBodyPool[solveManifold.m_solverBodyIdB], solveManifold);
-							leastSquaresResidual = btMax(leastSquaresResidual, residual * residual);
+							btScalar r1 = resolveSingleConstraintRowGeneric(m_tmpSolverBodyPool[fricManifold.m_solverBodyIdA], m_tmpSolverBodyPool[fricManifold.m_solverBodyIdB], fricManifold);
+							leastSquaresResidual = btMax(leastSquaresResidual, r1 * r1);
 						}
 					}
 				}
 			}
-		}
-		else  //SOLVER_INTERLEAVE_CONTACT_AND_FRICTION_CONSTRAINTS
-		{
-			//solve the friction constraints after all contact constraints, don't interleave them
-			int numPoolConstraints = m_tmpSolverContactConstraintPool.size();
-			int j;
-
-			for (j = 0; j < numPoolConstraints; j++)
+			else  //SOLVER_INTERLEAVE_CONTACT_AND_FRICTION_CONSTRAINTS
 			{
-				const btSolverConstraint& solveManifold = m_tmpSolverContactConstraintPool[m_orderTmpConstraintPool[j]];
-				if (solveManifold.m_isSpecial) // ROCKETSIM CHANGE: Only resolve non-special manifolds
-					continue;
-
-				btScalar residual = resolveSingleConstraintRowLowerLimit(m_tmpSolverBodyPool[solveManifold.m_solverBodyIdA], m_tmpSolverBodyPool[solveManifold.m_solverBodyIdB], solveManifold);
-				leastSquaresResidual = btMax(leastSquaresResidual, residual * residual);
-			}
-
-			///solve all friction constraints
-
-			int numFrictionPoolConstraints = m_tmpSolverContactFrictionConstraintPool.size();
-			for (j = 0; j < numFrictionPoolConstraints; j++)
-			{
-				btSolverConstraint& solveManifold = m_tmpSolverContactFrictionConstraintPool[m_orderFrictionConstraintPool[j]];
-				btScalar totalImpulse = m_tmpSolverContactConstraintPool[solveManifold.m_frictionIndex].m_appliedImpulse;
-
-				if (totalImpulse > btScalar(0))
+				for (int j = 0; j < numConstraintPool; j++)
 				{
-					solveManifold.m_lowerLimit = -(solveManifold.m_friction * totalImpulse);
-					solveManifold.m_upperLimit = solveManifold.m_friction * totalImpulse;
+					const int idx = randomizeOrder ? m_orderTmpConstraintPool[j] : j;
+					const btSolverConstraint& solveManifold = m_tmpSolverContactConstraintPool[idx];
+					if (solveManifold.m_isSpecial) // ROCKETSIM CHANGE: Only resolve non-special manifolds
+						continue;
 
-					btScalar residual = resolveSingleConstraintRowGeneric(m_tmpSolverBodyPool[solveManifold.m_solverBodyIdA], m_tmpSolverBodyPool[solveManifold.m_solverBodyIdB], solveManifold);
+					btScalar residual = resolveSingleConstraintRowLowerLimit(m_tmpSolverBodyPool[solveManifold.m_solverBodyIdA], m_tmpSolverBodyPool[solveManifold.m_solverBodyIdB], solveManifold);
 					leastSquaresResidual = btMax(leastSquaresResidual, residual * residual);
+				}
+
+				for (int j = 0; j < numFrictionPool; j++)
+				{
+					const int idx = randomizeOrder ? m_orderFrictionConstraintPool[j] : j;
+					btSolverConstraint& solveManifold = m_tmpSolverContactFrictionConstraintPool[idx];
+					btScalar totalImpulse = m_tmpSolverContactConstraintPool[solveManifold.m_frictionIndex].m_appliedImpulse;
+
+					if (totalImpulse > btScalar(0))
+					{
+						solveManifold.m_lowerLimit = -(solveManifold.m_friction * totalImpulse);
+						solveManifold.m_upperLimit = solveManifold.m_friction * totalImpulse;
+
+						btScalar residual = resolveSingleConstraintRowGeneric(m_tmpSolverBodyPool[solveManifold.m_solverBodyIdA], m_tmpSolverBodyPool[solveManifold.m_solverBodyIdB], solveManifold);
+						leastSquaresResidual = btMax(leastSquaresResidual, residual * residual);
+					}
 				}
 			}
 		}
@@ -1778,32 +1772,30 @@ btScalar btSequentialImpulseConstraintSolver::solveSingleIteration(int iteration
 void btSequentialImpulseConstraintSolver::solveGroupCacheFriendlySplitImpulseIterations(btCollisionObject** bodies, int numBodies, btPersistentManifold** manifoldPtr, int numManifolds, btTypedConstraint** constraints, int numConstraints, const btContactSolverInfo& infoGlobal)
 {
 	BT_PROFILE("solveGroupCacheFriendlySplitImpulseIterations");
-	int iteration;
-	if (infoGlobal.m_splitImpulse)
+	const int numPoolConstraints = m_tmpSolverContactConstraintPool.size();
+	if (infoGlobal.m_splitImpulse && numPoolConstraints > 0)
 	{
+		const bool randomizeOrder = (infoGlobal.m_solverMode & SOLVER_RANDMIZE_ORDER) != 0;
+		for (int iteration = 0; iteration < infoGlobal.m_numIterations; iteration++)
 		{
-			for (iteration = 0; iteration < infoGlobal.m_numIterations; iteration++)
+			btScalar leastSquaresResidual = 0.f;
+			for (int j = 0; j < numPoolConstraints; j++)
 			{
-				btScalar leastSquaresResidual = 0.f;
-				{
-					int numPoolConstraints = m_tmpSolverContactConstraintPool.size();
-					int j;
-					for (j = 0; j < numPoolConstraints; j++)
-					{
-						const btSolverConstraint& solveManifold = m_tmpSolverContactConstraintPool[m_orderTmpConstraintPool[j]];
+				const int idx = randomizeOrder ? m_orderTmpConstraintPool[j] : j;
+				const btSolverConstraint& solveManifold = m_tmpSolverContactConstraintPool[idx];
+				if (solveManifold.m_isSpecial) // ROCKETSIM CHANGE: Only resolve non-special manifolds
+					continue;
 
-						btScalar residual = resolveSplitPenetrationImpulse(m_tmpSolverBodyPool[solveManifold.m_solverBodyIdA], m_tmpSolverBodyPool[solveManifold.m_solverBodyIdB], solveManifold);
-						leastSquaresResidual = btMax(leastSquaresResidual, residual * residual);
-					}
-				}
+				btScalar residual = resolveSplitPenetrationImpulse(m_tmpSolverBodyPool[solveManifold.m_solverBodyIdA], m_tmpSolverBodyPool[solveManifold.m_solverBodyIdB], solveManifold);
+				leastSquaresResidual = btMax(leastSquaresResidual, residual * residual);
+			}
 
-				if (leastSquaresResidual <= infoGlobal.m_leastSquaresResidualThreshold || iteration >= (infoGlobal.m_numIterations - 1))
-				{
+			if (leastSquaresResidual <= infoGlobal.m_leastSquaresResidualThreshold || iteration >= (infoGlobal.m_numIterations - 1))
+			{
 #ifdef VERBOSE_RESIDUAL_PRINTF
-					printf("residual = %f at iteration #%d\n", leastSquaresResidual, iteration);
+				printf("residual = %f at iteration #%d\n", leastSquaresResidual, iteration);
 #endif
-					break;
-				}
+				break;
 			}
 		}
 	}
@@ -1812,6 +1804,9 @@ void btSequentialImpulseConstraintSolver::solveGroupCacheFriendlySplitImpulseIte
 btScalar btSequentialImpulseConstraintSolver::solveGroupCacheFriendlyIterations(btCollisionObject** bodies, int numBodies, btPersistentManifold** manifoldPtr, int numManifolds, btTypedConstraint** constraints, int numConstraints, const btContactSolverInfo& infoGlobal)
 {
 	BT_PROFILE("solveGroupCacheFriendlyIterations");
+
+	if (m_tmpSolverContactConstraintPool.size() == 0 && m_tmpSolverNonContactConstraintPool.size() == 0 && numConstraints == 0)
+		return 0.f;
 
 	{
 		///this is a special step to resolve penetrations (just for contacts)
@@ -1907,13 +1902,15 @@ btScalar btSequentialImpulseConstraintSolver::solveGroupCacheFriendlyFinish(btCo
 {
 	BT_PROFILE("solveGroupCacheFriendlyFinish");
 
-	if (infoGlobal.m_solverMode & SOLVER_USE_WARMSTARTING)
+	if ((infoGlobal.m_solverMode & SOLVER_USE_WARMSTARTING) && m_tmpSolverContactConstraintPool.size() > 0)
 	{
 		writeBackContacts(0, m_tmpSolverContactConstraintPool.size(), infoGlobal);
 	}
 
-	writeBackJoints(0, m_tmpSolverNonContactConstraintPool.size(), infoGlobal);
-	writeBackBodies(0, m_tmpSolverBodyPool.size(), infoGlobal);
+	if (m_tmpSolverNonContactConstraintPool.size() > 0)
+		writeBackJoints(0, m_tmpSolverNonContactConstraintPool.size(), infoGlobal);
+	if (m_tmpSolverBodyPool.size() > 0)
+		writeBackBodies(0, m_tmpSolverBodyPool.size(), infoGlobal);
 
 	m_tmpSolverContactConstraintPool.resizeNoInitialize(0);
 	m_tmpSolverNonContactConstraintPool.resizeNoInitialize(0);

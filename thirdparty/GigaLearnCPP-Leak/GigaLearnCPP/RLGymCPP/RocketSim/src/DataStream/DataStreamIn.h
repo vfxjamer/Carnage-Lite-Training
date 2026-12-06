@@ -47,22 +47,27 @@ struct DataStreamIn {
 	}
 
 	void ReadBytes(void* out, size_t amount) {
-		if (GetNumBytesLeft() >= amount) {
-			byte* asBytes = (byte*)out;
-			memcpy(asBytes, data.data() + pos, amount);
-
-			if (RS_IS_BIG_ENDIAN)
-				std::reverse(asBytes, asBytes + sizeof(amount));
+		if (amount > GetNumBytesLeft()) {
+			RS_ERR_CLOSE(
+				"DataStreamIn::ReadBytes(): Unexpected end of stream (requested " << amount <<
+				" bytes, " << GetNumBytesLeft() << " bytes remaining)."
+			);
 		}
+
+		byte* asBytes = (byte*)out;
+		memcpy(asBytes, data.data() + pos, amount);
+
+		if (RS_IS_BIG_ENDIAN && amount > 1)
+			std::reverse(asBytes, asBytes + amount);
 
 		pos += amount;
 	}
 
 	template <typename T>
 	T Read() {
-		byte bytes[sizeof(T)];
-		ReadBytes(bytes, sizeof(T));
-		return *(T*)bytes;
+		T val{};
+		ReadBytes(&val, sizeof(T));
+		return val;
 	}
 
 	template <typename T>

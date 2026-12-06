@@ -126,40 +126,78 @@ btCollisionObject* _CastSuspensionRay(
 	SuspensionCollisionGrid& grid, btVehicleRaycaster* raycaster, 
 	Vec start, Vec end, const btCollisionObject* ignoreObj, btVehicleRaycaster::btVehicleRaycasterResult& result
 ) {
-	SuspensionCollisionGrid::Cell& cell = grid.GetCellFromPos<LIGHT>(start * BT_TO_UU);
+	const SuspensionCollisionGrid::Cell& cell = grid.GetCellFromPos<LIGHT>(start * BT_TO_UU);
 
-	if (cell.worldCollision || cell.dynamicCollision) {
-		// TODO: Do world-only or dynamic-only raycasts
+	if (cell.worldCollision) {
+		return (btCollisionObject*)raycaster->castRay(start, end, ignoreObj, result);
+	}
+
+	// Fast dynamic AABB overlap filter (skips self via ignoreObj)
+	const float segMinX = RS_MIN(start.x, end.x), segMaxX = RS_MAX(start.x, end.x);
+	const float segMinY = RS_MIN(start.y, end.y), segMaxY = RS_MAX(start.y, end.y);
+	const float segMinZ = RS_MIN(start.z, end.z), segMaxZ = RS_MAX(start.z, end.z);
+	for (const auto& dyn : grid.dynamicAabbs) {
+		if (dyn.obj == ignoreObj)
+			continue;
+		if (segMaxX >= dyn.min.x() && segMinX <= dyn.max.x() &&
+			segMaxY >= dyn.min.y() && segMinY <= dyn.max.y() &&
+			segMaxZ >= dyn.min.z() && segMinZ <= dyn.max.z()) {
+			return (btCollisionObject*)raycaster->castRay(start, end, ignoreObj, result);
+		}
+	}
+
+	if (cell.dynamicCollision) {
 		return (btCollisionObject*)raycaster->castRay(start, end, ignoreObj, result);
 	} else {
+		// Fall back if ray start is already outside or on the boundary planes
+		if (start.z <= 0.f || start.z >= grid.cache.height_bt ||
+			abs(start.x) >= grid.cache.extentX_bt ||
+			(grid.gameMode == GameMode::HOOPS && abs(start.y) >= grid.cache.extentY_bt)) {
+			return (btCollisionObject*)raycaster->castRay(start, end, ignoreObj, result);
+		}
+
 		Vec delta = end - start;
 		float dist = delta.Length();
 
-		if (dist == 0)
+		if (dist <= FLT_EPSILON)
 			return NULL;
 
 		Vec dir = delta / dist;
 
 		float distToPlane = FLT_MAX;
 		Vec planeNormal;
-		if (end.z <= 0 || end.z >= grid.cache.height_bt) {
-			if (dir.z < 0) {
-				static float groundHitZ = 5.96e-8;
-				distToPlane = (groundHitZ - start.z) / dir.z;
-				planeNormal = Vec(0, 0, 1);
-			} else {
-				distToPlane = (grid.cache.height_bt - start.z) / dir.z; // NOTE: Could theoretically be NAN
-				planeNormal = Vec(0, 0, -1);
+		if (end.z <= 0) {
+			if (dir.z < -FLT_EPSILON) {
+				constexpr float groundHitZ = 5.96e-8f;
+				float d = (groundHitZ - start.z) / dir.z;
+				if (d >= 0.f && d < distToPlane) {
+					distToPlane = d;
+					planeNormal = Vec(0, 0, 1);
+				}
+			}
+		} else if (end.z >= grid.cache.height_bt) {
+			if (dir.z > FLT_EPSILON) {
+				float d = (grid.cache.height_bt - start.z) / dir.z;
+				if (d >= 0.f && d < distToPlane) {
+					distToPlane = d;
+					planeNormal = Vec(0, 0, -1);
+				}
 			}
 		} else {
-			if (RS_SGN(dir.x) == RS_SGN(start.x)) {
-				distToPlane = abs(abs(start.x) - grid.cache.extentX_bt) / abs(dir.x);
-				planeNormal = Vec(-RS_SGN(end.x), 0, 0);
+			if (abs(dir.x) > FLT_EPSILON && RS_SGN(dir.x) == RS_SGN(start.x) && abs(end.x) >= grid.cache.extentX_bt) {
+				float d = (grid.cache.extentX_bt - abs(start.x)) / abs(dir.x);
+				if (d >= 0.f && d < distToPlane) {
+					distToPlane = d;
+					planeNormal = Vec(-RS_SGN(start.x), 0, 0);
+				}
 			}
 
-			if (grid.gameMode == GameMode::HOOPS && RS_SGN(dir.y) == RS_SGN(start.y)) {
-				distToPlane = abs(abs(start.y) - grid.cache.extentY_bt) / abs(dir.y);
-				planeNormal = Vec(0, -RS_SGN(end.y), 0);
+			if (grid.gameMode == GameMode::HOOPS && abs(dir.y) > FLT_EPSILON && RS_SGN(dir.y) == RS_SGN(start.y) && abs(end.y) >= grid.cache.extentY_bt) {
+				float d = (grid.cache.extentY_bt - abs(start.y)) / abs(dir.y);
+				if (d >= 0.f && d < distToPlane) {
+					distToPlane = d;
+					planeNormal = Vec(0, -RS_SGN(start.y), 0);
+				}
 			}
 		}
 
@@ -179,57 +217,6 @@ btCollisionObject* SuspensionCollisionGrid::CastSuspensionRay(btVehicleRaycaster
 		return _CastSuspensionRay<true>(*this, raycaster, start, end, ignoreObj, result);
 	} else {
 		return _CastSuspensionRay<false>(*this, raycaster, start, end, ignoreObj, result);
-	}
-}
-
-template <bool LIGHT>
-void _UpdateDynamicCollisions(SuspensionCollisionGrid& grid, Vec minBT, Vec maxBT, bool remove) {
-	int deltaVal = remove ? -1 : 1;
-
-	int i1, j1, k1;
-	grid.GetCellIndicesFromPos<LIGHT>(minBT * BT_TO_UU - grid.GetCellSize<LIGHT>(), i1, j1, k1);
-
-	int i2, j2, k2;
-	grid.GetCellIndicesFromPos<LIGHT>((maxBT * BT_TO_UU + grid.GetCellSize<LIGHT>()), i2, j2, k2);
-
-	for (int i = i1; i <= i2; i++)
-		for (int j = j1; j <= j2; j++)
-			for (int k = k1; k <= k2; k++)
-				grid.Get<LIGHT>(i, j, k).dynamicCollision = true;
-
-	grid.dynamicCellRanges.push_back(
-		{
-			i1, j1, k1,
-			i2, j2, k2
-		}
-	);
-}
-
-void SuspensionCollisionGrid::UpdateDynamicCollisions(Vec minBT, Vec maxBT, bool remove) {
-	if (lightMem) {
-		return _UpdateDynamicCollisions<true>(*this, minBT, maxBT, remove);
-	} else {
-		return _UpdateDynamicCollisions<false>(*this, minBT, maxBT, remove);
-	}
-}
-
-template <bool LIGHT>
-void _ClearDynamicCollisions(SuspensionCollisionGrid& grid) {
-	for (auto& range : grid.dynamicCellRanges) {
-		for (int i = range.minX; i <= range.maxX; i++)
-			for (int j = range.minY; j <= range.maxY; j++)
-				for (int k = range.minZ; k <= range.maxZ; k++)
-					grid.Get<LIGHT>(i, j, k).dynamicCollision = false;
-	}
-
-	grid.dynamicCellRanges.clear();
-}
-
-void SuspensionCollisionGrid::ClearDynamicCollisions() {
-	if (lightMem) {
-		return _ClearDynamicCollisions<true>(*this);
-	} else {
-		return _ClearDynamicCollisions<false>(*this);
 	}
 }
 

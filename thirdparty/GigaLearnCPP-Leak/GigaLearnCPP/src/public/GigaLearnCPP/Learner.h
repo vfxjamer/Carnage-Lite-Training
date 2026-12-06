@@ -45,6 +45,7 @@ namespace GGL {
 		void StartTransferLearn(const TransferLearnConfig& transferLearnConfig);
 
 		void StartQuitKeyThread(bool& quitPressed, std::thread& outThread);
+		void StartQuitKeyThread(const std::shared_ptr<std::atomic<bool>>& quitPressed, std::thread& outThread);
 
 		void Save();
 		void Load();
@@ -54,5 +55,9 @@ namespace GGL {
 		RG_NO_COPY(Learner);
 
 		~Learner();
+
+	private:
+		void StartRender();
+		void StartCPU();
 	};
 }

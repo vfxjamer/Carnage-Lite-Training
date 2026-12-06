@@ -51,6 +51,7 @@ namespace GGL {
 		float gaeLambda = 0.95f;
 		float gaeGamma = 0.99f;
 		float rewardClipRange = 10; // Clip range for normalized rewards, set 0 to disable
+		bool normalizeAdvantages = true; // Vectorized advantage normalization in rollout buffer
 
 		bool useGuidingPolicy = false;
 		std::filesystem::path guidingPolicyPath = "guiding_policy/"; // Path of the guiding policy model(s)
