@@ -504,9 +504,9 @@ int main(int argc, char* argv[]) {
 	}
 
 #ifdef _WIN32
-	_putenv_s("ROCKETGPU_COLLISION_MESH_DIR", meshesPath.string().c_str());
+	_putenv_s("ROCKETGPU_COLLISION_MESH_DIR", meshesPath.c_str());
 #else
-	setenv("ROCKETGPU_COLLISION_MESH_DIR", meshesPath.string().c_str(), 1);
+	setenv("ROCKETGPU_COLLISION_MESH_DIR", meshesPath.c_str(), 1);
 #endif
 	RocketSim::Init(meshesPath);
 
