@@ -10,6 +10,7 @@ target_include_directories(RLGymCPP PUBLIC "src/")
 # Set C++ version to 20
 set_target_properties(RLGymCPP PROPERTIES LINKER_LANGUAGE CXX)
 set_target_properties(RLGymCPP PROPERTIES CXX_STANDARD 20)
+set_target_properties(RLGymCPP PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if (MSVC)
 	target_compile_options(RLGymCPP PRIVATE $<$<CONFIG:Release>:/O2 /arch:AVX2 /Ob3 /GL>)
 	set_target_properties(RLGymCPP PROPERTIES STATIC_LIBRARY_OPTIONS "$<$<CONFIG:Release>:/LTCG>")
