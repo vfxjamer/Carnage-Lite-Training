@@ -722,13 +722,20 @@ namespace CPUKernels {
 
 		void SyncWeightsFromTorch() {
 			outPadded = (outDim + 15) & ~15;
-			weightT.assign((size_t)inDim * outPadded, 0.0f);
+			const size_t wSize = (size_t)inDim * outPadded;
+			if (weightT.size() != wSize)
+				weightT.assign(wSize, 0.0f);
+			else
+				std::fill(weightT.begin(), weightT.end(), 0.0f);
 			for (int o = 0; o < outDim; o++) {
 				const float* srcRow = weightOrig + (size_t)o * inDim;
 				for (int k = 0; k < inDim; k++)
 					weightT[(size_t)k * outPadded + o] = srcRow[k];
 			}
-			biasPadded.assign((size_t)outPadded, 0.0f);
+			if (biasPadded.size() != (size_t)outPadded)
+				biasPadded.assign((size_t)outPadded, 0.0f);
+			else
+				std::fill(biasPadded.begin(), biasPadded.end(), 0.0f);
 			if (hasBias && bias)
 				std::memcpy(biasPadded.data(), bias, (size_t)outDim * sizeof(float));
 		}
@@ -1042,16 +1049,29 @@ namespace CPUKernels {
 		float* dBias           // [M] or nullptr
 	) {
 		if (dBias) {
+#if defined(__AVX2__)
+			int j = 0;
+			for (; j + 8 <= M; j += 8) {
+				__m256 acc = _mm256_loadu_ps(dBias + j);
+				const float* dr = dOut + j;
+				for (int r = 0; r < B; r++, dr += M)
+					acc = _mm256_add_ps(acc, _mm256_loadu_ps(dr));
+				_mm256_storeu_ps(dBias + j, acc);
+			}
+			for (; j < M; j++) {
+				float s = dBias[j];
+				const float* dr = dOut + j;
+				for (int r = 0; r < B; r++, dr += M)
+					s += *dr;
+				dBias[j] = s;
+			}
+#else
 			for (int r = 0; r < B; r++) {
 				const float* dr = dOut + (size_t)r * M;
-				int j = 0;
-#if defined(__AVX2__)
-				for (; j + 8 <= M; j += 8)
-					_mm256_storeu_ps(dBias + j, _mm256_add_ps(_mm256_loadu_ps(dBias + j), _mm256_loadu_ps(dr + j)));
-#endif
-				for (; j < M; j++)
+				for (int j = 0; j < M; j++)
 					dBias[j] += dr[j];
 			}
+#endif
 		}
 
 		// dWeight[j, k] += sum_r dOut[r, j] * x[r, k]

@@ -562,9 +562,9 @@ void GGL::PPOLearner::InferRolloutStepCPURaw(
 		const uint64_t* randPtr = tlRandWords.data();
 
 		const int numThreads = RLGC::g_ThreadPool.GetNumThreads();
-		if (N >= 16 && numThreads > 1) {
-			constexpr int64_t CHUNK_SIZE = 32;
-			const int numChunks = (int)((N + CHUNK_SIZE - 1) / CHUNK_SIZE);
+		constexpr int64_t CHUNK_SIZE = 32;
+		const int numChunks = (int)((N + CHUNK_SIZE - 1) / CHUNK_SIZE);
+		if (numChunks >= 2 && numThreads > 1) {
 			RLGC::g_ThreadPool.StartBatchedJobsRange(0, numChunks, [=](int cIdx) {
 				const int64_t rowStart = (int64_t)cIdx * CHUNK_SIZE;
 				const int64_t rowEnd = std::min<int64_t>(N, rowStart + CHUNK_SIZE);
@@ -1052,9 +1052,16 @@ void GGL::PPOLearner::RunMinibatchForwardBackwardBody(const ExperienceBuffer& ex
 		torch::index_select_out(staticTrainTargetVals,  expBuf.active.flatTargetValues, 0, staticTrainMbIndices);
 	}
 
+	const bool trainSharedHead = sharedModel_ && (sharedModel_->currentLR != 0) && (trainPolicy || trainCritic);
 	torch::Tensor sharedOut;
-	if (sharedModel_ && (trainPolicy || trainCritic))
-		sharedOut = sharedModel_->Forward(staticTrainObs, false);
+	if (sharedModel_ && (trainPolicy || trainCritic)) {
+		if (trainSharedHead) {
+			sharedOut = sharedModel_->Forward(staticTrainObs, false);
+		} else {
+			RG_NO_GRAD;
+			sharedOut = sharedModel_->Forward(staticTrainObs, false);
+		}
+	}
 
 	torch::Tensor policyIn = sharedOut.defined() ? sharedOut : staticTrainObs;
 	torch::Tensor criticIn = sharedOut.defined() ? sharedOut : staticTrainObs;

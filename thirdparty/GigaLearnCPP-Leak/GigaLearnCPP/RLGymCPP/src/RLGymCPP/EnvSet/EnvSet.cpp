@@ -250,10 +250,7 @@ void RLGC::EnvSet::StepArenaSecondHalf(
 			}
 
 			if (config.saveRewards && numArenaPlayers > 0) {
-				ZeroSumReward* zeroSum = _rewardZeroSumCache[arenaIdx][rewardIdx];
-				state.lastRewards[arenaIdx][rewardIdx] = zeroSum
-					? zeroSum->_lastRewards[sampledPlayerIndex]
-					: output[sampledPlayerIndex];
+				state.lastRewards[arenaIdx][rewardIdx] = output[sampledPlayerIndex];
 			}
 		}
 

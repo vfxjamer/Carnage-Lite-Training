@@ -175,20 +175,46 @@ void GGL::GAE::ComputeVectorized(
 		if (normalizeAdvantages) {
 			const int64_t total = T * N;
 			double meanD = 0.0;
+#if defined(__AVX2__)
+			__m256 vSum = _mm256_setzero_ps();
+			int64_t i = 0;
+			for (; i + 8 <= total; i += 8)
+				vSum = _mm256_add_ps(vSum, _mm256_loadu_ps(advPtr + i));
+			alignas(32) float tmpS[8];
+			_mm256_store_ps(tmpS, vSum);
+			for (int k = 0; k < 8; k++) meanD += (double)tmpS[k];
+			for (; i < total; i++) meanD += (double)advPtr[i];
+#else
 			for (int64_t i = 0; i < total; i++)
 				meanD += (double)advPtr[i];
+#endif
 			const float meanF = (float)(meanD * invTotal);
 
 			double varD = 0.0;
+#if defined(__AVX2__)
+			const __m256 vMean = _mm256_set1_ps(meanF);
+			__m256 vVar = _mm256_setzero_ps();
+			i = 0;
+			for (; i + 8 <= total; i += 8) {
+				__m256 d = _mm256_sub_ps(_mm256_loadu_ps(advPtr + i), vMean);
+				vVar = _mm256_fmadd_ps(d, d, vVar);
+			}
+			_mm256_store_ps(tmpS, vVar);
+			for (int k = 0; k < 8; k++) varD += (double)tmpS[k];
+			for (; i < total; i++) {
+				double d = (double)advPtr[i] - (double)meanF;
+				varD += d * d;
+			}
+#else
 			for (int64_t i = 0; i < total; i++) {
 				double d = (double)advPtr[i] - (double)meanF;
 				varD += d * d;
 			}
+#endif
 			const float stdF = (float)std::sqrt(varD * invTotal);
 			const float invAdvStd = 1.0f / (stdF + 1e-8f);
 #if defined(__AVX2__)
-			int64_t i = 0;
-			const __m256 vMean = _mm256_set1_ps(meanF);
+			i = 0;
 			const __m256 vInv = _mm256_set1_ps(invAdvStd);
 			for (; i + 8 <= total; i += 8)
 				_mm256_storeu_ps(advPtr + i, _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(advPtr + i), vMean), vInv));

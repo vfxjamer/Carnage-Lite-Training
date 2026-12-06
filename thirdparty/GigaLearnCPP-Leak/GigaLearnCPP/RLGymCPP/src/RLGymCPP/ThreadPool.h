@@ -98,15 +98,23 @@ namespace RLGC {
 		void RangeWorkerLoop() {
 			uint64_t localBatch = 0;
 			while (!_terminate.load(std::memory_order_acquire)) {
-				{
+				bool gotWork = false;
+				for (int spin = 0; spin < 1024; spin++) {
+					if (_batchId.load(std::memory_order_acquire) > localBatch || _terminate.load(std::memory_order_relaxed)) {
+						gotWork = true;
+						break;
+					}
+					RLGC_CPU_PAUSE();
+				}
+				if (!gotWork) {
 					std::unique_lock<std::mutex> lock(_startMut);
 					_cvStart.wait(lock, [this, &localBatch]() {
 						return (_batchId.load(std::memory_order_relaxed) > localBatch) || _terminate.load(std::memory_order_relaxed);
 					});
-					if (_terminate.load(std::memory_order_relaxed))
-						break;
-					localBatch = _batchId.load(std::memory_order_relaxed);
 				}
+				if (_terminate.load(std::memory_order_relaxed))
+					break;
+				localBatch = _batchId.load(std::memory_order_acquire);
 
 				ExecuteChunks(_invoker, _taskCtx, _batchEnd, _grain);
 
@@ -193,7 +201,7 @@ namespace RLGC {
 		void WaitRangeDone() {
 			if (_pendingWorkers.load(std::memory_order_acquire) != 0) {
 				bool done = false;
-				for (int spin = 0; spin < 128; spin++) {
+				for (int spin = 0; spin < 1024; spin++) {
 					if (_pendingWorkers.load(std::memory_order_acquire) == 0) {
 						done = true;
 						break;

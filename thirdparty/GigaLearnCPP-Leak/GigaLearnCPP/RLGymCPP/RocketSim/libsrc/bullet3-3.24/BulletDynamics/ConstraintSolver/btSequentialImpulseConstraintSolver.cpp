@@ -1024,6 +1024,26 @@ void btSequentialImpulseConstraintSolver::convertContact(btPersistentManifold* m
 		btManifoldPoint& cp = manifold->getContactPoint(j);
 
 		if (cp.getDistance() <= manifold->getContactProcessingThreshold()) {
+			// ROCKETSIM CHANGE: Set btSpecialResolveInfo of bodies
+			if (cp.m_isSpecial) {
+				const btVector3& pos1 = cp.getPositionWorldOnA();
+				const btVector3& pos2 = cp.getPositionWorldOnB();
+				const btVector3 rel_pos1 = pos1 - colObj0->getWorldTransform().getOrigin();
+				const btVector3 rel_pos2 = pos2 - colObj1->getWorldTransform().getOrigin();
+				for (int i = 0; i < 2; i++) {
+					btCollisionObject* colObj = i ? colObj1 : colObj0;
+					if (colObj && !colObj->isStaticObject()) {
+						btCollisionObject::btSpecialResolveInfo& spri = colObj->m_specialResolveInfo;
+						spri.m_numSpecialCollisions++;
+						spri.m_friction = cp.m_combinedFriction;
+						spri.m_restitution = cp.m_combinedRestitution;
+						spri.m_totalNormal += cp.m_normalWorldOnB;
+						spri.m_totalDist += (i ? rel_pos2 : rel_pos1).length();
+					}
+				}
+				continue;
+			}
+
 			btVector3 rel_pos1;
 			btVector3 rel_pos2;
 			btScalar relaxation;
@@ -1044,21 +1064,6 @@ void btSequentialImpulseConstraintSolver::convertContact(btPersistentManifold* m
 			setupContactConstraint(solverConstraint, solverBodyIdA, solverBodyIdB, cp, infoGlobal, relaxation, rel_pos1, rel_pos2);
 			
 			solverConstraint.m_frictionIndex = m_tmpSolverContactFrictionConstraintPool.size();
-
-			// ROCKETSIM CHANGE: Set btSpecialResolveInfo of bodies
-			if (cp.m_isSpecial) {
-				for (int i = 0; i < 2; i++) {
-					btCollisionObject* colObj = i ? colObj1 : colObj0;
-					if (colObj && !colObj->isStaticObject()) {
-						btCollisionObject::btSpecialResolveInfo& spri = colObj->m_specialResolveInfo;
-						spri.m_numSpecialCollisions++;
-						spri.m_friction = cp.m_combinedFriction;
-						spri.m_restitution = cp.m_combinedRestitution;
-						spri.m_totalNormal += cp.m_normalWorldOnB;
-						spri.m_totalDist += (i ? rel_pos2 : rel_pos1).length();
-					}
-				}
-			}
 
 			// ROCKETSIM CHANGE: Rest of this function moved to convertContactInner
 			convertContactInner(infoGlobal, cp, solverConstraint, 

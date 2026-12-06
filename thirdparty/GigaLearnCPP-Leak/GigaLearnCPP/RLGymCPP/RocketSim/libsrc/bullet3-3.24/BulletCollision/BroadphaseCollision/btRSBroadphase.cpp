@@ -126,7 +126,8 @@ void _UpdateCellsStatic(btRSBroadphase* _this, btRSBroadphaseProxy* proxy) {
 	for (int i = iMin; i <= iMax; i++) {
 		for (int j = jMin; j <= jMax; j++) {
 			for (int k = kMin; k <= kMax; k++) {
-				std::vector<btRSBroadphase::Cell*> cells = {};
+				btRSBroadphase::Cell* cells[27];
+				int numCells = 0;
 				for (int i1 = -1; i1 <= 1; i1++) {
 					for (int j1 = -1; j1 <= 1; j1++) {
 						for (int k1 = -1; k1 <= 1; k1++) {
@@ -137,7 +138,7 @@ void _UpdateCellsStatic(btRSBroadphase* _this, btRSBroadphaseProxy* proxy) {
 								continue;
 							if (ci >= _this->cellsX || cj >= _this->cellsY || ck >= _this->cellsZ)
 								continue;
-							cells.push_back(&_this->GetCell(ci, cj, ck));
+							cells[numCells++] = &_this->GetCell(ci, cj, ck);
 						}
 					}
 				}
@@ -161,7 +162,8 @@ void _UpdateCellsStatic(btRSBroadphase* _this, btRSBroadphaseProxy* proxy) {
 					}
 				}
 
-				for (auto cell : cells) {
+				for (int cIdx = 0; cIdx < numCells; cIdx++) {
+					auto cell = cells[cIdx];
 					if (ADD) {
 						bool alreadyExists = false;
 						for (auto staticHandle : cell->staticHandles) {

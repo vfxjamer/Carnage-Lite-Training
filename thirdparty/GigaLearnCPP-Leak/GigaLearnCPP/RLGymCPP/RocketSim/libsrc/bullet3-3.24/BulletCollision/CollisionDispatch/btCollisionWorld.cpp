@@ -21,6 +21,7 @@ subject to the following restrictions:
 #include "../NarrowPhaseCollision/btGjkEpaPenetrationDepthSolver.h"
 #include "../CollisionShapes/btSphereShape.h"                 //for raycasting
 #include "../CollisionShapes/btBvhTriangleMeshShape.h"        //for raycasting
+#include "../CollisionShapes/btStaticPlaneShape.h"
 #include "../NarrowPhaseCollision/btRaycastCallback.h"
 #include "../CollisionShapes/btCompoundShape.h"
 #include "../NarrowPhaseCollision/btSubSimplexConvexCast.h"
@@ -356,7 +357,33 @@ void btCollisionWorld::rayTestSingleInternal(const btTransform& rayFromTrans, co
 			btVector3 rayToLocal = worldTocollisionObject * rayToTrans.getOrigin();
 
 			//			BT_PROFILE("rayTestConcave");
-			if (collisionShape->getShapeType() == TRIANGLE_MESH_SHAPE_PROXYTYPE)
+			if (collisionShape->getShapeType() == STATIC_PLANE_PROXYTYPE)
+			{
+				const btStaticPlaneShape* planeShape = (const btStaticPlaneShape*)collisionShape;
+				const btVector3& planeNormal = planeShape->getPlaneNormal();
+				const btScalar planeConst = planeShape->getPlaneConstant();
+				const btScalar d0 = planeNormal.dot(rayFromLocal) - planeConst;
+				const btScalar d1 = planeNormal.dot(rayToLocal) - planeConst;
+				const btScalar denom = d0 - d1;
+				if (d0 > btScalar(0.0) && d1 <= btScalar(0.0) && denom > SIMD_EPSILON)
+				{
+					const btScalar hitFraction = d0 / denom;
+					if (hitFraction < resultCallback.m_closestHitFraction)
+					{
+						btCollisionWorld::LocalShapeInfo shapeInfo;
+						shapeInfo.m_shapePart = 0;
+						shapeInfo.m_triangleIndex = 0;
+						btVector3 hitNormalWorld = colObjWorldTransform.getBasis() * planeNormal;
+						btCollisionWorld::LocalRayResult rayResult(
+							collisionObjectWrap->getCollisionObject(),
+							&shapeInfo,
+							hitNormalWorld,
+							hitFraction);
+						resultCallback.addSingleResult(rayResult, true);
+					}
+				}
+			}
+			else if (collisionShape->getShapeType() == TRIANGLE_MESH_SHAPE_PROXYTYPE)
 			{
 				///optimized version for btBvhTriangleMeshShape
 				btBvhTriangleMeshShape* triangleMesh = (btBvhTriangleMeshShape*)collisionShape;

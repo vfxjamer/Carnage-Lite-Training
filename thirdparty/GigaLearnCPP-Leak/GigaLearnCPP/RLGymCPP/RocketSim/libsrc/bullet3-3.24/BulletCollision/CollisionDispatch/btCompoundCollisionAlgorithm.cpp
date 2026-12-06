@@ -302,6 +302,9 @@ void btCompoundCollisionAlgorithm::processCollision(const btCollisionObjectWrapp
 		}
 	}
 
+	// Only clean up orphaned child algorithms when tree is used or child count > 1;
+	// for single-child compounds (e.g. cars) ProcessChildShape already checked AABB overlap.
+	if (tree || m_childCollisionAlgorithms.size() > 1)
 	{
 		//iterate over all children, perform an AABB check inside ProcessChildShape
 		int numChildren = m_childCollisionAlgorithms.size();
@@ -312,21 +315,19 @@ void btCompoundCollisionAlgorithm::processCollision(const btCollisionObjectWrapp
 
 		btTransform newChildWorldTrans;
 		btVector3 aabbMin0, aabbMax0, aabbMin1, aabbMax1;
+		otherObjWrap->getCollisionShape()->getAabb(otherObjWrap->getWorldTransform(), aabbMin1, aabbMax1);
 
 		for (i = 0; i < numChildren; i++)
 		{
 			if (m_childCollisionAlgorithms[i])
 			{
 				childShape = compoundShape->getChildShape(i);
-				//if not longer overlapping, remove the algorithm
 				orgTrans = colObjWrap->getWorldTransform();
 
 				const btTransform& childTrans = compoundShape->getChildTransform(i);
 				newChildWorldTrans = orgTrans * childTrans;
 
-				//perform an AABB check first
 				childShape->getAabb(newChildWorldTrans, aabbMin0, aabbMax0);
-				otherObjWrap->getCollisionShape()->getAabb(otherObjWrap->getWorldTransform(), aabbMin1, aabbMax1);
 
 				if (!TestAabbAgainstAabb2(aabbMin0, aabbMax0, aabbMin1, aabbMax1))
 				{

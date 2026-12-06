@@ -1048,10 +1048,7 @@ void btDiscreteDynamicsWorld::predictUnconstraintMotion(btScalar timeStep)
 		if (body->isActive() && !body->isStaticOrKinematicObject())
 		{
 			//don't integrate/update velocities here, it happens in the constraint solver
-
 			body->applyDamping(timeStep);
-
-			body->predictIntegratedTransform(timeStep, body->getInterpolationWorldTransform());
 		}
 	}
 }
