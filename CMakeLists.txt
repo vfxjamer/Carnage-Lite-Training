@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.18)
+cmake_minimum_required(VERSION 3.21)
 
 project("Carnage" CXX)
 
@@ -39,6 +39,15 @@ else()
 endif()
 
 find_package(Torch REQUIRED)
+
+option(CARNAGE_USE_ROCKETGPU "Use batched CUDA RocketGPU physics inside RLGymCPP EnvSet" ON)
+if(CARNAGE_USE_ROCKETGPU AND CUDAToolkit_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/RocketGPU/CMakeLists.txt")
+    set(ROCKETGPU_USE_CUDA ON CACHE BOOL "" FORCE)
+    set(ROCKETGPU_BUILD_PYTHON OFF CACHE BOOL "" FORCE)
+    set(ROCKETGPU_BUILD_BENCH OFF CACHE BOOL "" FORCE)
+    set(ROCKETGPU_BUILD_RUST OFF CACHE BOOL "" FORCE)
+    add_subdirectory(thirdparty/RocketGPU)
+endif()
 
 add_subdirectory(thirdparty/GigaLearnCPP-Leak/GigaLearnCPP)
 add_subdirectory(thirdparty/GigaLearnCPP-Leak/RLBotCPP)

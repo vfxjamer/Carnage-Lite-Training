@@ -80,6 +80,8 @@ namespace RLGC {
 		const int32_t* actionPtr = nullptr;  // [groupPlayers]
 	};
 
+	struct RocketGPUEnvBackend;
+
 	struct EnvSet {
 
 		struct CallbackUserInfo {
@@ -107,6 +109,7 @@ namespace RLGC {
 		std::vector<StateSetter*> stateSetters;
 
 		EnvState state = {};
+		RocketGPUEnvBackend* rgpuBackend = nullptr;
 
 		std::vector<std::vector<Action>> _arenaActionScratch;
 		std::vector<FList> _arenaRewardScratch;
@@ -118,6 +121,7 @@ namespace RLGC {
 		RG_NO_COPY(EnvSet);
 
 		~EnvSet() {
+			DestroyRocketGPUBackend();
 			for (Arena* arena : arenas)
 				delete arena;
 
@@ -156,7 +160,7 @@ namespace RLGC {
 		// Legacy API (used by SkillTracker / StartTransferLearn / RenderMode)
 		void StepFirstHalf(bool async);
 		void StepSecondHalf(const IList& actionIndices, bool async);
-		void Sync() { g_ThreadPool.WaitUntilDone(); }
+		void Sync();
 		void ResetArena(int index);
 		void Reset();
 
@@ -206,6 +210,9 @@ namespace RLGC {
 	private:
 		void StepArenaFirstHalf(int arenaIdx);
 		void StepArenaSecondHalf(int arenaIdx, int groupPlayerOffset, const GroupStepBuffers* bufs, const int* legacyActions, bool writePostObsOnTerminal);
+		void EvaluatePostStepArena(int arenaIdx, int groupPlayerOffset, const GroupStepBuffers* bufs, bool writePostObsOnTerminal);
 		void ResetArenaInternal(int arenaIdx, int groupPlayerOffset, const GroupStepBuffers* bufs);
+		void InitRocketGPUBackend();
+		void DestroyRocketGPUBackend();
 	};
 }

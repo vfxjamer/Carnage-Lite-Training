@@ -503,6 +503,11 @@ int main(int argc, char* argv[]) {
 			: "75% random / 25% kickoff"));
 	}
 
+#ifdef _WIN32
+	_putenv_s("ROCKETGPU_COLLISION_MESH_DIR", meshesPath.string().c_str());
+#else
+	setenv("ROCKETGPU_COLLISION_MESH_DIR", meshesPath.string().c_str(), 1);
+#endif
 	RocketSim::Init(meshesPath);
 
 	auto envCreateFunc = [phase, playersPerTeam, replayDataset](int) -> EnvCreateResult {
