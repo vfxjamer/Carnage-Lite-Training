@@ -36,7 +36,6 @@ namespace {
 				if (clearDstGrads && dstParams[i].grad().defined())
 					dstParams[i].mutable_grad().zero_();
 			}
-			dstModel->_seqHalfOutdated = true;
 		}
 	}
 
@@ -1413,7 +1412,7 @@ void GGL::PPOLearner::Learn(ExperienceBuffer& experience, Report& report, bool i
 							torch::Tensor criticLoss;
 							if (trainCritic) {
 								auto vals = wModels["critic"]->Forward(criticIn, false).squeeze(-1);
-								criticLoss = torch::mse_loss(vals, targetValues) * (config.criticLossScale * batchSizeRatio);
+								criticLoss = torch::mse_loss(vals, targetValues) * batchSizeRatio;
 							}
 
 							if (ppoLoss.defined() && criticLoss.defined())
