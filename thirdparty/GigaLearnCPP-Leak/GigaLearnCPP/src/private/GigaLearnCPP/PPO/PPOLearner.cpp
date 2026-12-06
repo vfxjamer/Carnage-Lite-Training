@@ -1345,14 +1345,6 @@ void GGL::PPOLearner::Learn(ExperienceBuffer& experience, Report& report, bool i
 				criticBefore = criticModel_->CopyParamsDevice();
 			}
 
-			accEntropy.zero_();
-			accRatio.zero_();
-			accPolicyLoss.zero_();
-			accCriticLoss.zero_();
-			accGuidingLoss.zero_();
-			accKL.zero_();
-			accClipFrac.zero_();
-
 			for (int epoch = 0; epoch < config.epochs; epoch++) {
 				experience.ShuffleIndices();
 
