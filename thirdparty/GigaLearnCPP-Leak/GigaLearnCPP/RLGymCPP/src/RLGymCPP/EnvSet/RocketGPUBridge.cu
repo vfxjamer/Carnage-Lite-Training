@@ -1,10 +1,11 @@
 #ifdef RLGC_ROCKETGPU_SUPPORT
 
 #include "RocketGPUBridge.h"
+#include <rocketgpu/detail/step.hpp>
 #include <rocketgpu/detail/car_buffer.hpp>
 #include <rocketgpu/detail/math.hpp>
-#include <rocketgpu/detail/step/arena_ball.hpp>
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 #include <string>
 
@@ -13,6 +14,32 @@ namespace {
 		if (err != cudaSuccess) {
 			throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(err));
 		}
+	}
+
+	__device__ inline float BridgeImportedLinearScalarBt(float value) {
+		constexpr float kUUToBT = 1.0f / 50.0f;
+		constexpr float kBTToUU = 50.0f;
+		const float bt = value * kUUToBT;
+		if (bt * kBTToUU == value) {
+			return bt;
+		}
+		const float up = nextafterf(bt, INFINITY);
+		const float down = nextafterf(bt, -INFINITY);
+		if (up * kBTToUU == value) {
+			return up;
+		}
+		if (down * kBTToUU == value) {
+			return down;
+		}
+		return bt;
+	}
+
+	__device__ inline rocketgpu::Vec3 BridgeImportedLinearVec3Bt(const rocketgpu::Vec3& value) {
+		return rocketgpu::Vec3(
+			BridgeImportedLinearScalarBt(value.x),
+			BridgeImportedLinearScalarBt(value.y),
+			BridgeImportedLinearScalarBt(value.z)
+		);
 	}
 
 	__global__ void ScatterDirtyCarsKernel(
@@ -28,19 +55,22 @@ namespace {
 			return;
 
 		const int32_t slot = slots[idx];
-		dstCars[slot] = srcCars[idx];
+		rocketgpu::detail::CarRefT dstCar = dstCars[slot];
+		dstCar = srcCars[idx];
 		dstControls[slot] = srcControls[idx];
 
-		dstCars[slot].pad_frame_pos_valid = 0;
+		dstCar.pad_frame_pos_valid = 0;
 		constexpr float kCarBTToUU = 50.0f;
-		const uint8_t kept = dstCars[slot].tick_count_since_update != 0 ? dstCars[slot].RestoreWorkingFields() : 0;
-		dstCars[slot].ResetTrainingHistory();
-		dstCars[slot].pos_bt = rocketgpu::detail::ImportedCarLinearVec3Bt(dstCars[slot].pos);
-		dstCars[slot].vel_bt = rocketgpu::detail::ImportedCarLinearVec3Bt(dstCars[slot].vel);
-		dstCars[slot].pos = dstCars[slot].pos_bt * kCarBTToUU;
-		dstCars[slot].vel = dstCars[slot].vel_bt * kCarBTToUU;
-		rocketgpu::detail::CanonicalizeImportedCarOrientation(dstCars[slot]);
-		dstCars[slot].ReReportFields(kept);
+		const uint8_t kept = dstCar.tick_count_since_update != 0 ? dstCar.RestoreWorkingFields() : 0;
+		dstCar.ResetTrainingHistory();
+		const rocketgpu::Vec3 posBt = BridgeImportedLinearVec3Bt(srcCars[idx].pos);
+		const rocketgpu::Vec3 velBt = BridgeImportedLinearVec3Bt(srcCars[idx].vel);
+		dstCar.pos_bt = posBt;
+		dstCar.vel_bt = velBt;
+		dstCar.pos = rocketgpu::Vec3(posBt.x * kCarBTToUU, posBt.y * kCarBTToUU, posBt.z * kCarBTToUU);
+		dstCar.vel = rocketgpu::Vec3(velBt.x * kCarBTToUU, velBt.y * kCarBTToUU, velBt.z * kCarBTToUU);
+		rocketgpu::detail::CanonicalizeImportedCarOrientation(dstCar);
+		dstCar.ReReportFields(kept);
 	}
 
 	__global__ void ScatterDirtyEnvsKernel(
@@ -65,10 +95,10 @@ namespace {
 		const int32_t envIdx = envIdxList[idx];
 		rocketgpu::BallState b = srcBalls[idx];
 		constexpr float kBTToUU = 50.0f;
-		b.pos_bt = rocketgpu::detail::ImportedBallLinearVec3Bt(b.pos);
-		b.vel_bt = rocketgpu::detail::ImportedBallLinearVec3Bt(b.vel);
-		b.pos = b.pos_bt * kBTToUU;
-		b.vel = b.vel_bt * kBTToUU;
+		b.pos_bt = BridgeImportedLinearVec3Bt(b.pos);
+		b.vel_bt = BridgeImportedLinearVec3Bt(b.vel);
+		b.pos = rocketgpu::Vec3(b.pos_bt.x * kBTToUU, b.pos_bt.y * kBTToUU, b.pos_bt.z * kBTToUU);
+		b.vel = rocketgpu::Vec3(b.vel_bt.x * kBTToUU, b.vel_bt.y * kBTToUU, b.vel_bt.z * kBTToUU);
 		b.sleeping = 2;
 		b.deactivation_time = 0.0f;
 		dstBalls[envIdx] = b;

@@ -811,9 +811,7 @@ struct RLGC::RocketGPUEnvBackend {
 				pl.airTime = hc.air_time;
 				pl.airTimeSinceJump = hc.air_time_since_jump;
 				pl.boost = hc.boost;
-				pl.timeSinceBoosted = hc.time_since_boosted;
-				pl.isBoosting = hc.is_boosting != 0;
-				pl.boostingTime = hc.boosting_time;
+				pl.timeSpentBoosting = hc.boosting_time;
 				pl.supersonicTime = hc.supersonic_time;
 				pl.handbrakeVal = hc.handbrake_val;
 				pl.isAutoFlipping = hc.is_auto_flipping != 0;
