@@ -8,6 +8,7 @@ namespace GGL {
 		double runningMean = 0, runningVariance = 0;
 
 		int64_t count = 0;
+		int64_t maxCount = 10'000;
 
 		WelfordStat() {};
 
@@ -23,6 +24,10 @@ namespace GGL {
 				runningMean += deltaN;
 				runningVariance += delta * deltaN * (double)count;
 				count++;
+				if (maxCount > 1 && count > maxCount) {
+					runningVariance *= (double)(maxCount - 1) / (double)(count - 1);
+					count = maxCount;
+				}
 			}
 		}
 
