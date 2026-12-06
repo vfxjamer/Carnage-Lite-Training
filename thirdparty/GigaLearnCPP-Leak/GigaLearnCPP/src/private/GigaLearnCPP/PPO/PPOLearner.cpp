@@ -11,6 +11,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <thread>
 #ifdef RG_CUDA_SUPPORT
 #include <torch/cuda.h>
@@ -1332,6 +1333,10 @@ void GGL::PPOLearner::Learn(ExperienceBuffer& experience, Report& report, bool i
 		const bool trainSharedHead = models["shared_head"] && (models["shared_head"]->currentLR != 0) && (trainPolicy || trainCritic);
 
 		if (!peerModels.empty() && config.batchSize > config.miniBatchSize) {
+			c10::cuda::getCurrentCUDAStream(device.index()).synchronize();
+			if (trainStream)
+				trainStream->synchronize();
+
 			const int64_t totalSteps = experience.active.totalSteps;
 			const int64_t numFullBatches = totalSteps / config.batchSize;
 			RG_ASSERT(numFullBatches > 0);
@@ -1345,6 +1350,9 @@ void GGL::PPOLearner::Learn(ExperienceBuffer& experience, Report& report, bool i
 				criticBefore = criticModel_->CopyParamsDevice();
 			}
 
+			double sumEntropy = 0.0, sumKL = 0.0, sumPolicyLoss = 0.0, sumCriticLoss = 0.0, sumGuidingLoss = 0.0, sumClip = 0.0;
+			std::mutex statsMutex;
+
 			for (int epoch = 0; epoch < config.epochs; epoch++) {
 				experience.ShuffleIndices();
 
@@ -1356,21 +1364,32 @@ void GGL::PPOLearner::Learn(ExperienceBuffer& experience, Report& report, bool i
 					const size_t activePeers = totalWorkers - 1;
 
 					SyncPeerModels(activePeers);
+					c10::cuda::getCurrentCUDAStream(device.index()).synchronize();
 
 					std::vector<std::thread> workers;
 					std::vector<std::exception_ptr> workerErrors(activePeers);
 					workers.reserve(activePeers);
 
 					auto runWorkerSlices = [&](size_t workerIdx, ModelSet& wModels, ModelSet* wGuide, torch::Device wDevice) {
+						double wEntropy = 0.0, wKL = 0.0, wPolicyLoss = 0.0, wCriticLoss = 0.0, wGuidingLoss = 0.0, wClip = 0.0;
+						const bool isPeer = (wDevice != device);
 						for (size_t mb = workerIdx; mb < numMinibatches; mb += totalWorkers) {
 							const int64_t start = batchStart + static_cast<int64_t>(mb) * config.miniBatchSize;
 							auto mbIdx = experience.permIndices.slice(0, start, start + config.miniBatchSize);
-							auto obs          = experience.active.flatStates.index_select(0, mbIdx).to(wDevice, true);
-							auto acts         = experience.active.flatActions.index_select(0, mbIdx).to(wDevice, true);
-							auto actionMasks  = experience.active.flatActionMasks.index_select(0, mbIdx).to(wDevice, true);
-							auto oldProbs     = experience.active.flatLogProbs.index_select(0, mbIdx).to(wDevice, true);
-							auto advantages   = experience.active.flatAdvantages.index_select(0, mbIdx).to(wDevice, true);
-							auto targetValues = experience.active.flatTargetValues.index_select(0, mbIdx).to(wDevice, true);
+							auto obs          = experience.active.flatStates.index_select(0, mbIdx);
+							auto acts         = experience.active.flatActions.index_select(0, mbIdx);
+							auto actionMasks  = experience.active.flatActionMasks.index_select(0, mbIdx);
+							auto oldProbs     = experience.active.flatLogProbs.index_select(0, mbIdx);
+							auto advantages   = experience.active.flatAdvantages.index_select(0, mbIdx);
+							auto targetValues = experience.active.flatTargetValues.index_select(0, mbIdx);
+							if (isPeer) {
+								obs          = obs.to(wDevice, false);
+								acts         = acts.to(wDevice, false);
+								actionMasks  = actionMasks.to(wDevice, false);
+								oldProbs     = oldProbs.to(wDevice, false);
+								advantages   = advantages.to(wDevice, false);
+								targetValues = targetValues.to(wDevice, false);
+							}
 
 							torch::Tensor sharedOut;
 							if (wModels["shared_head"] && (trainPolicy || trainCritic))
@@ -1381,30 +1400,54 @@ void GGL::PPOLearner::Learn(ExperienceBuffer& experience, Report& report, bool i
 							torch::Tensor ppoLoss;
 							if (trainPolicy) {
 								auto logits = wModels["policy"]->Forward(policyIn, false) / config.policyTemperature;
-								auto maskedLogits = logits.masked_fill(~actionMasks.to(torch::kBool), -1e9f);
+								auto boolMasks = actionMasks.to(torch::kBool);
+								auto maskedLogits = logits.masked_fill(~boolMasks, -1e9f);
 								auto logProbsAll = torch::log_softmax(maskedLogits, -1);
 								auto probs = torch::exp(logProbsAll);
 								auto logProbs = logProbsAll.gather(-1, acts.unsqueeze(-1)).squeeze(-1);
-								auto ratio = torch::exp(logProbs - oldProbs);
+								auto logRatio = logProbs - oldProbs;
+								auto ratio = torch::exp(logRatio);
 								auto surr1 = ratio * advantages;
 								auto surr2 = torch::clamp(ratio, 1.0f - config.clipRange, 1.0f + config.clipRange) * advantages;
-								ppoLoss = -torch::min(surr1, surr2).mean() * batchSizeRatio;
-								auto entropy = ComputeEntropyFromLogProbs(probs, logProbsAll, actionMasks.to(torch::kBool), config.maskEntropy).mean();
-								ppoLoss = ppoLoss - entropy * (config.entropyScale * batchSizeRatio);
+								auto policyLossScalar = -torch::min(surr1, surr2).mean();
+								auto entropyScalar = ComputeEntropyFromLogProbs(probs, logProbsAll, boolMasks, config.maskEntropy).mean();
+								ppoLoss = (policyLossScalar - entropyScalar * config.entropyScale) * batchSizeRatio;
+
+								{
+									RG_NO_GRAD;
+									auto klApprox = ((ratio - 1.0f) - logRatio).mean();
+									auto clipFrac = (torch::abs(ratio - 1.0f) > config.clipRange).to(torch::kFloat32).mean();
+									wEntropy += entropyScalar.item<double>();
+									wKL += klApprox.item<double>();
+									wPolicyLoss += policyLossScalar.item<double>();
+									wClip += clipFrac.item<double>();
+								}
 
 								if (wGuide && (*wGuide)["policy"]) {
-									RG_NO_GRAD;
-									auto guideLogits = (*wGuide)["policy"]->Forward(policyIn, false) / config.policyTemperature;
-									auto guideLogProbs = torch::log_softmax(guideLogits.masked_fill(~actionMasks.to(torch::kBool), -1e9f), -1);
-									auto kl = (probs * (logProbsAll - guideLogProbs)).sum(-1).mean();
-									ppoLoss = ppoLoss + kl * (config.guidingStrength * batchSizeRatio);
+									torch::Tensor guideLogProbs;
+									{
+										RG_NO_GRAD;
+										auto guideLogits = (*wGuide)["policy"]->Forward(policyIn, false) / config.policyTemperature;
+										guideLogProbs = torch::log_softmax(guideLogits.masked_fill(~boolMasks, -1e9f), -1);
+									}
+									auto guidingLossScalar = (probs * (logProbsAll - guideLogProbs)).sum(-1).mean();
+									ppoLoss = ppoLoss + guidingLossScalar * (config.guidingStrength * batchSizeRatio);
+									{
+										RG_NO_GRAD;
+										wGuidingLoss += guidingLossScalar.item<double>();
+									}
 								}
 							}
 
 							torch::Tensor criticLoss;
 							if (trainCritic) {
 								auto vals = wModels["critic"]->Forward(criticIn, false).squeeze(-1);
-								criticLoss = torch::mse_loss(vals, targetValues) * batchSizeRatio;
+								auto criticLossScalar = torch::mse_loss(vals, targetValues);
+								criticLoss = criticLossScalar * batchSizeRatio;
+								{
+									RG_NO_GRAD;
+									wCriticLoss += criticLossScalar.item<double>();
+								}
 							}
 
 							if (ppoLoss.defined() && criticLoss.defined())
@@ -1414,6 +1457,13 @@ void GGL::PPOLearner::Learn(ExperienceBuffer& experience, Report& report, bool i
 							else if (criticLoss.defined())
 								criticLoss.backward();
 						}
+						std::lock_guard<std::mutex> lock(statsMutex);
+						sumEntropy += wEntropy;
+						sumKL += wKL;
+						sumPolicyLoss += wPolicyLoss;
+						sumCriticLoss += wCriticLoss;
+						sumGuidingLoss += wGuidingLoss;
+						sumClip += wClip;
 					};
 
 					for (size_t p = 0; p < activePeers; p++) {
@@ -1452,15 +1502,29 @@ void GGL::PPOLearner::Learn(ExperienceBuffer& experience, Report& report, bool i
 					if (trainSharedHead)
 						nn::utils::clip_grad_norm_(models["shared_head"]->parameters(), 0.5f);
 
-					models.StepOptims();
+					models.StepOptimsFor(trainPolicy, trainCritic, trainSharedHead);
 				}
 			}
 
+			const double invMB = 1.0 / (double)totalMinibatches;
+			const float meanEntropy = (float)(sumEntropy * invMB);
+			report["Policy Entropy"] = meanEntropy;
+			report["Mean KL Divergence"] = (float)(sumKL * invMB);
 			if (!isFirstIteration) {
-				auto policyAfter = policyModel_->CopyParamsDevice();
-				auto criticAfter = criticModel_->CopyParamsDevice();
-				report["Policy Update Magnitude"] = (policyBefore - policyAfter).norm().item<float>();
-				report["Critic Update Magnitude"] = (criticBefore - criticAfter).norm().item<float>();
+				const float meanPolicyLoss = (float)(sumPolicyLoss * invMB);
+				report["Policy Loss"] = meanPolicyLoss;
+				report["Policy Relative Entropy Loss"] = (meanPolicyLoss != 0.0f) ? ((meanEntropy * config.entropyScale) / meanPolicyLoss) : 0.0f;
+				report["Critic Loss"] = (float)(sumCriticLoss * invMB);
+				if (config.useGuidingPolicy)
+					report["Guiding Loss"] = (float)(sumGuidingLoss * invMB);
+				report["SB3 Clip Fraction"] = (float)(sumClip * invMB);
+				{
+					RG_NO_GRAD;
+					auto policyAfter = policyModel_->CopyParamsDevice();
+					auto criticAfter = criticModel_->CopyParamsDevice();
+					report["Policy Update Magnitude"] = (policyBefore - policyAfter).norm().item<float>();
+					report["Critic Update Magnitude"] = (criticBefore - criticAfter).norm().item<float>();
+				}
 			}
 			return;
 		}
