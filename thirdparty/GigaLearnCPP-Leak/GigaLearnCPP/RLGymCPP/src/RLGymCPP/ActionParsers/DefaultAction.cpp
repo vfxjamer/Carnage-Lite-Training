@@ -87,6 +87,10 @@ RLGC::DefaultAction::DefaultAction() {
 		}
 	}
 
+	RebuildMaskLUT();
+}
+
+void RLGC::DefaultAction::RebuildMaskLUT() {
 	maskStride = (int)actions.size();
 	flatMaskLUT.resize((size_t)8 * maskStride, 0);
 	for (int combo = 0; combo < 8; combo++) {

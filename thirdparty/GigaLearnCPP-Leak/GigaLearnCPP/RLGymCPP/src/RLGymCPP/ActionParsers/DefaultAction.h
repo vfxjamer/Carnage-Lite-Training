@@ -13,6 +13,7 @@ namespace RLGC {
 		int maskStride = 0;
 
 		DefaultAction();
+		void RebuildMaskLUT();
 
 		virtual Action ParseAction(int index, const Player& player, const GameState& state) override {
 			if (index < 0 || index >= (int)actions.size())

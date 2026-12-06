@@ -24,6 +24,7 @@ namespace RLGC {
 				jumpMask.push_back(originalJumpMask[i]);
 				boostMask.push_back(originalBoostMask[i]);
 			}
+			RebuildMaskLUT();
 		}
 	};
 }
