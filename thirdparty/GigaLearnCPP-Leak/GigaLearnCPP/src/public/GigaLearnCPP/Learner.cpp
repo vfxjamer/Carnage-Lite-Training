@@ -763,10 +763,10 @@ void GGL::Learner::Start() {
 				if (!oldVersion) {
 					for (int p = 0; p < numPlayers; p++)
 						playerToRealSlot[p] = p;
-					groupOldMask[0] = {};
-					groupOldMask[1] = {};
-					groupNewLocalIdx[0] = {};
-					groupNewLocalIdx[1] = {};
+					groupOldMask[0] = torch::Tensor();
+					groupOldMask[1] = torch::Tensor();
+					groupNewLocalIdx[0] = torch::Tensor();
+					groupNewLocalIdx[1] = torch::Tensor();
 				}
 
 				const int64_t g0Active = oldVersion ? (int64_t)groupNewLocalIdx[0].numel() : (int64_t)groupPlayers[0];

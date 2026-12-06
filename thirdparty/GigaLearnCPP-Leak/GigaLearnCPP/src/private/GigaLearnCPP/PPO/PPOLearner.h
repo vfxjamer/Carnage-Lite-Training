@@ -114,8 +114,8 @@ namespace GGL {
 		void InitRolloutPipeline(int group0Players, int group1Players, bool standardizeObs);
 		void UpdateObsNormStatsAsync(int groupIdx, const torch::Tensor& cpuMeanStd);
 		void SyncTrainToLastObsNorm(torch::Tensor& outMeanGPU, torch::Tensor& outStdGPU) const;
-		const c10::cuda::CUDAEvent& GetInferCopyDoneEvent(int groupIdx) const { return inferCopyDoneEvents[groupIdx]; }
-		const c10::cuda::CUDAEvent& GetRewTermH2DEvent(int groupIdx) const { return rewTermH2DEvents[groupIdx]; }
+		c10::cuda::CUDAEvent& GetInferCopyDoneEvent(int groupIdx) { return inferCopyDoneEvents[groupIdx]; }
+		c10::cuda::CUDAEvent& GetRewTermH2DEvent(int groupIdx) { return rewTermH2DEvents[groupIdx]; }
 		void LaunchGroupInferAsync(
 			int groupIdx,
 			int64_t stepIdx,
