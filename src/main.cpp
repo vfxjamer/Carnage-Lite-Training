@@ -86,7 +86,6 @@ namespace {
 			add("InAir", new AirReward(), earlyWeights.inAir);
 			add("GoalAndConcede", new GoalReward(earlyWeights.concedeScale), earlyWeights.goalWeight);
 			add("GoalSpeed", new GoalSpeedReward(), 65.0f);
-			add("SaveBoost", new SaveBoostReward(0.5f), 0.15f);
 			add("BoostPickup", new PickupBoostReward(), 5.0f, 1.0f);
 			add("wave dash", new WaveDashReward(), 5.0f);
 			add("wall wavedash", new WallWaveDashReward(), 10.0f);
@@ -109,7 +108,6 @@ namespace {
 		add("BallVelocityTowardGoal", new VelocityBallToGoalReward(), 1.5f);
 		add("GoalAndConcede", new GoalReward(-0.8f), 60.f);
 		add("GoalSpeed", new GoalSpeedReward(), 10.0f);
-		add("SaveBoost", new SaveBoostReward(0.5f), 0.2f);
 		add("BoostPickup", new PickupBoostReward(), 3.f);
 		add("SupersonicSpeedup", new SupersonicSpeedupReward(), 5.0f);
 		add("SupersonicBoostWaste", new SupersonicBoostWastePenalty(), 0.1f);
