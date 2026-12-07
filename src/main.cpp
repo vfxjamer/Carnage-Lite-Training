@@ -562,7 +562,7 @@ int main(int argc, char* argv[]) {
 	config.ppo.batchSize = phaseSettings.timestepsPerIteration;
 	config.ppo.miniBatchSize = phaseSettings.miniBatchSize;
 	config.ppo.epochs = 2;
-	config.ppo.entropyScale = 0.015f;
+	config.ppo.entropyScale = 0.02f;
 	config.ppo.clipRange = 0.2f;
 	config.ppo.gaeGamma = phaseSettings.gamma;
 	config.ppo.gaeLambda = 0.95f;
