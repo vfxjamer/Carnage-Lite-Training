@@ -11,6 +11,9 @@
 #include <private/GigaLearnCPP/Util/WelfordStat.h>
 #include <private/GigaLearnCPP/Util/CPUKernels.h>
 
+#include <fstream>
+#include <iomanip>
+
 using namespace nlohmann;
 
 GGL::PolicyVersionManager::PolicyVersionManager(
@@ -343,6 +346,38 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 	}
 }
 
+void GGL::PolicyVersionManager::AppendEloHistoryCsv(uint64_t totalTimesteps, const SkillRating& prevRatings) const {
+	if (skill.curRatings.data.empty() || saveFolder.empty())
+		return;
+
+	const std::filesystem::path csvPath = saveFolder.parent_path() / "elo_history.csv";
+	try {
+		const auto parent = csvPath.parent_path();
+		if (!parent.empty())
+			std::filesystem::create_directories(parent);
+
+		const bool writeHeader = !std::filesystem::exists(csvPath) || std::filesystem::file_size(csvPath) == 0;
+		std::ofstream output(csvPath, std::ios::app);
+		if (!output.good()) {
+			RG_LOG("Warning: Could not open " << csvPath << " for writing");
+			return;
+		}
+		if (writeHeader)
+			output << "total_timesteps,mode,rating,delta\n";
+		output << std::fixed << std::setprecision(6);
+		for (const auto& [modeName, rating] : skill.curRatings.data) {
+			float prevRating = skill.config.initialRating;
+			if (const auto it = prevRatings.data.find(modeName); it != prevRatings.data.end())
+				prevRating = it->second;
+			const float delta = rating - prevRating;
+			output << totalTimesteps << ',' << modeName << ',' << rating << ',' << delta << '\n';
+		}
+		output.flush();
+	} catch (const std::exception& e) {
+		RG_LOG("Warning: Failed writing " << csvPath << ": " << e.what());
+	}
+}
+
 void GGL::PolicyVersionManager::OnIteration(struct PPOLearner* ppo, Report& report, int64_t totalTimesteps, int64_t prevTotalTimesteps, const BatchedWelfordStat* obsStat, double maxObsMeanRange, double minObsSTD) {
 	const bool savedNewVersion = Carnage::Training::CrossedCheckpoint(
 		static_cast<uint64_t>(prevTotalTimesteps),
@@ -355,15 +390,20 @@ void GGL::PolicyVersionManager::OnIteration(struct PPOLearner* ppo, Report& repo
 	}
 
 	if (skill.config.enabled) {
+		bool shouldRunSkillMatches = false;
 		if (skill.config.updateOnNewVersion) {
-			if (savedNewVersion && versions.size() > 1)
-				RunSkillMatches(ppo, report, obsStat, maxObsMeanRange, minObsSTD);
+			shouldRunSkillMatches = savedNewVersion && versions.size() > 1;
 		} else {
 			skill.iterationsSinceRan++;
 			if (skill.iterationsSinceRan >= skill.config.updateInterval && !versions.empty()) {
 				skill.iterationsSinceRan = 0;
-				RunSkillMatches(ppo, report, obsStat, maxObsMeanRange, minObsSTD);
+				shouldRunSkillMatches = true;
 			}
+		}
+		if (shouldRunSkillMatches) {
+			const SkillRating prevRatings = skill.curRatings;
+			RunSkillMatches(ppo, report, obsStat, maxObsMeanRange, minObsSTD);
+			AppendEloHistoryCsv(static_cast<uint64_t>(totalTimesteps), prevRatings);
 		}
 	}
 }
