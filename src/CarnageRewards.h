@@ -5,6 +5,7 @@
 
 #include "RewardEpisodeMetrics.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <deque>
@@ -1235,17 +1236,23 @@ namespace RLGC {
 			return child->GetReward(player, state, isFinal);
 		}
 
-		std::vector<float> GetAllRewards(const GameState& state, bool isFinal) override {
-			auto values = child->GetAllRewards(state, isFinal);
+		void GetAllRewardsInto(const GameState& state, bool isFinal, float* outRewards, int numPlayers) override {
+			child->GetAllRewardsInto(state, isFinal, outRewards, numPlayers);
 			std::array<std::uint64_t, 2> playerCounts = {};
-			for (std::size_t playerIndex = 0; playerIndex < values.size(); playerIndex++) {
+			const int count = std::min(numPlayers, static_cast<int>(state.players.size()));
+			for (int playerIndex = 0; playerIndex < count; playerIndex++) {
 				const int teamIndex = static_cast<int>(state.players[playerIndex].team);
-				const float value = values[playerIndex];
+				const float value = outRewards[playerIndex];
 				const double weightedValue = value * weight;
 				Carnage::Metrics::RecordPlayerReward(episodeStats, teamIndex, weightedValue, value != 0);
 				playerCounts.at(static_cast<std::size_t>(teamIndex))++;
 			}
 			Carnage::Metrics::SetEpisodeTeamPlayerCounts(episodeStats, playerCounts);
+		}
+
+		std::vector<float> GetAllRewards(const GameState& state, bool isFinal) override {
+			std::vector<float> values(state.players.size());
+			GetAllRewardsInto(state, isFinal, values.data(), static_cast<int>(values.size()));
 			return values;
 		}
 

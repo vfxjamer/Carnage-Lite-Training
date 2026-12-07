@@ -1077,5 +1077,40 @@ int main() {
 		CHECK(std::abs(airGoal.GetReward(orange, state, true) - (-0.8f)) < 1e-6);
 	}
 
+	{
+		// Verify EnvSet's GetAllRewardsInto() path records EpisodeMetricReward stats and preserves ZeroSumReward.
+		RLGC::EpisodeMetricReward intoMetric(
+			"AirTouchInto",
+			new RLGC::ZeroSumReward(new RLGC::AirTouchReward(), 0.f, 0.8f),
+			20.f
+		);
+		RLGC::GameState state;
+		RLGC::Player blue, orange;
+		blue.carId = 1;
+		blue.team = Team::BLUE;
+		blue.isOnGround = false;
+		blue.airTime = 1.0f;
+		blue.ballTouchedStep = true;
+		blue.pos = Vec(0.f, 0.f, 500.f);
+		state.ball.pos = Vec(0.f, 0.f, 500.f);
+		orange.carId = 2;
+		orange.team = Team::ORANGE;
+		orange.ballTouchedStep = false;
+		state.players = { blue, orange };
+
+		float out[2] = {};
+		intoMetric.Reset(state);
+		intoMetric.GetAllRewardsInto(state, false, out, 2);
+		CHECK(out[0] > 0.f);
+		CHECK(std::abs(out[1] + 0.8f * out[0]) < 1e-5f);
+		const auto stats = intoMetric.TakeEpisodeStats();
+		CHECK(stats.teams[0].sampleCount == 1);
+		CHECK(stats.teams[1].sampleCount == 1);
+		CHECK(stats.teams[0].firedCount == 1);
+		CHECK(stats.teams[1].firedCount == 1);
+		CHECK(stats.teams[0].weightedTotal > 0.0);
+		CHECK(stats.teams[1].weightedTotal < 0.0);
+	}
+
 	return 0;
 }
