@@ -56,9 +56,9 @@ namespace {
 	PhaseSettings GetPhaseSettings(int phase) {
 		switch (phase) {
 		case 1: return { 50'000, 25'000, 2e-4f, 0.99f };
-		case 2: return { 200'000, 25'000, 1e-4f, 0.995f };
-		case 3: return { 150'000, 25'000, 1e-4f, 0.997f };
-		case 4: return { 300'000, 25'000, 0.8e-4f, 0.998f };
+		case 2: return { 150'000, 25'000, 1e-4f, 0.99f };
+		case 3: return { 200'000, 25'000, 1e-4f, 0.99f };
+		case 4: return { 300'000, 25'000, 0.8e-4f, 0.995f };
 		case 5: return { 400'000, 25'000, 0.8e-4f, 0.999f };
 		default: throw std::invalid_argument("Phase must be between 1 and 5");
 		}
