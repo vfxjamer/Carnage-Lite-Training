@@ -41,6 +41,7 @@ namespace GGL {
 		Learner(RLGC::EnvCreateFn envCreateFunc, LearnerConfig config, StepCallbackFn stepCallback = NULL);
 		void Start();
 		uint64_t GetModelParameterCount() const;
+		void SetPolicyTemperature(float temp);
 
 		void StartTransferLearn(const TransferLearnConfig& transferLearnConfig);
 

@@ -1485,6 +1485,14 @@ void GGL::Learner::StartRender() {
 	}
 }
 
+void GGL::Learner::SetPolicyTemperature(float temp) {
+	if (temp <= 0.0f)
+		return;
+	config.ppo.policyTemperature = temp;
+	if (ppo)
+		ppo->config.policyTemperature = temp;
+}
+
 GGL::Learner::~Learner() {
 	delete ppo;
 	delete envSet;

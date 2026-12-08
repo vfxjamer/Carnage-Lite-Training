@@ -88,19 +88,20 @@ namespace {
 			add("Energy", new EnergyReward(), 0.15f, 1.0f);
 			add("GoalAndConcede", new GoalReward(earlyWeights.concedeScale), earlyWeights.goalWeight);
 			add("GoalSpeed", new GoalSpeedReward(), 100.0f);
-			add("AirDribbleGoal", new AirDribbleGoalReward(-0.8f), 50.0f);
+			add("AirDribbleGoal", new AirDribbleGoalReward(-0.8f, true), 50.0f);
 			add("BoostPickup", new CarnageBoostPickupReward(), 5.0f, 1.0f);
 			add("wave dash", new WaveDashReward(), 10.0f);
 			add("wall wavedash", new WallWaveDashReward(), 15.0f);
 			add("SupersonicBurst", new SupersonicBurstTickDecayReward(), 5.0f);
 			add("SupersonicBoostWaste", new SupersonicBoostWastePenalty(), 0.25f);
 			add("GroundedIdle", new GroundedIdlePenalty(), 0.08f);
-			add("WallClimbCarry", new WallClimbCarryReward(), 1.5f);
-			add("AirApproach", new AirApproachReward(), 5.0f);
-			add("WallAirDribbleSetup", new WallAirDribbleSetupReward(), 15.0f);
-			add("AirDribbleChase", new AirDribbleChaseReward(), 5.0f);
+			add("WallClimbCarry", new WallClimbCarryReward(300.f), 1.5f);
+			add("WallAirDribbleSetup", new WallAirDribbleSetupReward(300.f), 15.0f);
+			add("AirDribbleChase", new AirDribbleChaseReward(250.f, true), 5.0f);
+			add("AirShot", new AirShotReward(), 25.0f, 0.8f);
+			add("FlipResetHelp", new FlipResetHelpReward(), 0.35f);
 			add("FlipReset", new FlipResetReward(), 25.0f);
-			add("FlipResetStrike", new FlipResetStrikeReward(), 50.0f);
+			add("FlipResetStrike", new FlipResetStrikeReward(450.f, 72ULL, 0.20f), 50.0f);
 			add("AirTouch", new AerialContactReward(), earlyWeights.airTouch, 0.8f);
 			return result;
 		}
@@ -114,13 +115,13 @@ namespace {
 		add("BallVelocityTowardGoal", new VelocityBallToGoalReward(), 1.5f);
 		add("GoalAndConcede", new GoalReward(-0.8f), 60.f);
 		add("GoalSpeed", new GoalSpeedReward(), 10.0f);
-		add("AirDribbleGoal", new AirDribbleGoalReward(-0.8f), 25.0f);
+		add("AirDribbleGoal", new AirDribbleGoalReward(-0.8f, true), 25.0f);
 		add("BoostPickup", new PickupBoostReward(), 3.f);
 		add("SupersonicSpeedup", new SupersonicSpeedupReward(), 5.0f);
 		add("SupersonicBoostWaste", new SupersonicBoostWastePenalty(), 0.1f);
-		add("AirApproach", new AirApproachReward(), 1.5f);
+		add("AirShot", new AirShotReward(), 15.0f, 0.8f);
 		add("FlipReset", new FlipResetReward(), 6.0f);
-		add("FlipResetStrike", new FlipResetStrikeReward(), 15.0f);
+		add("FlipResetStrike", new FlipResetStrikeReward(450.f, 72ULL, 0.15f), 15.0f);
 		add("AirTouch", new AerialContactReward(), phase3 || phase4 ? 25.f : 15.f, 0.8f);
 		add("DemoOrBump", new DemoBumpReward(), 10.f);
 		return result;
@@ -146,11 +147,18 @@ namespace {
 		case 2:
 			if (hasReplays) {
 				return new CombinedState({
-					{ replaySetter(), 80.f },
-					{ kickoff(), 20.f }
+					{ replaySetter(), 60.f },
+					{ kickoff(), 15.f },
+					{ new AerialShotState(), 12.5f },
+					{ new WallAirDribbleState(), 12.5f }
 				});
 			}
-			return new CombinedState({ { random(), 75.f }, { kickoff(), 25.f } });
+			return new CombinedState({
+				{ random(), 50.f },
+				{ kickoff(), 20.f },
+				{ new AerialShotState(), 15.f },
+				{ new WallAirDribbleState(), 15.f }
+			});
 		case 3:
 			if (hasReplays) {
 				return new CombinedState({
@@ -387,6 +395,11 @@ namespace {
 		}
 
 		runtime.countedTimesteps += collectedTimesteps;
+		if (runtime.phase == 2 && learner) {
+			learner->SetPolicyTemperature(
+				Carnage::Training::Phase2PolicyTemperature(runtime.countedTimesteps)
+			);
+		}
 	}
 }
 
@@ -501,8 +514,8 @@ int main(int argc, char* argv[]) {
 		<< " | checkpoint step: " << latestCheckpoint);
 	if (phase == 2) {
 		RG_LOG("State setter: " << (replayDataset && !replayDataset->Empty()
-			? "80% SSL replays / 20% kickoff"
-			: "75% random / 25% kickoff"));
+			? "60% SSL replays / 15% kickoff / 12.5% AerialShot / 12.5% WallAirDribble"
+			: "50% random / 20% kickoff / 15% AerialShot / 15% WallAirDribble"));
 	}
 
 #ifdef _WIN32
@@ -566,7 +579,9 @@ int main(int argc, char* argv[]) {
 	config.ppo.epochs = 2;
 	config.ppo.entropyScale = phase == 2 ? 0.045f : 0.02f;
 	config.ppo.maskEntropy = phase == 2;
-	config.ppo.policyTemperature = phase == 2 ? 1.25f : 1.0f;
+	config.ppo.policyTemperature = phase == 2
+		? Carnage::Training::Phase2PolicyTemperature(latestCheckpoint)
+		: 1.0f;
 	config.ppo.clipRange = 0.2f;
 	config.ppo.gaeGamma = phaseSettings.gamma;
 	config.ppo.gaeLambda = 0.95f;
@@ -584,6 +599,8 @@ int main(int argc, char* argv[]) {
 
 	Learner learner(envCreateFunc, config, StepCallback);
 	runtime.countedTimesteps = learner.totalTimesteps;
+	if (phase == 2)
+		learner.SetPolicyTemperature(Carnage::Training::Phase2PolicyTemperature(runtime.countedTimesteps));
 	const uint64_t parameterCount = learner.GetModelParameterCount();
 	RG_LOG("Observation size: " << learner.obsSize << " | action count: " << learner.numActions);
 	RG_LOG("Policy + critic parameters: " << parameterCount);

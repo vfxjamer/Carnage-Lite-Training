@@ -1217,5 +1217,313 @@ int main() {
 		CHECK(std::abs(afterLandFirst - openFirst) < 1e-5f);
 	}
 
+	{
+		// Parameterized WallClimbCarryReward(300.f): fires above 300 uu and returns 0 at <= 300 uu.
+		RLGC::WallClimbCarryReward wallClimbLow(300.f);
+		RLGC::GameState state;
+		RLGC::Player p;
+		p.carId = 1;
+		p.team = Team::BLUE;
+		p.isOnGround = true;
+		p.rotMat.up = Vec(-1.f, 0.f, 0.f);
+		p.pos = Vec(3950.f, 0.f, 300.f);
+		state.ball.pos = Vec(3950.f, 150.f, 360.f);
+		state.ball.vel = Vec(0.f, 500.f, 450.f);
+		CHECK(wallClimbLow.GetReward(p, state, false) > 0.f);
+
+		state.ball.pos.z = 300.f;
+		CHECK(std::abs(wallClimbLow.GetReward(p, state, false)) < 1e-6f);
+	}
+
+	{
+		// Parameterized WallAirDribbleSetupReward(300.f): allows wall-pop setups above 300 uu.
+		RLGC::WallAirDribbleSetupReward wallSetupLow(300.f);
+		RLGC::GameState state;
+		wallSetupLow.Reset(state);
+
+		RLGC::Player p;
+		p.carId = 1;
+		p.team = Team::BLUE;
+		p.isOnGround = true;
+		p.pos = Vec(4050.f, 0.f, 360.f);
+		p.rotMat.up = Vec(-1.f, 0.f, 0.f);
+		p.ballTouchedStep = true;
+		state.ball.pos = Vec(3950.f, 0.f, 380.f);
+		state.ball.vel = Vec(-700.f, 700.f, 550.f);
+		state.lastTickCount = 8;
+		CHECK(wallSetupLow.GetReward(p, state, false) > 0.5f);
+
+		RLGC::WallAirDribbleSetupReward wallSetupLowBoundary(300.f);
+		state.ball.pos.z = 300.f;
+		CHECK(std::abs(wallSetupLowBoundary.GetReward(p, state, false)) < 1e-6f);
+	}
+
+	{
+		// Parameterized AirDribbleChaseReward(250.f, true):
+		// 1) Wall pop continues chasing down to > 250 uu and cancels at <= 250 uu.
+		RLGC::AirDribbleChaseReward chaseLow(250.f, true);
+		RLGC::GameState state;
+		state.deltaTime = 8.f / 120.f;
+		chaseLow.Reset(state);
+
+		RLGC::Player p;
+		p.carId = 1;
+		p.team = Team::BLUE;
+		p.isOnGround = true;
+		p.ballTouchedStep = true;
+		p.pos = Vec(4050.f, 0.f, 700.f);
+		p.rotMat.up = Vec(-1.f, 0.f, 0.f);
+		state.ball.pos = Vec(3950.f, 0.f, 750.f);
+		state.ball.vel = Vec(-700.f, 700.f, 550.f);
+		state.lastTickCount = 8;
+		CHECK(std::abs(chaseLow.GetReward(p, state, false)) < 1e-6f);
+
+		p.isOnGround = false;
+		p.ballTouchedStep = false;
+		p.pos = Vec(3650.f, 100.f, 320.f);
+		state.ball.pos = Vec(3550.f, 220.f, 340.f);
+		state.ball.vel = Vec(-200.f, 1200.f, 0.f);
+		state.lastTickCount = 16;
+		CHECK(chaseLow.GetReward(p, state, false) > 0.3f);
+
+		state.ball.pos.z = 250.f;
+		state.lastTickCount = 24;
+		CHECK(std::abs(chaseLow.GetReward(p, state, false)) < 1e-6f);
+
+		// 2) Ground-to-air airborne pop trigger arms chase when allowAirPopTrigger == true.
+		chaseLow.Reset(state);
+		p.pos = Vec(0.f, 0.f, 300.f);
+		p.isOnGround = false;
+		p.ballTouchedStep = true;
+		state.ball.pos = Vec(0.f, 120.f, 360.f);
+		state.ball.vel = Vec(0.f, -500.f, 300.f); // Moving away from enemy goal does NOT arm
+		state.lastTickCount = 40;
+		CHECK(std::abs(chaseLow.GetReward(p, state, false)) < 1e-6f);
+
+		state.ball.vel = Vec(0.f, 900.f, 300.f); // Moving toward enemy goal arms chase (returns 0 on arming step)
+		state.lastTickCount = 48;
+		CHECK(std::abs(chaseLow.GetReward(p, state, false)) < 1e-6f);
+
+		p.ballTouchedStep = false;
+		p.pos = Vec(0.f, 200.f, 360.f);
+		state.ball.pos = Vec(0.f, 260.f, 370.f);
+		state.ball.vel = Vec(0.f, 900.f, 100.f);
+		state.lastTickCount = 56;
+		CHECK(chaseLow.GetReward(p, state, false) > 0.5f);
+	}
+
+	{
+		// AirShotReward: rewards airborne goalward ball acceleration + speed, ignores grounded/away,
+		// and preserves pre-step prevBallVel across multiple players on the same tick.
+		RLGC::AirShotReward airShot;
+		RLGC::GameState state;
+		airShot.Reset(state);
+
+		RLGC::Player p1, p2;
+		p1.carId = 1;
+		p1.team = Team::BLUE;
+		p1.isOnGround = false;
+		p1.ballTouchedStep = false;
+		p1.pos = Vec(0.f, 0.f, 450.f);
+		p2 = p1;
+		p2.carId = 2;
+
+		// Step 1 (tick 8): initial ball velocity baseline.
+		state.lastTickCount = 8;
+		state.ball.pos = Vec(0.f, 50.f, 500.f);
+		state.ball.vel = Vec(0.f, 200.f, 0.f);
+		CHECK(std::abs(airShot.GetReward(p1, state, false)) < 1e-6f);
+
+		// Step 2 (tick 16): airborne touch toward Orange goal pays positive and matches for p1 & p2 on same tick.
+		state.lastTickCount = 16;
+		p1.ballTouchedStep = true;
+		p2.ballTouchedStep = true;
+		state.ball.vel = Vec(0.f, 1800.f, 100.f);
+		const float r1 = airShot.GetReward(p1, state, false);
+		const float r2 = airShot.GetReward(p2, state, false);
+		CHECK(r1 > 0.3f && r1 <= 1.f);
+		CHECK(std::abs(r1 - r2) < 1e-6f);
+
+		// Grounded touch pays 0.
+		state.lastTickCount = 24;
+		p1.isOnGround = true;
+		CHECK(std::abs(airShot.GetReward(p1, state, false)) < 1e-6f);
+
+		// Touch away from enemy goal pays 0.
+		state.lastTickCount = 32;
+		p1.isOnGround = false;
+		state.ball.vel = Vec(0.f, -1500.f, 200.f);
+		CHECK(std::abs(airShot.GetReward(p1, state, false)) < 1e-6f);
+
+		// Tick rewind clears prevBallVel so accelFrac is 0 on first post-rewind step.
+		state.lastTickCount = 8;
+		state.ball.vel = Vec(0.f, 1800.f, 100.f);
+		const float rewindReward = airShot.GetReward(p1, state, false);
+		CHECK(rewindReward > 0.f && rewindReward < r1);
+	}
+
+	{
+		// FlipResetHelpReward: upside-down alignment under an elevated ball without a flip reset.
+		RLGC::FlipResetHelpReward resetHelp;
+		RLGC::GameState state;
+		state.ball.pos = Vec(0.f, 200.f, 900.f);
+
+		RLGC::Player p;
+		p.carId = 1;
+		p.team = Team::BLUE;
+		p.isOnGround = false;
+		p.hasJumped = true;
+		p.hasDoubleJumped = true;
+		p.hasFlipped = true; // !HasFlipReset()
+		p.pos = Vec(0.f, 200.f, 820.f);
+		p.rotMat.forward = Vec(0.f, 1.f, 0.f);
+		p.rotMat.up = Vec(0.f, 0.f, -1.f); // Upside down
+		const float alignedHelp = resetHelp.GetReward(p, state, false);
+		CHECK(alignedHelp > 0.15f && alignedHelp <= 1.f);
+
+		// Upright car pays 0.
+		p.rotMat.up = Vec(0.f, 0.f, 1.f);
+		CHECK(std::abs(resetHelp.GetReward(p, state, false)) < 1e-6f);
+
+		// Already having flip reset pays 0.
+		p.rotMat.up = Vec(0.f, 0.f, -1.f);
+		p.hasJumped = false;
+		p.hasDoubleJumped = false;
+		p.hasFlipped = false;
+		CHECK(std::abs(resetHelp.GetReward(p, state, false)) < 1e-6f);
+	}
+
+	{
+		// Parameterized FlipResetStrikeReward(450.f, 72ULL, 0.20f):
+		// pays 0.20f on flip start within 450 uu and keeps strike window open for 72 ticks.
+		RLGC::FlipResetStrikeReward resetStrikeWide(450.f, 72ULL, 0.20f);
+		RLGC::GameState state;
+		resetStrikeWide.Reset(state);
+
+		RLGC::Player prevP;
+		prevP.carId = 1;
+		prevP.team = Team::BLUE;
+		prevP.isOnGround = false;
+		prevP.hasJumped = true;
+		prevP.airTimeSinceJump = 0.5f;
+		prevP.updateCounter = 10;
+
+		RLGC::Player p = prevP;
+		p.prev = &prevP;
+		p.hasJumped = false;
+		p.hasDoubleJumped = false;
+		p.hasFlipped = false;
+		p.airTimeSinceJump = 0.f;
+		p.updateCounter = 18;
+		p.ballTouchedStep = true;
+		p.pos = Vec(0.f, 100.f, 500.f);
+		state.ball.pos = Vec(0.f, 500.f, 500.f); // 400 uu away (> 320 default, <= 450)
+		state.ball.vel = Vec(0.f, 1000.f, 0.f);
+		state.lastTickCount = 16;
+		CHECK(std::abs(resetStrikeWide.GetReward(p, state, false)) < 1e-6f);
+
+		// Start flip at 400 uu distance -> pays 0.20f partial credit.
+		prevP = p;
+		prevP.prev = nullptr;
+		p.prev = &prevP;
+		p.ballTouchedStep = false;
+		p.hasFlipped = true;
+		p.isFlipping = true;
+		p.updateCounter = 26;
+		state.lastTickCount = 24;
+		CHECK(std::abs(resetStrikeWide.GetReward(p, state, false) - 0.20f) < 1e-5f);
+
+		// Touch ball 66 ticks later (within 72-tick window, beyond 42-tick default) -> pays strike reward.
+		prevP = p;
+		prevP.prev = nullptr;
+		p.prev = &prevP;
+		p.ballTouchedStep = true;
+		p.isFlipping = false;
+		p.updateCounter = 92;
+		state.ball.vel = Vec(0.f, 1400.f, 100.f);
+		state.lastTickCount = 90;
+		CHECK(resetStrikeWide.GetReward(p, state, false) > 0.9f);
+
+		// Same-step flip + touch pays both flipUseBonus and strike reward.
+		resetStrikeWide.Reset(state);
+		prevP.hasJumped = true;
+		prevP.hasFlipped = false;
+		prevP.isFlipping = false;
+		prevP.airTimeSinceJump = 0.5f;
+		prevP.updateCounter = 100;
+		p = prevP;
+		p.prev = &prevP;
+		p.hasJumped = false;
+		p.hasDoubleJumped = false;
+		p.hasFlipped = false;
+		p.airTimeSinceJump = 0.f;
+		p.ballTouchedStep = true;
+		p.updateCounter = 108;
+		state.lastTickCount = 108;
+		CHECK(std::abs(resetStrikeWide.GetReward(p, state, false)) < 1e-6f);
+
+		prevP = p;
+		prevP.prev = nullptr;
+		p.prev = &prevP;
+		p.hasFlipped = true;
+		p.isFlipping = true;
+		p.ballTouchedStep = true;
+		p.updateCounter = 116;
+		state.lastTickCount = 116;
+		CHECK(resetStrikeWide.GetReward(p, state, false) > 1.1f);
+	}
+
+	{
+		// Parameterized AirDribbleGoalReward(-0.8f, true):
+		// 1) Open-field aerial touch above 200 uu (below GOAL_HEIGHT) arms goal credit.
+		RLGC::AirDribbleGoalReward openAirGoal(-0.8f, true);
+		RLGC::GameState state;
+		openAirGoal.Reset(state);
+
+		RLGC::Player blue, orange;
+		blue.carId = 1;
+		blue.team = Team::BLUE;
+		blue.isOnGround = false;
+		blue.ballTouchedStep = true;
+		blue.pos = Vec(0.f, 1950.f, 350.f);
+		orange.carId = 2;
+		orange.team = Team::ORANGE;
+		state.players = { blue, orange };
+		state.ball.pos = Vec(0.f, 2000.f, 380.f);
+		state.ball.vel = Vec(0.f, 1500.f, 200.f);
+		state.lastTickCount = 16;
+		CHECK(std::abs(openAirGoal.GetReward(blue, state, false)) < 1e-6f);
+		CHECK(std::abs(openAirGoal.GetReward(orange, state, false)) < 1e-6f);
+
+		state.goalScored = true;
+		state.ball.pos = Vec(0.f, 5200.f, 300.f);
+		state.lastTickCount = 80;
+		CHECK(std::abs(openAirGoal.GetReward(blue, state, true) - 1.f) < 1e-6f);
+		CHECK(std::abs(openAirGoal.GetReward(orange, state, true) - (-0.8f)) < 1e-6f);
+
+		// 2) Backboard shot near opponent end above crossbar arms goal credit even before rebounding goalward.
+		openAirGoal.Reset(state);
+		state.goalScored = false;
+		state.ball.pos = Vec(0.f, RLGC::CommonValues::BACK_WALL_Y - 400.f, RLGC::CommonValues::GOAL_HEIGHT + 100.f);
+		state.ball.vel = Vec(0.f, -200.f, 150.f);
+		state.lastTickCount = 100;
+		CHECK(std::abs(openAirGoal.GetReward(blue, state, false)) < 1e-6f);
+
+		state.goalScored = true;
+		state.ball.pos = Vec(0.f, 5200.f, 300.f);
+		state.lastTickCount = 160;
+		CHECK(std::abs(openAirGoal.GetReward(blue, state, true) - 1.f) < 1e-6f);
+		CHECK(std::abs(openAirGoal.GetReward(orange, state, true) - (-0.8f)) < 1e-6f);
+	}
+
+	{
+		using namespace Carnage::Training;
+		CHECK(std::abs(Phase2PolicyTemperature(0ULL) - 1.25f) < 1e-6f);
+		CHECK(std::abs(Phase2PolicyTemperature(4'000'000'000ULL) - 1.25f) < 1e-6f);
+		CHECK(std::abs(Phase2PolicyTemperature(4'250'000'000ULL) - 1.15f) < 1e-5f);
+		CHECK(std::abs(Phase2PolicyTemperature(4'500'000'000ULL) - 1.05f) < 1e-6f);
+		CHECK(std::abs(Phase2PolicyTemperature(5'000'000'000ULL) - 1.05f) < 1e-6f);
+	}
+
 	return 0;
 }

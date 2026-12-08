@@ -662,24 +662,28 @@ namespace RLGC {
 	}
 
 	/**
-	 * Dense offensive wall-climb shaping: fires strictly when the ball is above goal
-	 * crossbar height near a side wall, climbing upward toward the opponent's half
+	 * Dense offensive wall-climb shaping: fires strictly when the ball is above minBallZ
+	 * (default: goal crossbar height) near a side wall, climbing upward toward the opponent's half
 	 * with the car close and supporting behind it.
 	 */
 	class WallClimbCarryReward : public Reward {
-		static constexpr float kMinBallZ = CommonValues::GOAL_HEIGHT;
 		static constexpr float kMaxBallZ = 1400.f;
 		static constexpr float kMinSideWallX = 3100.f;
 		static constexpr float kMinClimbVelZ = 150.f;
 		static constexpr float kPeakClimbVelZ = 750.f;
 		static constexpr float kMaxCarBallDist = 350.f;
 
+		float minBallZ;
+
 	public:
+		explicit WallClimbCarryReward(float minBallZ = CommonValues::GOAL_HEIGHT)
+			: minBallZ(minBallZ) {}
+
 		float GetReward(const Player& player, const GameState& state, bool) override {
 			if (player.isDemoed || !player.isOnGround)
 				return 0.f;
 
-			if (state.ball.pos.z <= kMinBallZ || state.ball.pos.z > kMaxBallZ)
+			if (state.ball.pos.z <= minBallZ || state.ball.pos.z > kMaxBallZ)
 				return 0.f;
 
 			if (std::abs(state.ball.pos.x) < kMinSideWallX && std::abs(player.rotMat.up.z) >= 0.7f)
@@ -715,12 +719,11 @@ namespace RLGC {
 	};
 
 	/**
-	 * Rewards wall-to-air-dribble setups above crossbar height: triggers when a car on
-	 * (or within 0.75s of) a wall pops the ball inward above GOAL_HEIGHT toward the opponent's goal.
+	 * Rewards wall-to-air-dribble setups above minWallZ (default: crossbar height): triggers when a car on
+	 * (or within 0.75s of) a wall pops the ball inward above minWallZ toward the opponent's goal.
 	 * Uses a 3.0s per-car cooldown to prevent wall-tap farming.
 	 */
 	class WallAirDribbleSetupReward : public Reward {
-		static constexpr float kMinWallZ = CommonValues::GOAL_HEIGHT;
 		static constexpr float kMaxWallZ = CommonValues::CEILING_Z - 150.f;
 		static constexpr std::uint64_t kMaxWallGapTicks = 90ULL;
 		static constexpr std::uint64_t kCooldownTicks = 360ULL;
@@ -735,9 +738,13 @@ namespace RLGC {
 			bool hasRewarded = false;
 		};
 
+		float minWallZ;
 		std::unordered_map<std::uint32_t, WallTrack> tracks;
 
 	public:
+		explicit WallAirDribbleSetupReward(float minWallZ = CommonValues::GOAL_HEIGHT)
+			: minWallZ(minWallZ) {}
+
 		void Reset(const GameState&) override {
 			tracks.clear();
 		}
@@ -755,7 +762,7 @@ namespace RLGC {
 				return 0.f;
 			}
 
-			if (detail::IsOnWallPopSurface(player, kMinWallZ, kMaxWallZ)) {
+			if (detail::IsOnWallPopSurface(player, minWallZ, kMaxWallZ)) {
 				const Vec horizNormal(player.rotMat.up.x, player.rotMat.up.y, 0.f);
 				if (horizNormal.LengthSq() > 1e-4f) {
 					track.inwardNormal = horizNormal.Normalized();
@@ -777,7 +784,7 @@ namespace RLGC {
 				player,
 				state,
 				track.inwardNormal,
-				kMinWallZ,
+				minWallZ,
 				kMaxWallZ,
 				kMinInwardSpeed,
 				kPeakInwardSpeed
@@ -792,14 +799,14 @@ namespace RLGC {
 	};
 
 	/**
-	 * Dense airborne follow-up above crossbar height after a wall pop: rewards staying
-	 * close to the ball while closing distance to the opponent's goal, extending on airborne
-	 * touches (up to 5.0s total) and cancelling when dropping <= GOAL_HEIGHT, landing, or opponent touch.
+	 * Dense airborne follow-up above minBallFloorZ (default: crossbar height) after a wall pop
+	 * (or optional airborne goalward pop): rewards staying close to the ball while closing distance
+	 * to the opponent's goal, extending on airborne touches (up to 5.0s total) and cancelling when
+	 * dropping <= minBallFloorZ, landing, or opponent touch.
 	 */
 	class AirDribbleChaseReward : public Reward {
 		static constexpr float kMinWallZ = CommonValues::GOAL_HEIGHT;
 		static constexpr float kMaxWallZ = CommonValues::CEILING_Z - 150.f;
-		static constexpr float kMinBallFloorZ = CommonValues::GOAL_HEIGHT;
 		static constexpr std::uint64_t kMaxWallGapTicks = 90ULL;
 		static constexpr std::uint64_t kChaseWindowTicks = 300ULL;
 		static constexpr std::uint64_t kTouchExtendTicks = 120ULL;
@@ -823,9 +830,30 @@ namespace RLGC {
 			bool leftSurface = false;
 		};
 
+		float minBallFloorZ;
+		bool allowAirPopTrigger;
 		std::unordered_map<std::uint32_t, ChaseState> chases;
 
+		static void ArmChase(
+			ChaseState& entry,
+			std::uint64_t tick,
+			float distNow,
+			float ballGoalDistNow,
+			bool leftSurface
+		) {
+			entry.chaseActive = true;
+			entry.popTick = tick;
+			entry.carryDeadlineTick = tick + kChaseWindowTicks;
+			entry.prevDist = distNow;
+			entry.prevBallGoalDist = ballGoalDistNow;
+			entry.hasPrevDist = true;
+			entry.leftSurface = leftSurface;
+		}
+
 	public:
+		explicit AirDribbleChaseReward(float minFloorZ = CommonValues::GOAL_HEIGHT, bool allowAirPopTrigger = false)
+			: minBallFloorZ(minFloorZ), allowAirPopTrigger(allowAirPopTrigger) {}
+
 		void Reset(const GameState&) override {
 			chases.clear();
 		}
@@ -870,13 +898,20 @@ namespace RLGC {
 					kPeakInwardSpeed
 				);
 				if (setupScore > 0.f) {
-					entry.chaseActive = true;
-					entry.popTick = state.lastTickCount;
-					entry.carryDeadlineTick = state.lastTickCount + kChaseWindowTicks;
-					entry.prevDist = distNow;
-					entry.prevBallGoalDist = ballGoalDistNow;
-					entry.hasPrevDist = true;
-					entry.leftSurface = !player.isOnGround;
+					ArmChase(entry, state.lastTickCount, distNow, ballGoalDistNow, !player.isOnGround);
+					return 0.f;
+				}
+			}
+
+			if (allowAirPopTrigger
+				&& !entry.chaseActive
+				&& !player.isOnGround
+				&& player.ballTouchedStep
+				&& state.ball.pos.z > minBallFloorZ
+				&& toOppGoal.LengthSq() > 1e-4f) {
+				const Vec toOppGoalDir = toOppGoal.Normalized();
+				if (toOppGoalDir.Dot(state.ball.vel) > 0.f) {
+					ArmChase(entry, state.lastTickCount, distNow, ballGoalDistNow, true);
 					return 0.f;
 				}
 			}
@@ -885,7 +920,7 @@ namespace RLGC {
 				return 0.f;
 
 			if (state.lastTickCount > entry.carryDeadlineTick
-				|| state.ball.pos.z <= kMinBallFloorZ
+				|| state.ball.pos.z <= minBallFloorZ
 				|| detail::OpponentTouchedBall(player, state)) {
 				entry.chaseActive = false;
 				entry.hasPrevDist = false;
@@ -955,6 +990,110 @@ namespace RLGC {
 	};
 
 	/**
+	 * Opti-style airborne shot reward combining ball acceleration and goalward speed,
+	 * weighted by alignment toward the opponent's goal center. Tracks pre-step ball
+	 * velocity once per tick so all players on a tick compare against the same prior state.
+	 */
+	class AirShotReward : public Reward {
+		static constexpr float kMinBallZ = 200.f;
+
+		Vec prevBallVel = Vec(0.f, 0.f, 0.f);
+		Vec prevBallVelBeforeStep = Vec(0.f, 0.f, 0.f);
+		std::uint64_t lastTick = 0;
+		bool hasSample = false;
+		bool hasPrevBallVel = false;
+
+		void SyncStep(const GameState& state) {
+			if (!hasSample || state.lastTickCount < lastTick) {
+				prevBallVel = state.ball.vel;
+				prevBallVelBeforeStep = Vec(0.f, 0.f, 0.f);
+				lastTick = state.lastTickCount;
+				hasSample = true;
+				hasPrevBallVel = false;
+				return;
+			}
+
+			if (state.lastTickCount > lastTick) {
+				prevBallVelBeforeStep = prevBallVel;
+				prevBallVel = state.ball.vel;
+				lastTick = state.lastTickCount;
+				hasPrevBallVel = true;
+			}
+		}
+
+	public:
+		void Reset(const GameState&) override {
+			prevBallVel = Vec(0.f, 0.f, 0.f);
+			prevBallVelBeforeStep = Vec(0.f, 0.f, 0.f);
+			lastTick = 0;
+			hasSample = false;
+			hasPrevBallVel = false;
+		}
+
+		void PreStep(const GameState& state) override {
+			SyncStep(state);
+		}
+
+		float GetReward(const Player& player, const GameState& state, bool) override {
+			SyncStep(state);
+
+			if (player.isDemoed || player.isOnGround || !player.ballTouchedStep || state.ball.pos.z <= kMinBallZ)
+				return 0.f;
+
+			const Vec toOppGoal = detail::EnemyGoalCenter(player.team) - state.ball.pos;
+			if (toOppGoal.LengthSq() <= 1e-4f || state.ball.vel.LengthSq() <= 1e-4f)
+				return 0.f;
+
+			const Vec toOppGoalDir = toOppGoal.Normalized();
+			const float goalAlign = RS_CLAMP(state.ball.vel.Normalized().Dot(toOppGoalDir), 0.f, 1.f);
+			if (goalAlign <= 0.f)
+				return 0.f;
+
+			const float accelFrac = hasPrevBallVel
+				? RS_CLAMP((state.ball.vel - prevBallVelBeforeStep).Length() / 4600.f, 0.f, 1.f)
+				: 0.f;
+			const float goalSpeedFrac = RS_CLAMP(state.ball.vel.Dot(toOppGoalDir) / 2500.f, 0.f, 1.f);
+
+			return RS_CLAMP((0.6f * accelFrac + 0.4f * goalSpeedFrac) * goalAlign, 0.f, 1.f);
+		}
+	};
+
+	/**
+	 * Opti-inspired upside-down alignment shaping underneath an elevated ball
+	 * to guide cars into acquiring a flip reset.
+	 */
+	class FlipResetHelpReward : public Reward {
+	public:
+		float GetReward(const Player& player, const GameState& state, bool) override {
+			if (player.isDemoed || player.isOnGround || player.HasFlipReset() || state.ball.pos.z <= 300.f)
+				return 0.f;
+
+			const Vec toBall = state.ball.pos - player.pos;
+			if (toBall.LengthSq() <= 1e-4f)
+				return 0.f;
+
+			const Vec carBottom = -player.rotMat.up;
+			const float upness = RS_CLAMP(Vec(0.f, 0.f, 1.f).Dot(carBottom), 0.f, 1.f);
+			const float bottomBallRatio = RS_CLAMP(toBall.Normalized().Dot(carBottom), 0.f, 1.f);
+			const float heightRatio = RS_CLAMP((state.ball.pos.z - 300.f) / 1100.f, 0.f, 1.f);
+
+			const Vec toOppGoal = detail::EnemyGoalCenter(player.team) - player.pos;
+			const float alignRatio = toOppGoal.LengthSq() > 1e-4f
+				? RS_CLAMP(toOppGoal.Normalized().Dot(player.rotMat.forward), 0.f, 1.f)
+				: 0.f;
+
+			const Vec posDiff(toBall.x, toBall.y, toBall.z * 2.f);
+			const float closeness = RS_CLAMP(150.f / (posDiff.Length() + 150.f), 0.f, 1.f);
+
+			return RS_CLAMP(
+				upness * bottomBallRatio * heightRatio * (0.25f + 0.75f * alignRatio) * closeness,
+				0.f,
+				1.f
+			);
+		}
+	};
+
+	/**
 	 * Standalone flip-reset reward: fires from any airborne state (without needing air dribbling)
 	 * whenever the car gains a fresh flip reset from touching the ball strictly above half goal-post height
 	 * (GOAL_HEIGHT * 0.5). Uncapped for chained resets after spending a flip.
@@ -982,9 +1121,7 @@ namespace RLGC {
 	 */
 	class FlipResetStrikeReward : public Reward {
 		static constexpr float kMinBallZ = CommonValues::GOAL_HEIGHT * 0.5f;
-		static constexpr float kMaxFlipStartDist = 320.f;
 		static constexpr float kPeakStrikeGoalSpeed = 1400.f;
-		static constexpr std::uint64_t kStrikeWindowTicks = 42ULL;
 
 		struct StrikeState {
 			bool armedReset = false;
@@ -993,9 +1130,21 @@ namespace RLGC {
 			std::uint64_t lastTick = 0;
 		};
 
+		float maxFlipStartDist;
+		std::uint64_t strikeWindowTicks;
+		float flipUseBonus;
 		std::unordered_map<std::uint32_t, StrikeState> states;
 
 	public:
+		explicit FlipResetStrikeReward(
+			float maxFlipStartDist = 320.f,
+			std::uint64_t strikeWindowTicks = 42ULL,
+			float flipUseBonus = 0.f
+		)
+			: maxFlipStartDist(maxFlipStartDist),
+			  strikeWindowTicks(strikeWindowTicks),
+			  flipUseBonus(flipUseBonus) {}
+
 		void Reset(const GameState&) override {
 			states.clear();
 		}
@@ -1018,36 +1167,39 @@ namespace RLGC {
 				entry.flipWindow = false;
 			}
 
+			float stepReward = 0.f;
 			if (entry.armedReset && player.prev) {
 				const bool startedFlip = (!player.prev->hasFlipped && player.hasFlipped)
 					|| (!player.prev->isFlipping && player.isFlipping);
 				if (startedFlip) {
 					entry.armedReset = false;
-					if ((state.ball.pos - player.pos).Length() <= kMaxFlipStartDist) {
+					if ((state.ball.pos - player.pos).Length() <= maxFlipStartDist) {
 						entry.flipWindow = true;
 						entry.flipTick = state.lastTickCount;
+						if (flipUseBonus > 0.f)
+							stepReward += flipUseBonus;
 					}
 				}
 			}
 
 			if (!entry.flipWindow)
-				return 0.f;
+				return stepReward;
 
-			if ((state.lastTickCount - entry.flipTick) > kStrikeWindowTicks
+			if ((state.lastTickCount - entry.flipTick) > strikeWindowTicks
 				|| detail::OpponentTouchedBall(player, state)) {
 				entry.flipWindow = false;
-				return 0.f;
+				return stepReward;
 			}
 
 			if (player.ballTouchedStep && state.ball.pos.z > kMinBallZ) {
 				entry.flipWindow = false;
 				const Vec toOppGoal = detail::EnemyGoalCenter(player.team) - state.ball.pos;
 				if (toOppGoal.LengthSq() <= 1e-4f)
-					return 0.f;
-				return RS_CLAMP(state.ball.vel.Dot(toOppGoal.Normalized()) / kPeakStrikeGoalSpeed, 0.f, 1.f);
+					return stepReward;
+				return stepReward + RS_CLAMP(state.ball.vel.Dot(toOppGoal.Normalized()) / kPeakStrikeGoalSpeed, 0.f, 1.f);
 			}
 
-			return 0.f;
+			return stepReward;
 		}
 	};
 
@@ -1077,10 +1229,12 @@ namespace RLGC {
 		};
 
 		float concedeScale;
+		bool armOpenAerials;
 		std::unordered_map<std::uint32_t, CarryTrack> tracks;
 
 	public:
-		explicit AirDribbleGoalReward(float concedeScale = -0.8f) : concedeScale(concedeScale) {}
+		explicit AirDribbleGoalReward(float concedeScale = -0.8f, bool armOpenAerials = false)
+			: concedeScale(concedeScale), armOpenAerials(armOpenAerials) {}
 
 		void Reset(const GameState&) override {
 			tracks.clear();
@@ -1160,6 +1314,16 @@ namespace RLGC {
 					const bool activeCloseCarry = distNow <= kCloseCarryDist && state.ball.vel.Dot(toOppGoalDir) > 0.f
 						&& entry.armedUntilTick >= state.lastTickCount;
 					if (forwardAirTouch || activeCloseCarry) {
+						entry.armedUntilTick = state.lastTickCount + kFinishGraceTicks;
+						entry.deadFloorTicks = 0;
+					}
+				}
+
+				if (armOpenAerials && !player.isOnGround && player.ballTouchedStep && state.ball.pos.z > 200.f) {
+					const bool towardGoal = toOppGoalDir.Dot(state.ball.vel) > 0.f;
+					const bool backboardShot = std::fabs(state.ball.pos.y) > CommonValues::BACK_WALL_Y - 800.f
+						&& state.ball.pos.z > kCrossbarZ;
+					if (towardGoal || backboardShot) {
 						entry.armedUntilTick = state.lastTickCount + kFinishGraceTicks;
 						entry.deadFloorTicks = 0;
 					}

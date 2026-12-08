@@ -66,4 +66,20 @@ namespace Carnage::Training {
 		return checkpointInterval > 0 && totalTimesteps > previousTimesteps
 			&& totalTimesteps / checkpointInterval > previousTimesteps / checkpointInterval;
 	}
+
+	inline constexpr std::uint64_t kPhase2TempRampStartTimesteps = 4'000'000'000ULL;
+	inline constexpr std::uint64_t kPhase2TempRampEndTimesteps = 4'500'000'000ULL;
+	inline constexpr float kPhase2TempStart = 1.25f;
+	inline constexpr float kPhase2TempEnd = 1.05f;
+
+	/// Computes the Phase 2 policy temperature linearly ramped over [kPhase2TempRampStartTimesteps, kPhase2TempRampEndTimesteps].
+	constexpr float Phase2PolicyTemperature(std::uint64_t totalTimesteps) {
+		if (totalTimesteps <= kPhase2TempRampStartTimesteps)
+			return kPhase2TempStart;
+		if (totalTimesteps >= kPhase2TempRampEndTimesteps)
+			return kPhase2TempEnd;
+		const double progress = static_cast<double>(totalTimesteps - kPhase2TempRampStartTimesteps)
+			/ static_cast<double>(kPhase2TempRampEndTimesteps - kPhase2TempRampStartTimesteps);
+		return static_cast<float>(kPhase2TempStart + (kPhase2TempEnd - kPhase2TempStart) * progress);
+	}
 }

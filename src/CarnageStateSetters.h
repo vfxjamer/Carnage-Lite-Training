@@ -1,11 +1,65 @@
 #pragma once
 
+#include <RLGymCPP/CommonValues.h>
 #include <RLGymCPP/Math.h>
 #include <RLGymCPP/StateSetters/StateSetter.h>
 
 #include <algorithm>
+#include <cmath>
 
 namespace RLGC {
+	namespace StateSetterDetail {
+		/**
+		 * Builds a normalized right-handed RotMat facing forwardDir with up aligned toward upHint.
+		 * Falls back safely if forwardDir or upHint are degenerate or nearly collinear.
+		 */
+		inline RotMat LookAtSafe(const Vec& forwardDir, const Vec& upHint) {
+			const float forwardLen = forwardDir.Length();
+			const Vec f = forwardLen > 1e-4f ? (forwardDir / forwardLen) : Vec(1.f, 0.f, 0.f);
+
+			const float upLen = upHint.Length();
+			Vec up = upLen > 1e-4f ? (upHint / upLen) : Vec(0.f, 0.f, 1.f);
+			if (std::abs(f.Dot(up)) > 0.99f)
+				up = std::abs(f.z) < 0.9f ? Vec(0.f, 0.f, 1.f) : Vec(1.f, 0.f, 0.f);
+
+			const Vec tr = up.Cross(f);
+			const float trLen = tr.Length();
+			if (trLen <= 1e-4f)
+				return RotMat::GetIdentity();
+
+			const Vec u = f.Cross(tr / trLen).Normalized();
+			const Vec r = u.Cross(f).Normalized();
+			return RotMat(f, r, u);
+		}
+
+		/**
+		 * Builds a grounded CarState at pos facing targetPos in XY with forward speed and boost.
+		 */
+		inline CarState MakeGroundCarToward(
+			const Vec& pos,
+			const Vec& targetPos,
+			float speed,
+			float boost
+		) {
+			const float dx = targetPos.x - pos.x;
+			const float dy = targetPos.y - pos.y;
+			const float yaw = (std::abs(dx) > 1e-4f || std::abs(dy) > 1e-4f)
+				? std::atan2(dy, dx)
+				: 0.f;
+
+			CarState state = {};
+			state.pos = Vec(pos.x, pos.y, 17.f);
+			state.vel = Vec(std::cos(yaw) * speed, std::sin(yaw) * speed, 0.f);
+			state.rotMat = Angle(yaw, 0.f, 0.f).ToRotMat();
+			state.boost = boost;
+			state.isOnGround = true;
+			for (bool& contact : state.wheelsWithContact)
+				contact = true;
+			state.isSupersonic = speed >= CommonValues::SUPERSONIC_THRESHOLD;
+			return state;
+		}
+	}
+
 	class ProceduralMidGameState : public StateSetter {
 	public:
 		void ResetArena(Arena* arena) override {
@@ -78,6 +132,238 @@ namespace RLGC {
 				state.boost = RocketSim::Math::RandFloat(40, 100);
 				state.isOnGround = true;
 				car->SetState(state);
+			}
+		}
+	};
+
+	/**
+	 * Spawns a playable mid-air shot / ground-to-air pop scenario suitable for 1v1 and 2v2.
+	 * Randomizes attacking team, places the ball in an ascending midfield/attacking arc,
+	 * launches or positions the slot-0 attacker behind/under the ball, and positions
+	 * extra attackers and defenders in valid field bounds.
+	 */
+	class AerialShotState : public StateSetter {
+	public:
+		void ResetArena(Arena* arena) override {
+			arena->ResetToRandomKickoff();
+
+			const Team attackTeam = RocketSim::Math::RandFloat() < 0.5f ? Team::BLUE : Team::ORANGE;
+			const float dir = attackTeam == Team::BLUE ? 1.f : -1.f;
+			const float maxPlayableY = CommonValues::BACK_WALL_Y - 500.f;
+
+			BallState ball = {};
+			ball.pos = Vec(
+				RocketSim::Math::RandFloat(-1800.f, 1800.f),
+				std::clamp(RocketSim::Math::RandFloat(-1200.f, 2200.f) * dir, -maxPlayableY, maxPlayableY),
+				RocketSim::Math::RandFloat(320.f, 950.f)
+			);
+			ball.vel = Vec(
+				RocketSim::Math::RandFloat(-350.f, 350.f),
+				RocketSim::Math::RandFloat(350.f, 950.f) * dir,
+				RocketSim::Math::RandFloat(220.f, 580.f)
+			);
+			ball.angVel = Vec(
+				RocketSim::Math::RandFloat(-2.f, 2.f),
+				RocketSim::Math::RandFloat(-2.f, 2.f),
+				RocketSim::Math::RandFloat(-2.f, 2.f)
+			);
+			arena->ball->SetState(ball);
+
+			int teamSlots[2] = { 0, 0 };
+			for (Car* car : arena->_cars) {
+				const int teamIdx = car->team == Team::BLUE ? 0 : 1;
+				const int slot = teamSlots[teamIdx]++;
+
+				if (car->team == attackTeam && slot == 0) {
+					const float carX = std::clamp(
+						ball.pos.x + RocketSim::Math::RandFloat(-350.f, 350.f),
+						-3500.f,
+						3500.f
+					);
+					const float carY = std::clamp(
+						ball.pos.y - dir * RocketSim::Math::RandFloat(450.f, 1050.f),
+						-4600.f,
+						4600.f
+					);
+					const bool launched = RocketSim::Math::RandFloat() < 0.30f;
+					const float carZ = launched ? RocketSim::Math::RandFloat(150.f, 450.f) : 17.f;
+					const bool onGround = carZ <= 20.f;
+
+					const float dx = ball.pos.x - carX;
+					const float dy = ball.pos.y - carY;
+					const float yaw = (std::abs(dx) > 1e-4f || std::abs(dy) > 1e-4f)
+						? std::atan2(dy, dx)
+						: (dir > 0.f ? 1.57079633f : -1.57079633f);
+					const float speed = RocketSim::Math::RandFloat(550.f, 1200.f);
+
+					CarState state = {};
+					state.pos = Vec(carX, carY, carZ);
+					state.isOnGround = onGround;
+					state.hasJumped = !onGround;
+					state.boost = RocketSim::Math::RandFloat(65.f, 100.f);
+
+					if (onGround) {
+						state.rotMat = Angle(yaw, 0.f, 0.f).ToRotMat();
+						state.vel = Vec(std::cos(yaw) * speed, std::sin(yaw) * speed, 0.f);
+						for (bool& contact : state.wheelsWithContact)
+							contact = true;
+					} else {
+						const float horizDist = std::max(1.f, std::hypot(dx, dy));
+						const float pitch = std::clamp(std::atan2(ball.pos.z - carZ, horizDist), 0.05f, 0.55f);
+						state.rotMat = Angle(yaw, pitch, 0.f).ToRotMat();
+						state.vel = Vec(
+							std::cos(yaw) * speed,
+							std::sin(yaw) * speed,
+							RocketSim::Math::RandFloat(150.f, 320.f)
+						);
+					}
+					state.isSupersonic = state.vel.Length() >= CommonValues::SUPERSONIC_THRESHOLD;
+					car->SetState(state);
+				} else if (car->team == attackTeam) {
+					const float sideSign = (slot % 2 == 1)
+						? (ball.pos.x >= 0.f ? -1.f : 1.f)
+						: (ball.pos.x >= 0.f ? 1.f : -1.f);
+					const float carX = std::clamp(
+						ball.pos.x + sideSign * RocketSim::Math::RandFloat(700.f, 1600.f),
+						-3500.f,
+						3500.f
+					);
+					const float carY = std::clamp(
+						ball.pos.y - dir * RocketSim::Math::RandFloat(1200.f, 2200.f),
+						-4600.f,
+						4600.f
+					);
+					car->SetState(StateSetterDetail::MakeGroundCarToward(
+						Vec(carX, carY, 17.f),
+						ball.pos,
+						RocketSim::Math::RandFloat(350.f, 800.f),
+						RocketSim::Math::RandFloat(40.f, 100.f)
+					));
+				} else {
+					const float defX = (slot == 0)
+						? std::clamp(ball.pos.x * 0.4f + RocketSim::Math::RandFloat(-650.f, 650.f), -3500.f, 3500.f)
+						: std::clamp(
+							-ball.pos.x * 0.3f + (slot % 2 == 1 ? -1.f : 1.f) * RocketSim::Math::RandFloat(400.f, 1100.f),
+							-3500.f,
+							3500.f
+						);
+					const float defYOffset = (slot == 0)
+						? RocketSim::Math::RandFloat(1400.f, 2400.f)
+						: RocketSim::Math::RandFloat(2000.f, 3200.f);
+					const float defY = std::clamp(ball.pos.y + dir * defYOffset, -4600.f, 4600.f);
+					car->SetState(StateSetterDetail::MakeGroundCarToward(
+						Vec(defX, defY, 17.f),
+						ball.pos,
+						RocketSim::Math::RandFloat(0.f, 500.f),
+						RocketSim::Math::RandFloat(40.f, 100.f)
+					));
+				}
+			}
+		}
+	};
+
+	/**
+	 * Spawns a side-wall air-dribble setup suitable for 1v1 and 2v2.
+	 * Randomizes attacking team and side wall, pops the ball upward/inward along the wall,
+	 * places the slot-0 attacker on or approaching the wall below/behind the ball with a
+	 * normalized wall-aligned RotMat, and places remaining cars safely in midfield/defense.
+	 */
+	class WallAirDribbleState : public StateSetter {
+	public:
+		void ResetArena(Arena* arena) override {
+			arena->ResetToRandomKickoff();
+
+			const Team attackTeam = RocketSim::Math::RandFloat() < 0.5f ? Team::BLUE : Team::ORANGE;
+			const float dir = attackTeam == Team::BLUE ? 1.f : -1.f;
+			const float side = RocketSim::Math::RandFloat() < 0.5f ? -1.f : 1.f;
+
+			BallState ball = {};
+			ball.pos = Vec(
+				side * RocketSim::Math::RandFloat(3500.f, 3950.f),
+				RocketSim::Math::RandFloat(-1200.f, 1800.f) * dir,
+				RocketSim::Math::RandFloat(280.f, 750.f)
+			);
+			ball.vel = Vec(
+				-side * RocketSim::Math::RandFloat(120.f, 420.f),
+				dir * RocketSim::Math::RandFloat(500.f, 1050.f),
+				RocketSim::Math::RandFloat(320.f, 680.f)
+			);
+			ball.angVel = Vec(
+				RocketSim::Math::RandFloat(-2.f, 2.f),
+				RocketSim::Math::RandFloat(-2.f, 2.f),
+				RocketSim::Math::RandFloat(-2.f, 2.f)
+			);
+			arena->ball->SetState(ball);
+
+			int teamSlots[2] = { 0, 0 };
+			for (Car* car : arena->_cars) {
+				const int teamIdx = car->team == Team::BLUE ? 0 : 1;
+				const int slot = teamSlots[teamIdx]++;
+
+				if (car->team == attackTeam && slot == 0) {
+					const bool onWall = RocketSim::Math::RandFloat() < 0.65f;
+					const float carX = onWall
+						? side * (CommonValues::SIDE_WALL_X - 46.f)
+						: side * RocketSim::Math::RandFloat(3200.f, 3650.f);
+					const float carY = ball.pos.y - dir * RocketSim::Math::RandFloat(250.f, 550.f);
+					const float carZ = onWall
+						? std::clamp(ball.pos.z - RocketSim::Math::RandFloat(80.f, 220.f), 180.f, 700.f)
+						: 17.f;
+
+					CarState state = {};
+					state.pos = Vec(carX, carY, carZ);
+
+					Vec forwardDir;
+					Vec upHint;
+					if (onWall) {
+						forwardDir = Vec(0.f, ball.pos.y - carY, ball.pos.z - carZ);
+						upHint = Vec(-side, 0.f, 0.f);
+					} else {
+						forwardDir = Vec(ball.pos.x - carX, ball.pos.y - carY, 0.f);
+						upHint = Vec(0.f, 0.f, 1.f);
+					}
+					state.rotMat = StateSetterDetail::LookAtSafe(forwardDir, upHint);
+
+					const float speed = RocketSim::Math::RandFloat(700.f, 1350.f);
+					state.vel = state.rotMat.forward * speed;
+					state.boost = RocketSim::Math::RandFloat(75.f, 100.f);
+					state.isOnGround = true;
+					for (bool& contact : state.wheelsWithContact)
+						contact = true;
+					state.isSupersonic = speed >= CommonValues::SUPERSONIC_THRESHOLD;
+					car->SetState(state);
+				} else if (car->team == attackTeam) {
+					const float carX = std::clamp(
+						-side * RocketSim::Math::RandFloat(300.f, 1500.f),
+						-3500.f,
+						3500.f
+					);
+					const float carY = std::clamp(
+						ball.pos.y - dir * RocketSim::Math::RandFloat(900.f, 1900.f),
+						-4600.f,
+						4600.f
+					);
+					car->SetState(StateSetterDetail::MakeGroundCarToward(
+						Vec(carX, carY, 17.f),
+						ball.pos,
+						RocketSim::Math::RandFloat(300.f, 750.f),
+						RocketSim::Math::RandFloat(40.f, 100.f)
+					));
+				} else {
+					const float carX = (slot == 0)
+						? std::clamp(side * RocketSim::Math::RandFloat(300.f, 1600.f), -3500.f, 3500.f)
+						: std::clamp(-side * RocketSim::Math::RandFloat(200.f, 1100.f), -3500.f, 3500.f);
+					const float carYOffset = (slot == 0)
+						? RocketSim::Math::RandFloat(1400.f, 2600.f)
+						: RocketSim::Math::RandFloat(2000.f, 3200.f);
+					const float carY = std::clamp(ball.pos.y + dir * carYOffset, -4600.f, 4600.f);
+					car->SetState(StateSetterDetail::MakeGroundCarToward(
+						Vec(carX, carY, 17.f),
+						ball.pos,
+						RocketSim::Math::RandFloat(0.f, 500.f),
+						RocketSim::Math::RandFloat(40.f, 100.f)
+					));
+				}
 			}
 		}
 	};

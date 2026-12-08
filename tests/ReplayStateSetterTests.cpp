@@ -1,3 +1,4 @@
+#include "CarnageStateSetters.h"
 #include "ReplayStateSetter.h"
 
 #include <cmath>
@@ -6,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -76,6 +78,57 @@ namespace {
 			true
 		};
 		return frame;
+	}
+
+	bool IsFiniteVec(const Vec& v) {
+		return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+	}
+
+	bool IsOrthonormalRotMat(const RotMat& m) {
+		if (!IsFiniteVec(m.forward) || !IsFiniteVec(m.right) || !IsFiniteVec(m.up))
+			return false;
+		if (std::abs(m.forward.Length() - 1.f) > 1e-3f)
+			return false;
+		if (std::abs(m.right.Length() - 1.f) > 1e-3f)
+			return false;
+		if (std::abs(m.up.Length() - 1.f) > 1e-3f)
+			return false;
+		if (std::abs(m.forward.Dot(m.right)) > 1e-3f)
+			return false;
+		if (std::abs(m.forward.Dot(m.up)) > 1e-3f)
+			return false;
+		if (std::abs(m.right.Dot(m.up)) > 1e-3f)
+			return false;
+		return true;
+	}
+
+	bool AreArenaEntitiesValid(const Arena* arena) {
+		const BallState ball = arena->ball->GetState();
+		if (!IsFiniteVec(ball.pos) || !IsFiniteVec(ball.vel) || !IsFiniteVec(ball.angVel))
+			return false;
+		if (std::abs(ball.pos.x) > RLGC::CommonValues::SIDE_WALL_X
+			|| std::abs(ball.pos.y) >= RLGC::CommonValues::BACK_WALL_Y - RLGC::CommonValues::BALL_RADIUS
+			|| ball.pos.z < RLGC::CommonValues::BALL_RADIUS
+			|| ball.pos.z > RLGC::CommonValues::CEILING_Z)
+			return false;
+
+		for (Car* car : arena->_cars) {
+			const CarState cs = car->GetState();
+			if (!IsFiniteVec(cs.pos) || !IsFiniteVec(cs.vel) || !IsFiniteVec(cs.angVel))
+				return false;
+			if (!IsOrthonormalRotMat(cs.rotMat))
+				return false;
+			if (std::abs(cs.pos.x) > RLGC::CommonValues::SIDE_WALL_X
+				|| std::abs(cs.pos.y) > RLGC::CommonValues::BACK_WALL_Y
+				|| cs.pos.z < 10.f
+				|| cs.pos.z > RLGC::CommonValues::CEILING_Z)
+				return false;
+			if (cs.vel.Length() > RLGC::CommonValues::CAR_MAX_SPEED)
+				return false;
+			if (cs.boost <= 0.f || cs.boost > 100.f)
+				return false;
+		}
+		return true;
 	}
 }
 
@@ -187,6 +240,33 @@ int main() {
 		threwOnMissing = true;
 	}
 	CHECK(threwOnMissing);
+
+	// Verify AerialShotState and WallAirDribbleState using mesh-free THE_VOID Arena.
+	RocketSim::InitFromMem({}, true);
+
+	AerialShotState aerialSetter;
+	WallAirDribbleState wallSetter;
+	for (int playersPerTeam = 1; playersPerTeam <= 2; playersPerTeam++) {
+		std::unique_ptr<Arena> arena(Arena::Create(GameMode::THE_VOID));
+		for (int i = 0; i < playersPerTeam; i++) {
+			arena->AddCar(Team::BLUE);
+			arena->AddCar(Team::ORANGE);
+		}
+
+		for (int iter = 0; iter < 16; iter++) {
+			aerialSetter.ResetArena(arena.get());
+			CHECK(AreArenaEntitiesValid(arena.get()));
+			const BallState aerialBall = arena->ball->GetState();
+			CHECK(std::abs(aerialBall.pos.x) <= 1800.f);
+			CHECK(aerialBall.pos.z >= 320.f && aerialBall.pos.z <= 950.f);
+
+			wallSetter.ResetArena(arena.get());
+			CHECK(AreArenaEntitiesValid(arena.get()));
+			const BallState wallBall = arena->ball->GetState();
+			CHECK(std::abs(wallBall.pos.x) >= 3500.f && std::abs(wallBall.pos.x) <= 3950.f);
+			CHECK(wallBall.pos.z >= 280.f && wallBall.pos.z <= 750.f);
+		}
+	}
 
 	return 0;
 }
