@@ -1310,6 +1310,13 @@ int main() {
 		state.ball.vel = Vec(0.f, 900.f, 100.f);
 		state.lastTickCount = 56;
 		CHECK(chaseLow.GetReward(p, state, false) > 0.5f);
+
+		// Widening distance after an open-field air hit must NOT penalize (returns 0, not negative).
+		p.pos = Vec(0.f, 200.f, 360.f);
+		state.ball.pos = Vec(0.f, 700.f, 520.f);
+		state.ball.vel = Vec(0.f, 1800.f, 150.f);
+		state.lastTickCount = 64;
+		CHECK(std::abs(chaseLow.GetReward(p, state, false)) < 1e-6f);
 	}
 
 	{

@@ -826,6 +826,7 @@ namespace RLGC {
 			float prevBallGoalDist = 0.f;
 			bool hasWallSample = false;
 			bool chaseActive = false;
+			bool armedByWallPop = false;
 			bool hasPrevDist = false;
 			bool leftSurface = false;
 		};
@@ -839,9 +840,11 @@ namespace RLGC {
 			std::uint64_t tick,
 			float distNow,
 			float ballGoalDistNow,
-			bool leftSurface
+			bool leftSurface,
+			bool armedByWallPop
 		) {
 			entry.chaseActive = true;
+			entry.armedByWallPop = armedByWallPop;
 			entry.popTick = tick;
 			entry.carryDeadlineTick = tick + kChaseWindowTicks;
 			entry.prevDist = distNow;
@@ -898,7 +901,7 @@ namespace RLGC {
 					kPeakInwardSpeed
 				);
 				if (setupScore > 0.f) {
-					ArmChase(entry, state.lastTickCount, distNow, ballGoalDistNow, !player.isOnGround);
+					ArmChase(entry, state.lastTickCount, distNow, ballGoalDistNow, !player.isOnGround, true);
 					return 0.f;
 				}
 			}
@@ -911,7 +914,7 @@ namespace RLGC {
 				&& toOppGoal.LengthSq() > 1e-4f) {
 				const Vec toOppGoalDir = toOppGoal.Normalized();
 				if (toOppGoalDir.Dot(state.ball.vel) > 0.f) {
-					ArmChase(entry, state.lastTickCount, distNow, ballGoalDistNow, true);
+					ArmChase(entry, state.lastTickCount, distNow, ballGoalDistNow, true, false);
 					return 0.f;
 				}
 			}
@@ -970,14 +973,14 @@ namespace RLGC {
 			const float goalProgressScore = RS_MAX(ballGoalProgress, goalDirSpeed * 0.95f);
 
 			if (goalProgressScore < -0.05f)
-				return RS_MIN(0.f, goalProgressScore);
+				return entry.armedByWallPop ? RS_MIN(0.f, goalProgressScore) : 0.f;
 
 			if (distNow <= kCloseCarryDist)
 				return RS_CLAMP(0.15f + 0.85f * RS_CLAMP(goalProgressScore, 0.f, 1.f), 0.f, 1.f);
 
 			const float rate = RS_CLAMP(deltaDist / maxStepMove, -1.f, 1.f);
 			if (deltaDist < 0.f)
-				return rate;
+				return entry.armedByWallPop ? rate : 0.f;
 
 			const float closeness = 1.f - RS_CLAMP(
 				(distNow - kCloseCarryDist) / kClosenessFalloffDist,
