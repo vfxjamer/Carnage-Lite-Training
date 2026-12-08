@@ -87,7 +87,8 @@ namespace {
 			add("GoalAndConcede", new GoalReward(earlyWeights.concedeScale), earlyWeights.goalWeight);
 			add("GoalSpeed", new GoalSpeedReward(), 100.0f);
 			add("AirDribbleGoal", new AirDribbleGoalReward(-0.8f), 50.0f);
-			add("BoostPickup", new PickupBoostReward(), 5.0f, 1.0f);
+			add("BoostPickup", new CarnageBoostPickupReward(), 5.0f, 1.0f);
+			add("SaveBoost", new SaveBoostReward(0.5f), 0.04f);
 			add("wave dash", new WaveDashReward(), 10.0f);
 			add("wall wavedash", new WallWaveDashReward(), 15.0f);
 			add("SupersonicBurst", new SupersonicBurstTickDecayReward(), 5.0f);

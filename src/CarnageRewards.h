@@ -188,6 +188,33 @@ namespace RLGC {
 	};
 
 	/**
+	 * Boost pickup reward with a small-pad floor: preserves PickupBoostReward's
+	 * sqrt(boost / 100) delta while lifting 12-boost small pads to at least
+	 * kMinSmallPadReward (0.35 of a 0 -> 100 big pad, scaled linearly for partial
+	 * top-offs under 12 boost) so bots actively route over small pads.
+	 */
+	class CarnageBoostPickupReward : public Reward {
+		static constexpr float kSmallPadAmount = 12.f;
+		static constexpr float kMinSmallPadReward = 0.35f;
+
+	public:
+		float GetReward(const Player& player, const GameState&, bool) override {
+			if (!player.prev || player.isDemoed || player.prev->isDemoed)
+				return 0.f;
+
+			const float prevBoost = RS_CLAMP(player.prev->boost, 0.f, 100.f);
+			const float curBoost = RS_CLAMP(player.boost, 0.f, 100.f);
+			const float gain = curBoost - prevBoost;
+			if (gain <= 0.f)
+				return 0.f;
+
+			const float sqrtGain = std::sqrt(curBoost / 100.f) - std::sqrt(prevBoost / 100.f);
+			const float padFloor = kMinSmallPadReward * RS_CLAMP(gain / kSmallPadAmount, 0.f, 1.f);
+			return RS_MAX(sqrtGain, padFloor);
+		}
+	};
+
+	/**
 	 * Rewards the scoring team linearly interpolated by ball speed at goal time
 	 * between 1 km/h (0.0) and 216 km/h (1.0; yields 10.0 at weight 10.0).
 	 */

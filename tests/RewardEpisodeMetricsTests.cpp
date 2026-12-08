@@ -1112,5 +1112,41 @@ int main() {
 		CHECK(stats.teams[1].weightedTotal < 0.0);
 	}
 
+	{
+		// Verify small-pad boost floor pays >= 0.35 on +12 pickups across mid/high boost levels.
+		RLGC::CarnageBoostPickupReward boostPickup;
+		RLGC::GameState state;
+		RLGC::Player prevP, curP;
+		prevP.carId = 1;
+		curP.carId = 1;
+		curP.prev = &prevP;
+
+		// Big pad 0 -> 100 keeps full 1.0 sqrt delta.
+		prevP.boost = 0.f;
+		curP.boost = 100.f;
+		CHECK(std::abs(boostPickup.GetReward(curP, state, false) - 1.0f) < 1e-5f);
+
+		// Small pad at 50 -> 62 pays 0.35 floor instead of 0.080 sqrt delta.
+		prevP.boost = 50.f;
+		curP.boost = 62.f;
+		CHECK(std::abs(boostPickup.GetReward(curP, state, false) - 0.35f) < 1e-5f);
+
+		// Small pad at 80 -> 92 pays 0.35 floor instead of 0.065 sqrt delta.
+		prevP.boost = 80.f;
+		curP.boost = 92.f;
+		CHECK(std::abs(boostPickup.GetReward(curP, state, false) - 0.35f) < 1e-5f);
+
+		// Partial top-off 96 -> 100 (+4) scales floor proportionally (4/12 * 0.35).
+		prevP.boost = 96.f;
+		curP.boost = 100.f;
+		CHECK(std::abs(boostPickup.GetReward(curP, state, false) - (0.35f / 3.f)) < 1e-5f);
+
+		// Demo respawn does not trigger boost pickup reward.
+		prevP.isDemoed = true;
+		prevP.boost = 0.f;
+		curP.boost = 33.f;
+		CHECK(std::abs(boostPickup.GetReward(curP, state, false)) < 1e-6f);
+	}
+
 	return 0;
 }
