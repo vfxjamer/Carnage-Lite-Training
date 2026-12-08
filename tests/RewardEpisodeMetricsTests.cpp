@@ -1148,5 +1148,74 @@ int main() {
 		CHECK(std::abs(boostPickup.GetReward(curP, state, false)) < 1e-6f);
 	}
 
+	{
+		// Verify AerialContactReward (Nexto + Opti hybrid): no free air points without ball contact,
+		// catches quick single-jump hits > 120 uu, scales with open-field wall distance and consecutive touches.
+		RLGC::AerialContactReward aerialContact;
+		RLGC::GameState state;
+		state.lastTickCount = 100;
+		aerialContact.Reset(state);
+
+		RLGC::Player p;
+		p.carId = 1;
+		p.pos = Vec(0.f, 0.f, 70.f);
+		p.isOnGround = false;
+		p.ballTouchedStep = false;
+		state.ball.pos = Vec(0.f, 0.f, 1000.f);
+		// Empty airborne step must pay strictly 0.
+		CHECK(std::abs(aerialContact.GetReward(p, state, false)) < 1e-6f);
+
+		// Ground touch and low ball <= 120 uu must pay 0.
+		p.ballTouchedStep = true;
+		p.isOnGround = true;
+		CHECK(std::abs(aerialContact.GetReward(p, state, false)) < 1e-6f);
+		p.isOnGround = false;
+		state.ball.pos = Vec(0.f, 0.f, 120.f);
+		CHECK(std::abs(aerialContact.GetReward(p, state, false)) < 1e-6f);
+
+		// Quick single-jump touch at ball.z = 180 (even low airTime) pays positive immediately.
+		state.lastTickCount = 108;
+		p.airTime = 0.05f;
+		p.pos = Vec(0.f, 0.f, 90.f);
+		state.ball.pos = Vec(0.f, 0.f, 180.f);
+		const float lowJumpVal = aerialContact.GetReward(p, state, false);
+		CHECK(lowJumpVal > 0.f);
+
+		// Mid-air non-touch step must NOT reset consecutive aerial touch streak.
+		state.lastTickCount = 116;
+		p.ballTouchedStep = false;
+		p.pos = Vec(0.f, 0.f, 950.f);
+		state.ball.pos = Vec(0.f, 0.f, 1000.f);
+		CHECK(std::abs(aerialContact.GetReward(p, state, false)) < 1e-6f);
+
+		// Compare 1st open-field touch on car 2 vs wall-adjacent touch on car 3 at equal height.
+		RLGC::Player openCar = p;
+		openCar.carId = 2;
+		openCar.ballTouchedStep = true;
+		openCar.pos = Vec(0.f, 0.f, 950.f);
+		RLGC::Player wallCar = openCar;
+		wallCar.carId = 3;
+		wallCar.pos = Vec(4050.f, 0.f, 950.f);
+		const float openFirst = aerialContact.GetReward(openCar, state, false);
+		const float wallFirst = aerialContact.GetReward(wallCar, state, false);
+		CHECK(openFirst > wallFirst && wallFirst > 0.f);
+
+		// 2nd consecutive airborne touch without landing increases reward via Opti combo scaling (~1.392x).
+		state.lastTickCount = 124;
+		const float openSecond = aerialContact.GetReward(openCar, state, false);
+		CHECK(openSecond > openFirst * 1.35f);
+
+		// Landing resets streak back to 1.0x on the next airborne touch.
+		state.lastTickCount = 132;
+		openCar.ballTouchedStep = false;
+		openCar.isOnGround = true;
+		CHECK(std::abs(aerialContact.GetReward(openCar, state, false)) < 1e-6f);
+		state.lastTickCount = 140;
+		openCar.isOnGround = false;
+		openCar.ballTouchedStep = true;
+		const float afterLandFirst = aerialContact.GetReward(openCar, state, false);
+		CHECK(std::abs(afterLandFirst - openFirst) < 1e-5f);
+	}
+
 	return 0;
 }

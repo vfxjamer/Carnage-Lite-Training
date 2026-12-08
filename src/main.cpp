@@ -83,7 +83,9 @@ namespace {
 
 		if (phase == 2) {
 			add("TouchBall", new TouchBallTickDecayReward(), earlyWeights.touchBall);
-			add("InAir", new AirReward(), earlyWeights.inAir);
+			if (earlyWeights.inAir > 0.f)
+				add("InAir", new AirReward(), earlyWeights.inAir);
+			add("Energy", new EnergyReward(), 0.15f, 1.0f);
 			add("GoalAndConcede", new GoalReward(earlyWeights.concedeScale), earlyWeights.goalWeight);
 			add("GoalSpeed", new GoalSpeedReward(), 100.0f);
 			add("AirDribbleGoal", new AirDribbleGoalReward(-0.8f), 50.0f);
@@ -99,7 +101,7 @@ namespace {
 			add("AirDribbleChase", new AirDribbleChaseReward(), 5.0f);
 			add("FlipReset", new FlipResetReward(), 25.0f);
 			add("FlipResetStrike", new FlipResetStrikeReward(), 50.0f);
-			add("AirTouch", new AirTouchReward(), earlyWeights.airTouch, 0.8f);
+			add("AirTouch", new AerialContactReward(), earlyWeights.airTouch, 0.8f);
 			return result;
 		}
 
@@ -108,7 +110,7 @@ namespace {
 		add("StrongTouch", new StrongTouchReward(), phase3 ? 15.f : phase4 ? 10.f : 8.f);
 		add("SpeedTowardBall", new SpeedTowardBallReward(), phase3 ? 0.3f : 0.2f);
 		add("FaceBall", new FaceBallReward(), phase3 ? 0.03f : 0.02f);
-		add("InAir", new AirReward(), phase3 ? 0.02f : 0.01f);
+		add("Energy", new EnergyReward(), 0.10f, 1.0f);
 		add("BallVelocityTowardGoal", new VelocityBallToGoalReward(), 1.5f);
 		add("GoalAndConcede", new GoalReward(-0.8f), 60.f);
 		add("GoalSpeed", new GoalSpeedReward(), 10.0f);
@@ -119,7 +121,7 @@ namespace {
 		add("AirApproach", new AirApproachReward(), 1.5f);
 		add("FlipReset", new FlipResetReward(), 6.0f);
 		add("FlipResetStrike", new FlipResetStrikeReward(), 15.0f);
-		add("AirTouch", new AirTouchReward(), phase3 || phase4 ? 25.f : 15.f);
+		add("AirTouch", new AerialContactReward(), phase3 || phase4 ? 25.f : 15.f, 0.8f);
 		add("DemoOrBump", new DemoBumpReward(), 10.f);
 		return result;
 	}

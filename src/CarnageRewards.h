@@ -460,6 +460,90 @@ namespace RLGC {
 	};
 
 	/**
+	 * Nexto + Opti hybrid aerial contact reward:
+	 * - Pays strictly on airborne ball touches above kMinBallZ (120 uu), eliminating free InAir step farming.
+	 * - Combines Opti's low jump-touch ramp (catching crisp single-jump hits > 120 uu immediately)
+	 *   with Nexto's squared cube-root avgHeight scaling and open-field wall-distance multiplier.
+	 * - Scales consecutive airborne touches upward (Opti cons_air_touches streak) up to 2.0x.
+	 */
+	class AerialContactReward : public Reward {
+		static constexpr float kMinBallZ = 120.f;
+		static constexpr float kMaxBallZ = CommonValues::CEILING_Z - CommonValues::BALL_RADIUS;
+		static constexpr float kDribbleHeightZ = 150.f;
+
+		struct StreakState {
+			int consTouches = 0;
+			std::uint64_t lastTick = 0;
+		};
+
+		std::unordered_map<std::uint32_t, StreakState> streaks;
+
+		static float DistToClosestWall(float x, float y) {
+			const float absX = std::fabs(x);
+			const float absY = std::fabs(y);
+			const float distSideWall = std::fabs(CommonValues::SIDE_WALL_X - absX);
+			const float distBackWall = std::fabs(CommonValues::BACK_WALL_Y - absY);
+
+			constexpr float x1 = CommonValues::SIDE_WALL_X - 1152.f;
+			constexpr float y1 = CommonValues::BACK_WALL_Y;
+			constexpr float x2 = CommonValues::SIDE_WALL_X;
+			constexpr float y2 = CommonValues::BACK_WALL_Y - 1152.f;
+			constexpr float segX = x2 - x1;
+			constexpr float segY = y2 - y1;
+			constexpr float lenSq = segX * segX + segY * segY;
+
+			const float param = RS_CLAMP(((absX - x1) * segX + (absY - y1) * segY) / lenSq, 0.f, 1.f);
+			const float dx = absX - (x1 + param * segX);
+			const float dy = absY - (y1 + param * segY);
+			const float distCornerWall = std::sqrt(dx * dx + dy * dy);
+			return RS_MIN(distSideWall, RS_MIN(distBackWall, distCornerWall));
+		}
+
+	public:
+		void Reset(const GameState&) override {
+			streaks.clear();
+		}
+
+		float GetReward(const Player& player, const GameState& state, bool) override {
+			auto& entry = streaks[player.carId];
+			if (state.lastTickCount < entry.lastTick)
+				entry = {};
+			entry.lastTick = state.lastTickCount;
+
+			if (player.isDemoed || player.isOnGround || (player.ballTouchedStep && state.ball.pos.z <= kMinBallZ)) {
+				entry.consTouches = 0;
+				return 0.f;
+			}
+
+			if (!player.ballTouchedStep)
+				return 0.f;
+
+			entry.consTouches++;
+
+			const float lowJumpFrac = RS_CLAMP((state.ball.pos.z - kMinBallZ) / (kMaxBallZ - kMinBallZ), 0.f, 1.f);
+			const float avgHeight = 0.5f * (player.pos.z + state.ball.pos.z);
+			const float hx = std::cbrt(RS_CLAMP(
+				(avgHeight - kDribbleHeightZ) / (CommonValues::CEILING_Z - kDribbleHeightZ),
+				0.f,
+				1.f
+			));
+			const float highAirFrac = hx * hx;
+			const float baseHeight = RS_CLAMP(0.25f * lowJumpFrac + 0.75f * highAirFrac, 0.f, 1.f);
+
+			const float wallDistFrac = 1.f - std::exp(
+				-DistToClosestWall(player.pos.x, player.pos.y) / CommonValues::CAR_MAX_SPEED
+			);
+			const float wallScale = 0.7f + 0.3f * wallDistFrac;
+
+			const float comboScale = entry.consTouches > 1
+				? (1.f + RS_MIN(std::pow(1.4f, static_cast<float>(entry.consTouches)), 5.f) / 5.f)
+				: 1.f;
+
+			return baseHeight * wallScale * comboScale;
+		}
+	};
+
+	/**
 	 * Dense aerial bridge: rewards velocity toward the ball while airborne
 	 * and the ball sits strictly above full goal height (GOAL_HEIGHT = 642.775 uu),
 	 * scaling linearly from 0 at GOAL_HEIGHT to 1.0 at ceiling.
