@@ -1344,6 +1344,12 @@ int main() {
 		CHECK(r1 > 0.3f && r1 <= 1.f);
 		CHECK(std::abs(r1 - r2) < 1e-6f);
 
+		// Below 3/4 crossbar height (~482.08 uu) pays 0.
+		state.lastTickCount = 20;
+		state.ball.pos.z = RLGC::CommonValues::GOAL_HEIGHT * 0.75f - 2.f;
+		CHECK(std::abs(airShot.GetReward(p1, state, false)) < 1e-6f);
+		state.ball.pos.z = 500.f;
+
 		// Grounded touch pays 0.
 		state.lastTickCount = 24;
 		p1.isOnGround = true;

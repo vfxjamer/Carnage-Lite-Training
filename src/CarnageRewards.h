@@ -995,7 +995,7 @@ namespace RLGC {
 	 * velocity once per tick so all players on a tick compare against the same prior state.
 	 */
 	class AirShotReward : public Reward {
-		static constexpr float kMinBallZ = 200.f;
+		static constexpr float kMinBallZ = CommonValues::GOAL_HEIGHT * 0.75f;
 
 		Vec prevBallVel = Vec(0.f, 0.f, 0.f);
 		Vec prevBallVelBeforeStep = Vec(0.f, 0.f, 0.f);
