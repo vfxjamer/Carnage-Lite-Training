@@ -1519,10 +1519,10 @@ int main() {
 	{
 		using namespace Carnage::Training;
 		CHECK(std::abs(Phase2PolicyTemperature(0ULL) - 1.25f) < 1e-6f);
-		CHECK(std::abs(Phase2PolicyTemperature(4'000'000'000ULL) - 1.25f) < 1e-6f);
-		CHECK(std::abs(Phase2PolicyTemperature(4'250'000'000ULL) - 1.15f) < 1e-5f);
+		CHECK(std::abs(Phase2PolicyTemperature(3'450'000'000ULL) - 1.25f) < 1e-6f);
+		CHECK(std::abs(Phase2PolicyTemperature(3'700'000'000ULL) - 1.15f) < 1e-5f);
+		CHECK(std::abs(Phase2PolicyTemperature(3'950'000'000ULL) - 1.05f) < 1e-6f);
 		CHECK(std::abs(Phase2PolicyTemperature(4'500'000'000ULL) - 1.05f) < 1e-6f);
-		CHECK(std::abs(Phase2PolicyTemperature(5'000'000'000ULL) - 1.05f) < 1e-6f);
 	}
 
 	return 0;
