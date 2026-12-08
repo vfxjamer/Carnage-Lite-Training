@@ -56,7 +56,7 @@ namespace {
 	PhaseSettings GetPhaseSettings(int phase) {
 		switch (phase) {
 		case 1: return { 50'000, 25'000, 2e-4f, 0.99f };
-		case 2: return { 150'000, 25'000, 1e-4f, 0.99f };
+		case 2: return { 150'000, 25'000, 1.5e-4f, 0.99f };
 		case 3: return { 200'000, 25'000, 1e-4f, 0.99f };
 		case 4: return { 300'000, 25'000, 0.8e-4f, 0.995f };
 		case 5: return { 400'000, 25'000, 0.8e-4f, 0.999f };
@@ -144,8 +144,8 @@ namespace {
 		case 2:
 			if (hasReplays) {
 				return new CombinedState({
-					{ replaySetter(), 50.f },
-					{ kickoff(), 50.f }
+					{ replaySetter(), 80.f },
+					{ kickoff(), 20.f }
 				});
 			}
 			return new CombinedState({ { random(), 75.f }, { kickoff(), 25.f } });
@@ -499,7 +499,7 @@ int main(int argc, char* argv[]) {
 		<< " | checkpoint step: " << latestCheckpoint);
 	if (phase == 2) {
 		RG_LOG("State setter: " << (replayDataset && !replayDataset->Empty()
-			? "50% SSL replays / 50% kickoff"
+			? "80% SSL replays / 20% kickoff"
 			: "75% random / 25% kickoff"));
 	}
 
@@ -562,12 +562,14 @@ int main(int argc, char* argv[]) {
 	config.ppo.batchSize = phaseSettings.timestepsPerIteration;
 	config.ppo.miniBatchSize = phaseSettings.miniBatchSize;
 	config.ppo.epochs = 2;
-	config.ppo.entropyScale = 0.02f;
+	config.ppo.entropyScale = phase == 2 ? 0.045f : 0.02f;
+	config.ppo.maskEntropy = phase == 2;
+	config.ppo.policyTemperature = phase == 2 ? 1.25f : 1.0f;
 	config.ppo.clipRange = 0.2f;
 	config.ppo.gaeGamma = phaseSettings.gamma;
 	config.ppo.gaeLambda = 0.95f;
 	config.ppo.policyLR = policyLROverride > 0 ? policyLROverride : phaseSettings.policyLR;
-	config.ppo.criticLR = config.ppo.policyLR;
+	config.ppo.criticLR = (phase == 2 && policyLROverride <= 0) ? 2e-4f : config.ppo.policyLR;
 	config.ppo.sharedHead = {};
 	config.ppo.policy.layerSizes = { 2048, 2048, 1024 };
 	config.ppo.critic.layerSizes = { 2048, 2048, 1024 };
