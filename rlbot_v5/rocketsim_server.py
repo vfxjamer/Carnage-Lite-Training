@@ -1,0 +1,465 @@
+from __future__ import annotations
+
+import os
+import re
+import socket
+import struct
+import subprocess
+import sys
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Sequence
+
+# Standard Soccar 34 boost pad coordinates sorted in RLGym/RLBot y-then-x order.
+BOOST_PAD_COORDS: tuple[tuple[float, float, float, bool], ...] = (
+    (0.0, -4240.0, 70.0, False),
+    (-1792.0, -4184.0, 70.0, False),
+    (1792.0, -4184.0, 70.0, False),
+    (-3072.0, -4096.0, 73.0, True),
+    (3072.0, -4096.0, 73.0, True),
+    (-940.0, -3308.0, 70.0, False),
+    (940.0, -3308.0, 70.0, False),
+    (0.0, -2816.0, 70.0, False),
+    (-3584.0, -2484.0, 70.0, False),
+    (3584.0, -2484.0, 70.0, False),
+    (-1788.0, -2300.0, 70.0, False),
+    (1788.0, -2300.0, 70.0, False),
+    (-2048.0, -1036.0, 70.0, False),
+    (0.0, -1024.0, 70.0, False),
+    (2048.0, -1036.0, 70.0, False),
+    (-3584.0, 0.0, 73.0, True),
+    (-1024.0, 0.0, 70.0, False),
+    (1024.0, 0.0, 70.0, False),
+    (3584.0, 0.0, 73.0, True),
+    (-2048.0, 1036.0, 70.0, False),
+    (0.0, 1024.0, 70.0, False),
+    (2048.0, 1036.0, 70.0, False),
+    (-1788.0, 2300.0, 70.0, False),
+    (1788.0, 2300.0, 70.0, False),
+    (-3584.0, 2484.0, 70.0, False),
+    (3584.0, 2484.0, 70.0, False),
+    (0.0, 2816.0, 70.0, False),
+    (-940.0, 3310.0, 70.0, False),
+    (940.0, 3308.0, 70.0, False),
+    (-3072.0, 4096.0, 73.0, True),
+    (3072.0, 4096.0, 73.0, True),
+    (-1792.0, 4184.0, 70.0, False),
+    (1792.0, 4184.0, 70.0, False),
+    (0.0, 4240.0, 70.0, False),
+)
+
+_ENV_RE = re.compile(r"%([^%]+)%|\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+
+
+@dataclass(frozen=True)
+class CarWireState:
+    pos: tuple[float, float, float]
+    ypr: tuple[float, float, float]
+    vel: tuple[float, float, float]
+    ang_vel: tuple[float, float, float]
+    boost: float
+    air_state: int
+    dodge_timeout: float
+    demolished_timeout: float
+    has_jumped: bool
+    has_double_jumped: bool
+    has_dodged: bool
+    is_supersonic: bool
+
+
+@dataclass(frozen=True)
+class ArenaWireState:
+    frame_num: int
+    seconds_elapsed: float
+    blue_goals: int
+    orange_goals: int
+    ball_pos: tuple[float, float, float]
+    ball_vel: tuple[float, float, float]
+    ball_ang: tuple[float, float, float]
+    boost_pads: tuple[tuple[bool, float], ...]
+    cars: tuple[CarWireState, CarWireState]
+
+
+def parse_car_fields(tokens: Sequence[str]) -> CarWireState:
+    if len(tokens) != 20:
+        raise ValueError(f"Expected 20 car fields, got {len(tokens)}")
+    vals = [float(x) for x in tokens[:13]]
+    air_state = int(tokens[13])
+    dodge_to = float(tokens[14])
+    demo_to = float(tokens[15])
+    return CarWireState(
+        pos=(vals[0], vals[1], vals[2]),
+        ypr=(vals[3], vals[4], vals[5]),
+        vel=(vals[6], vals[7], vals[8]),
+        ang_vel=(vals[9], vals[10], vals[11]),
+        boost=vals[12],
+        air_state=air_state,
+        dodge_timeout=dodge_to,
+        demolished_timeout=demo_to,
+        has_jumped=bool(int(tokens[16])),
+        has_double_jumped=bool(int(tokens[17])),
+        has_dodged=bool(int(tokens[18])),
+        is_supersonic=bool(int(tokens[19])),
+    )
+
+
+def parse_state_line(line: str) -> ArenaWireState:
+    sections = line.strip().split("|")
+    if len(sections) != 4:
+        raise ValueError(f"Malformed STATE line: {line!r}")
+    head = sections[0].split()
+    if len(head) != 14 or head[0] != "S":
+        raise ValueError(f"Malformed STATE header: {sections[0]!r}")
+
+    pad_tokens = sections[1].split()
+    if len(pad_tokens) != 68:
+        raise ValueError(f"Expected 68 boost pad tokens, got {len(pad_tokens)}")
+    pads = tuple(
+        (bool(int(pad_tokens[2 * i])), float(pad_tokens[2 * i + 1]))
+        for i in range(34)
+    )
+    return ArenaWireState(
+        frame_num=int(head[1]),
+        seconds_elapsed=float(head[2]),
+        blue_goals=int(head[3]),
+        orange_goals=int(head[4]),
+        ball_pos=(float(head[5]), float(head[6]), float(head[7])),
+        ball_vel=(float(head[8]), float(head[9]), float(head[10])),
+        ball_ang=(float(head[11]), float(head[12]), float(head[13])),
+        boost_pads=pads,
+        cars=(parse_car_fields(sections[2].split()), parse_car_fields(sections[3].split())),
+    )
+
+
+def _send_framed(sock: socket.socket, payload: bytes) -> None:
+    sock.sendall(struct.pack("!H", len(payload)) + payload)
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("RLBot v5 bot socket closed unexpectedly")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _recv_framed(sock: socket.socket) -> bytes:
+    (size,) = struct.unpack("!H", _recv_exact(sock, 2))
+    return _recv_exact(sock, size)
+
+
+def build_field_info() -> Any:
+    from rlbot_flatbuffers import BoostPad, FieldInfo, GoalInfo, Vector3
+
+    boost_pads = [
+        BoostPad(location=Vector3(x, y, z), is_full_boost=is_full)
+        for x, y, z, is_full in BOOST_PAD_COORDS
+    ]
+    goals = [
+        GoalInfo(team_num=0, location=Vector3(0.0, -5120.0, 321.3875), direction=Vector3(0.0, 1.0, 0.0), width=1785.5, height=642.775),
+        GoalInfo(team_num=1, location=Vector3(0.0, 5120.0, 321.3875), direction=Vector3(0.0, -1.0, 0.0), width=1785.5, height=642.775),
+    ]
+    return FieldInfo(boost_pads=boost_pads, goals=goals)
+
+
+def wire_to_game_packet(state: ArenaWireState, names: tuple[str, str], opp_last_ctrl: Any) -> Any:
+    from rlbot_flatbuffers import (
+        AirState,
+        BallInfo,
+        BoostPadState,
+        BoxShape,
+        GamePacket,
+        MatchInfo,
+        MatchPhase,
+        Physics,
+        PlayerInfo,
+        Rotator,
+        ScoreInfo,
+        SphereShape,
+        TeamInfo,
+        Vector2,
+        Vector3,
+    )
+
+    players: list[PlayerInfo] = []
+    for idx, car in enumerate(state.cars):
+        players.append(
+            PlayerInfo(
+                physics=Physics(
+                    location=Vector3(*car.pos),
+                    rotation=Rotator(pitch=car.ypr[1], yaw=car.ypr[0], roll=car.ypr[2]),
+                    velocity=Vector3(*car.vel),
+                    angular_velocity=Vector3(*car.ang_vel),
+                ),
+                score_info=ScoreInfo(),
+                hitbox=BoxShape(length=118.007, width=84.199, height=36.159),
+                hitbox_offset=Vector3(13.87566, 0.0, 20.75499),
+                air_state=AirState(car.air_state),
+                dodge_timeout=car.dodge_timeout,
+                demolished_timeout=car.demolished_timeout,
+                is_supersonic=car.is_supersonic,
+                is_bot=True,
+                name=names[idx],
+                team=idx,
+                boost=car.boost,
+                player_id=idx + 1,
+                accolades=[],
+                last_input=opp_last_ctrl,
+                has_jumped=car.has_jumped,
+                has_double_jumped=car.has_double_jumped,
+                has_dodged=car.has_dodged,
+                dodge_dir=Vector2(0.0, 0.0),
+            )
+        )
+
+    return GamePacket(
+        players=players,
+        boost_pads=[BoostPadState(is_active=active, timer=timer) for active, timer in state.boost_pads],
+        balls=[
+            BallInfo(
+                physics=Physics(
+                    location=Vector3(*state.ball_pos),
+                    rotation=Rotator(0.0, 0.0, 0.0),
+                    velocity=Vector3(*state.ball_vel),
+                    angular_velocity=Vector3(*state.ball_ang),
+                ),
+                shape=SphereShape(diameter=182.5),
+                charge_level=-1,
+                target_speed=0.0,
+            )
+        ],
+        match_info=MatchInfo(
+            seconds_elapsed=state.seconds_elapsed,
+            game_time_remaining=max(0.0, 300.0 - state.seconds_elapsed),
+            is_overtime=False,
+            is_unlimited_time=False,
+            match_phase=MatchPhase.Active,
+            world_gravity_z=-650.0,
+            game_speed=1.0,
+            last_spectated=0,
+            frame_num=state.frame_num,
+        ),
+        teams=[
+            TeamInfo(team_index=0, score=state.blue_goals),
+            TeamInfo(team_index=1, score=state.orange_goals),
+        ],
+        tiles=[],
+    )
+
+
+def _expand_env_vars(raw: str, base_env: dict[str, str]) -> str:
+    return _ENV_RE.sub(
+        lambda m: base_env.get(m.group(1) or m.group(2) or m.group(3), m.group(0)),
+        raw,
+    )
+
+
+def _resolve_bot_launch(bot_toml_path: Path, port: int) -> tuple[str, Path, dict[str, str], str, str]:
+    data = tomllib.loads(bot_toml_path.read_text(encoding="utf-8"))
+    settings = data["settings"]
+    root_dir = (bot_toml_path.parent / str(settings.get("root_dir", "."))).resolve()
+    name = str(settings.get("name", bot_toml_path.stem))
+    agent_id = str(settings.get("agent_id", ""))
+    run_cmd = (
+        str(settings.get("run_command", ""))
+        if os.name == "nt"
+        else (str(settings.get("run_command_linux", "")) or f"wine {settings.get('run_command', '')}".strip())
+    )
+    if not run_cmd:
+        raise RuntimeError(f"No runnable command in {bot_toml_path}")
+
+    env = os.environ.copy()
+    env_table = settings.get("environment", {})
+    for k, v in env_table.items():
+        if k not in ("windows", "linux") and isinstance(v, str):
+            env[k] = _expand_env_vars(v, env)
+    plat_key = "windows" if os.name == "nt" else "linux"
+    if isinstance(env_table.get(plat_key), dict):
+        for k, v in env_table[plat_key].items():
+            if isinstance(v, str):
+                env[k] = _expand_env_vars(v, env)
+
+    env["RLBOT_AGENT_ID"] = agent_id
+    env["RLBOT_SERVER_IP"] = "127.0.0.1"
+    env["RLBOT_SERVER_PORT"] = str(port)
+    return run_cmd, root_dir, env, name, agent_id
+
+
+class ArenaHostClient:
+    """Persistent wrapper around `Carnage --arena-host` over stdin/stdout."""
+
+    def __init__(self, arena_bin: Path, meshes_path: Path, policy_dir: Path) -> None:
+        self.arena_bin = Path(arena_bin)
+        self.meshes_path = Path(meshes_path)
+        self.policy_dir = Path(policy_dir)
+        self.proc = subprocess.Popen(
+            [str(self.arena_bin), "--arena-host", str(self.meshes_path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        assert self.proc.stdout is not None
+        startup_lines: list[str] = []
+        while True:
+            raw = self.proc.stdout.readline()
+            if not raw:
+                raise RuntimeError(f"ArenaHost exited before READY. Output:\n" + "\n".join(startup_lines[-15:]))
+            line = raw.strip()
+            startup_lines.append(line)
+            if line == "READY":
+                break
+            if line.startswith("ERR "):
+                raise RuntimeError(f"ArenaHost startup error: {line}")
+
+    def close(self) -> None:
+        if self.proc.poll() is None:
+            try:
+                assert self.proc.stdin is not None
+                self.proc.stdin.write("QUIT\n")
+                self.proc.stdin.flush()
+                self.proc.wait(timeout=5)
+            except Exception:
+                self.proc.kill()
+
+    def play_match_with_rlbot_v5(
+        self,
+        opp_bot_toml: Path,
+        carnage_team: int,
+        match_seconds: float,
+        tick_skip: int = 8,
+        action_delay: int = 7,
+        connect_timeout: float = 20.0,
+    ) -> tuple[int, int]:
+        from rlbot_flatbuffers import (
+            ControllerState,
+            ControllableInfo,
+            ControllableTeamInfo,
+            CorePacket,
+            CustomBot,
+            DisconnectSignal,
+            GameMode,
+            InterfacePacket,
+            Launcher,
+            MatchConfiguration,
+            PlayerConfiguration,
+        )
+        from rlbot.config import load_player_config
+
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        opp_team = 1 - carnage_team
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        port = int(srv.getsockname()[1])
+        srv.listen(1)
+        srv.settimeout(connect_timeout)
+
+        run_cmd, cwd, env, opp_name, opp_agent_id = _resolve_bot_launch(opp_bot_toml, port)
+        opp_proc = subprocess.Popen(run_cmd, cwd=str(cwd), env=env, shell=True)
+        conn: socket.socket | None = None
+        opp_ctrl = ControllerState()
+        last_sent_ctrl = ControllerState()
+
+        try:
+            conn, _ = srv.accept()
+            conn.settimeout(connect_timeout)
+
+            # Read initial ConnectionSettings packet from opponent.
+            _ = InterfacePacket.unpack(_recv_framed(conn))
+
+            opp_cfg = load_player_config(opp_bot_toml, opp_team, auto_start=False)
+            carnage_cfg = PlayerConfiguration(
+                variety=CustomBot(name="Carnage-Lite", root_dir=".", run_command="", agent_id="carnage/carnage-lite", hivemind=False),
+                team=carnage_team,
+                player_id=carnage_team + 1,
+            )
+            players_cfg = [carnage_cfg, opp_cfg] if carnage_team == 0 else [opp_cfg, carnage_cfg]
+            match_cfg = MatchConfiguration(
+                launcher=Launcher.NoLaunch,
+                launcher_arg="",
+                auto_start_agents=False,
+                wait_for_agents=True,
+                game_map_upk="Stadium_P",
+                player_configurations=players_cfg,
+                script_configurations=[],
+                game_mode=GameMode.Soccer,
+            )
+
+            _send_framed(conn, CorePacket(message=match_cfg).pack())
+            _send_framed(conn, CorePacket(message=build_field_info()).pack())
+            _send_framed(
+                conn,
+                CorePacket(
+                    message=ControllableTeamInfo(
+                        team=opp_team,
+                        controllables=[ControllableInfo(index=opp_team, identifier=opp_team + 1)],
+                    )
+                ).pack(),
+            )
+
+            # Wait for InitComplete from opponent.
+            while True:
+                pkt = InterfacePacket.unpack(_recv_framed(conn))
+                if pkt.message.type == "InitComplete":
+                    break
+
+            self.proc.stdin.write(
+                f"START {1 if carnage_team == 0 else 0} {match_seconds} {tick_skip} {action_delay} {self.policy_dir}\n"
+            )
+            self.proc.stdin.flush()
+
+            names = ("Carnage-Lite", opp_name) if carnage_team == 0 else (opp_name, "Carnage-Lite")
+
+            while True:
+                raw = self.proc.stdout.readline()
+                if not raw:
+                    raise EOFError("ArenaHost ended unexpectedly")
+                line = raw.strip()
+                if line.startswith("DONE "):
+                    parts = line.split()
+                    blue_goals, orange_goals = int(parts[1]), int(parts[2])
+                    try:
+                        _send_framed(conn, CorePacket(message=DisconnectSignal()).pack())
+                    except Exception:
+                        pass
+                    return (blue_goals, orange_goals) if carnage_team == 0 else (orange_goals, blue_goals)
+                if line.startswith("ERR "):
+                    raise RuntimeError(f"ArenaHost error: {line}")
+                if not line.startswith("S "):
+                    continue
+
+                wire = parse_state_line(line)
+                game_pkt = wire_to_game_packet(wire, names, last_sent_ctrl)
+                _send_framed(conn, CorePacket(message=game_pkt).pack())
+
+                # Drain opponent response until PlayerInput arrives for this tick.
+                conn.setblocking(True)
+                while True:
+                    ipkt = InterfacePacket.unpack(_recv_framed(conn))
+                    if ipkt.message.type == "PlayerInput":
+                        opp_ctrl = ipkt.message.value.controller_state
+                        last_sent_ctrl = opp_ctrl
+                        break
+
+                self.proc.stdin.write(
+                    f"C {opp_ctrl.throttle} {opp_ctrl.steer} {opp_ctrl.pitch} {opp_ctrl.yaw} {opp_ctrl.roll} "
+                    f"{int(bool(opp_ctrl.jump))} {int(bool(opp_ctrl.boost))} {int(bool(opp_ctrl.handbrake))}\n"
+                )
+                self.proc.stdin.flush()
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            srv.close()
+            if opp_proc.poll() is None:
+                opp_proc.terminate()
+                try:
+                    opp_proc.wait(timeout=3)
+                except Exception:
+                    opp_proc.kill()

@@ -79,6 +79,7 @@ namespace GGL {
 			int iterationsSinceRan = 0;
 
 			SkillRating curRatings = {};
+			std::string lastRankName;
 		} skill;
 
 		RenderSender* renderSender;
@@ -96,7 +97,7 @@ namespace GGL {
 
 		void SortVersions();
 
-		void RunSkillMatches(struct PPOLearner* ppo, Report& report, const struct BatchedWelfordStat* obsStat = NULL, double maxObsMeanRange = 3.0, double minObsSTD = 1e-3);
+		void RunSkillMatches(struct PPOLearner* ppo, Report& report, const struct BatchedWelfordStat* obsStat = NULL, double maxObsMeanRange = 3.0, double minObsSTD = 1e-3, uint64_t totalTimesteps = 0);
 		void AppendEloHistoryCsv(uint64_t totalTimesteps, const SkillRating& prevRatings) const;
 
 		void OnIteration(struct PPOLearner* ppo, Report& report, int64_t totalTimesteps, int64_t prevTotalTimesteps, const struct BatchedWelfordStat* obsStat = NULL, double maxObsMeanRange = 3.0, double minObsSTD = 1e-3);

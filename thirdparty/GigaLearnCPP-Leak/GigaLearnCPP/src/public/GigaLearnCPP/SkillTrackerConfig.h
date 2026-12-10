@@ -1,10 +1,35 @@
 #pragma once
 
 #include "Framework.h"
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <string>
 
 namespace GGL {
+	struct ExternalSkillEvalRequest {
+		std::filesystem::path saveFolder;
+		std::filesystem::path currentPolicyFolder;
+		uint64_t totalTimesteps = 0;
+		float currentRating = 0.f;
+		int tickSkip = 8;
+		int actionDelay = 7;
+	};
+
+	struct ExternalSkillEvalResult {
+		bool handled = false;
+		float newRating = 0.f;
+		std::string rankName;
+		std::string highestTierCleared;
+		std::string frontierTier;
+		std::string summaryLine;
+	};
+
 	struct SkillTrackerConfig {
 		bool enabled = false;
+
+		// Optional external 1v1 evaluator replacing self-play skill matches when set.
+		std::function<ExternalSkillEvalResult(const ExternalSkillEvalRequest&)> externalEvaluator = {};
 
 		// Number of arenas for evaluation
 		// Don't put this much higher than your CPU thread count

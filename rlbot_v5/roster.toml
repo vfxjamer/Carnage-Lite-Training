@@ -1,0 +1,211 @@
+# RLBot v5 1v1 ELO opponent ladder verified against https://github.com/RLBot/botpack
+
+[tier_anchors]
+silver = 450.0
+gold = 650.0
+platinum = 850.0
+diamond = 1050.0
+grand_champ = 1250.0
+ssl = 1500.0
+
+[[opponents]]
+key = "beast_from_the_east"
+name = "Beast from the East"
+tier = "silver"
+agent_id = "eastvillage/beast/v2.3.0"
+repo = "NicEastvillage/RLBot-Beast"
+bot_toml = "Botpack/RLBot-Beast/beastbot/beast.bot.toml"
+anchor_elo = 314.0
+supports_1v1_tag = true
+
+[[opponents]]
+key = "tensorbot"
+name = "TensorBot"
+tier = "silver"
+agent_id = "soren/tensorbot"
+repo = "HappyBavarian07/TensorBot-v5"
+bot_toml = "Botpack/TensorBot-v5/src/bot.toml"
+anchor_elo = 238.0
+supports_1v1_tag = true
+
+[[opponents]]
+key = "phoenix_cs"
+name = "Phoenix CS"
+tier = "gold"
+agent_id = "eastvillage/phoenixcs"
+repo = "NicEastvillage/RLBotPhoenixCS"
+bot_toml = "Botpack/RLBotPhoenixCS/phoenix.bot.toml"
+anchor_elo = 537.0
+supports_1v1_tag = true
+
+[[opponents]]
+key = "party_cannon"
+name = "PARTY CANNON V@"
+tier = "platinum"
+agent_id = "CrabbyCrab101/PartyCannon/v@"
+repo = "NicEastvillage/PartyCannon"
+bot_toml = "Botpack/PartyCannon/bot.toml"
+anchor_elo = 717.0
+supports_1v1_tag = true
+
+[[opponents]]
+key = "noob_black"
+name = "Noob Black"
+tier = "platinum"
+agent_id = "scumclass/noob_black_425"
+repo = "NicEastvillage/Noob-Black-425"
+bot_toml = "Botpack/NoobBlack/src/bot.toml"
+anchor_elo = 625.0
+supports_1v1_tag = false
+notes = "bot.toml tags = ['teamplay'] (no '1v1' tag); pass --include-non-1v1-tagged to include."
+
+[[opponents]]
+key = "willo_24k"
+name = "Willo 24k"
+tier = "platinum"
+agent_id = "eastvillage/willo24k/v1.0"
+repo = "NicEastvillage/RLBot-Willo-24k"
+bot_toml = "Botpack/RLBot-Willo-24k/src/willo.bot.toml"
+anchor_elo = 717.0
+supports_1v1_tag = false
+notes = "bot.toml tags = ['teamwork'] (no '1v1' tag); pass --include-non-1v1-tagged to include."
+
+[[opponents]]
+key = "necto"
+name = "Necto"
+tier = "diamond"
+agent_id = "rlgym/necto"
+repo = "VirxEC/NectoFamily"
+bot_toml = "Botpack/NectoFamily/necto/bot.toml"
+anchor_elo = 899.0
+supports_1v1_tag = true
+
+[[opponents]]
+key = "element"
+name = "Element"
+tier = "diamond"
+agent_id = "Rangler/Element"
+repo = "VirxEC/Elementv5"
+bot_toml = "Botpack/Elementv5/src/bot.toml"
+anchor_elo = 837.0
+supports_1v1_tag = true
+
+[[opponents]]
+key = "nexto"
+name = "Nexto"
+tier = "grand_champ"
+agent_id = "rlgym/nexto"
+repo = "VirxEC/NectoFamily"
+bot_toml = "Botpack/NectoFamily/nexto/bot.toml"
+anchor_elo = 1050.0
+supports_1v1_tag = true
+
+[[opponents]]
+key = "rain"
+name = "Rain"
+tier = "grand_champ"
+agent_id = "Reiud-Ad/Rain100B"
+repo = "Reiud-Ad/RainStream"
+bot_toml = "Botpack/RainStream/rlbot/bot.toml"
+anchor_elo = 1200.0
+supports_1v1_tag = true
+
+[[opponents]]
+key = "ripple_v1"
+name = "Ripple v1.0"
+tier = "grand_champ"
+agent_id = "rolv/ripple/1.0"
+repo = "Rolv-Arild/Ripple-RLBot"
+bot_toml = "Botpack/Ripple-RLBot/bots/v1.0/ripple-v1.0.bot.toml"
+anchor_elo = 1100.0
+supports_1v1_tag = true
+
+[[opponents]]
+key = "ducky"
+name = "Ducky"
+tier = "grand_champ"
+agent_id = "RocketForge/ducky/v5.27"
+repo = "bccessnadev/RLBot-Ducky"
+bot_toml = "Botpack/RLBot-Ducky/rlbot/bot.toml"
+anchor_elo = 1285.0
+supports_1v1_tag = true
+
+[[opponents]]
+key = "wisp_v2_75b"
+name = "Wisp v2-75B"
+tier = "grand_champ"
+agent_id = "eastvillage/wisp/v2-75B"
+repo = "NicEastvillage/RLBot-Wisp-v2-py"
+bot_toml = "Botpack/RLBot-Wisp-v2-py/src/wisp.bot.toml"
+anchor_elo = 1200.0
+supports_1v1_tag = true
+
+[[opponents]]
+key = "chronos_v2_1"
+name = "ChronosV2.1"
+tier = "ssl"
+agent_id = "KingJake/ChronosV2.1.1"
+repo = "KingJake3113/Chronos"
+bot_toml = "Botpack/Chronos/rlbot/bot.toml"
+anchor_elo = 1680.0
+supports_1v1_tag = true
+
+[[opponents]]
+key = "galactius_v2"
+name = "GalactusV2"
+tier = "ssl"
+agent_id = "SoldierDoge/GalactusV2"
+repo = "SoldierDoge/GalactusV2"
+bot_toml = "Botpack/GalactusV2/rlbot/bot.toml"
+anchor_elo = 1520.0
+supports_1v1_tag = true
+
+[[opponents]]
+key = "megabyte"
+name = "Megabyte"
+tier = "ssl"
+agent_id = "SubparNova/Megabyte"
+repo = "SubparN0va/ByteBotpack"
+bot_toml = "Botpack/ByteBotpack/rlbot/bot.toml"
+anchor_elo = 1400.0
+supports_1v1_tag = true
+
+[[opponents]]
+key = "kira"
+name = "Kira"
+tier = "ssl"
+agent_id = "phrog/Kira"
+repo = "stepkrav06/Kira"
+bot_toml = "Botpack/Kira/rlbot/bot.toml"
+anchor_elo = 1400.0
+supports_1v1_tag = true
+
+[[opponents]]
+key = "dice"
+name = "Dice"
+tier = "ssl"
+agent_id = "Vixt/Dice"
+repo = "V1XT1/Dice-BotPackV5"
+bot_toml = "Botpack/Dice-BotPackV5/rlbot/bot.toml"
+anchor_elo = 1400.0
+supports_1v1_tag = true
+
+[[opponents]]
+key = "fury"
+name = "Fury"
+tier = "grand_champ"
+agent_id = "happybavarian07/fury"
+repo = "HappyBavarian07/FuryBotpack"
+bot_toml = "Botpack/FuryBotpack/rlbot/bot.toml"
+anchor_elo = 1258.0
+supports_1v1_tag = true
+
+[[opponents]]
+key = "ripple_v1_1"
+name = "Ripple v1.1"
+tier = "grand_champ"
+agent_id = "rolv/ripple/1.1"
+repo = "Rolv-Arild/Ripple-RLBot"
+bot_toml = "Botpack/Ripple-RLBot/bots/v1.1/ripple-v1.1.bot.toml"
+anchor_elo = 1258.0
+supports_1v1_tag = true

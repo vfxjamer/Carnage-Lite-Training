@@ -23,10 +23,12 @@
 #include <string>
 #include <vector>
 
+#include "ArenaHost.h"
 #include "CarnageAction.h"
 #include "CarnageRewards.h"
 #include "CarnageStateSetters.h"
 #include "ReplayStateSetter.h"
+#include "TieredSkillEvaluator.h"
 
 using namespace GGL;
 using namespace RLGC;
@@ -417,6 +419,9 @@ int main(int argc, char* argv[]) {
 	std::string saveDir = "checkpoints";
 	std::string replayArg = "auto";
 	bool renderMode = true;
+	bool arenaHostMode = false;
+	Carnage::Eval::TieredSkillConfig tieredConfig;
+	tieredConfig.executablePath = argc > 0 && argv[0] ? std::filesystem::path(argv[0]) : std::filesystem::path("Carnage");
 
 	auto nextArg = [&](int& index, const char* flag) -> std::string {
 		if (index + 1 >= argc)
@@ -439,12 +444,33 @@ int main(int argc, char* argv[]) {
 			else if (arg == "--mode-start-step") modeStartTimesteps = std::stoll(nextArg(i, "--mode-start-step"));
 			else if (arg == "--policy-lr") policyLROverride = std::stof(nextArg(i, "--policy-lr"));
 			else if (arg == "--no-render") renderMode = false;
+			else if (arg == "--arena-host") arenaHostMode = true;
+			else if (arg == "--tiered-elo") tieredConfig.enabled = true;
+			else if (arg == "--botpack-dir") {
+				tieredConfig.botpackDir = nextArg(i, "--botpack-dir");
+				tieredConfig.enabled = true;
+			}
+			else if (arg == "--tiered-script") tieredConfig.scriptPath = nextArg(i, "--tiered-script");
+			else if (arg == "--python-exe") tieredConfig.pythonExe = nextArg(i, "--python-exe");
+			else if (arg == "--eval-games-per-bot") tieredConfig.gamesPerBot = std::stoi(nextArg(i, "--eval-games-per-bot"));
+			else if (arg == "--eval-match-seconds") tieredConfig.matchSeconds = std::stof(nextArg(i, "--eval-match-seconds"));
+			else if (arg == "--eval-advance-win-rate") tieredConfig.advanceWinRate = std::stof(nextArg(i, "--eval-advance-win-rate"));
+			else if (arg == "--include-non-1v1-tagged") tieredConfig.includeNon1v1Tagged = true;
 			else if (!arg.starts_with("--")) meshesPath = arg;
 			else throw std::invalid_argument("Unknown option: " + arg);
 		}
 	} catch (const std::exception& e) {
 		RG_LOG("Invalid command line: " << e.what());
 		return EXIT_FAILURE;
+	}
+
+	if (arenaHostMode) {
+		PartialModelConfig hostPolicyConfig;
+		hostPolicyConfig.layerSizes = { 2048, 2048, 1024 };
+		hostPolicyConfig.addLayerNorm = true;
+		hostPolicyConfig.activationType = ModelActivationType::RELU;
+		hostPolicyConfig.optimType = ModelOptimType::ADAM;
+		return Carnage::Eval::RunArenaHostLoop(meshesPath, hostPolicyConfig);
 	}
 
 	if (!Carnage::Training::IsEnabledPhase(phase) || numGames <= 0 || rewardMetricsInterval <= 0) {
@@ -571,6 +597,13 @@ int main(int argc, char* argv[]) {
 	config.skillTracker.initialRating = 0;
 	config.skillTracker.deterministic = true;
 	config.skillTracker.updateOnNewVersion = true;
+	if (tieredConfig.enabled) {
+		tieredConfig.meshesPath = meshesPath;
+		config.skillTracker.initialRating = 450.f;
+		config.skillTracker.externalEvaluator = [tieredConfig](const GGL::ExternalSkillEvalRequest& req) {
+			return Carnage::Eval::RunTieredExternalEval(tieredConfig, req);
+		};
+	}
 
 	const auto phaseSettings = GetPhaseSettings(phase);
 	config.ppo.tsPerItr = phaseSettings.timestepsPerIteration;
@@ -604,7 +637,10 @@ int main(int argc, char* argv[]) {
 	const uint64_t parameterCount = learner.GetModelParameterCount();
 	RG_LOG("Observation size: " << learner.obsSize << " | action count: " << learner.numActions);
 	RG_LOG("Policy + critic parameters: " << parameterCount);
-	RG_LOG("Checkpoint ELO: every 5,000,000 timesteps; ELO only, separated by game mode.");
+	RG_LOG("Checkpoint ELO: every 5,000,000 timesteps; "
+		<< (tieredConfig.enabled
+			? "Tiered RLBot v5 progression (Silver -> SSL)."
+			: "self-play ELO separated by game mode."));
 	RG_LOG("Reward episode details: " << runtime.rewardMetricsPath.string());
 
 	learner.Start();

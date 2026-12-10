@@ -6,6 +6,8 @@ bin/
 checkpoints/
 rlgym_play/policy.pt
 rlgym_play/rlviser.exe
+rlbot_v5/results/
+rlbot_v5/botpack/
 __pycache__/
 *.user
 .Rhistory

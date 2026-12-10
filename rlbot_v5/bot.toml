@@ -1,0 +1,14 @@
+#:schema https://rlbot.org/schemas/agent.json
+[settings]
+agent_id = "carnage/carnage-lite"
+name = "Carnage-Lite"
+loadout_file = "loadout.toml"
+root_dir = "."
+run_command = "py bot.py"
+run_command_linux = "python3 bot.py"
+
+[details]
+description = "Carnage-Lite 13.2M PPO bot (127-dim DefaultObsPadded, 108-action CarnageAction)."
+developer = "Carnage"
+language = "rlgym"
+tags = ["1v1", "teamplay"]

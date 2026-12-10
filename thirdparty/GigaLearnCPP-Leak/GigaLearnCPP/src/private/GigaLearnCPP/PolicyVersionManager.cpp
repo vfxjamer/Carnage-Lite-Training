@@ -16,6 +16,43 @@
 
 using namespace nlohmann;
 
+namespace {
+	std::string RankFrom1v1Elo(float elo) {
+		struct RankThreshold {
+			float ceiling;
+			const char* name;
+		};
+		static constexpr RankThreshold kThresholds[] = {
+			{ 115.f, "Bronze 1" },
+			{ 175.f, "Bronze 2" },
+			{ 235.f, "Bronze 3" },
+			{ 295.f, "Silver 1" },
+			{ 355.f, "Silver 2" },
+			{ 415.f, "Silver 3" },
+			{ 475.f, "Gold 1" },
+			{ 555.f, "Gold 2" },
+			{ 635.f, "Gold 3" },
+			{ 695.f, "Platinum 1" },
+			{ 755.f, "Platinum 2" },
+			{ 815.f, "Platinum 3" },
+			{ 875.f, "Diamond 1" },
+			{ 935.f, "Diamond 2" },
+			{ 995.f, "Diamond 3" },
+			{ 1055.f, "Champion 1" },
+			{ 1095.f, "Champion 2" },
+			{ 1175.f, "Champion 3" },
+			{ 1230.f, "Grand Champion 1" },
+			{ 1290.f, "Grand Champion 2" },
+			{ 1342.f, "Grand Champion 3" },
+		};
+		for (const auto& entry : kThresholds) {
+			if (elo < entry.ceiling)
+				return entry.name;
+		}
+		return "Supersonic Legend";
+	}
+}
+
 GGL::PolicyVersionManager::PolicyVersionManager(
 	std::filesystem::path saveFolder, int maxVersions, uint64_t tsPerVersion, 
 	const SkillTrackerConfig& skillTrackerConfig, const RLGC::EnvSetConfig& envSetConfig, RenderSender* renderSender) : 
@@ -27,7 +64,7 @@ GGL::PolicyVersionManager::PolicyVersionManager(
 	if (!std::filesystem::exists(saveFolder))
 		std::filesystem::create_directories(saveFolder);
 
-	if (skill.config.enabled) {
+	if (skill.config.enabled && !skill.config.externalEvaluator) {
 		RLGC::EnvSetConfig skillEnvSetConfig = envSetConfig;
 		skillEnvSetConfig.numArenas = skill.config.numArenas;
 		skill.envSet = new RLGC::EnvSet(skillEnvSetConfig);
@@ -189,8 +226,53 @@ void GGL::PolicyVersionManager::SortVersions() {
 
 /////////////////////////////////////////////////////////////////////
 
-void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report, const BatchedWelfordStat* obsStat, double maxObsMeanRange, double minObsSTD) {
+void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report, const BatchedWelfordStat* obsStat, double maxObsMeanRange, double minObsSTD, uint64_t totalTimesteps) {
 	RG_NO_GRAD;
+
+	if (skill.config.externalEvaluator) {
+		const std::filesystem::path evalFolder = saveFolder / "skill_eval_current";
+		try {
+			std::filesystem::create_directories(evalFolder);
+			auto models = ppo->GetPolicyModels();
+			models.Save(evalFolder, false);
+		} catch (const std::exception& e) {
+			RG_LOG("Warning: Failed exporting current policy for external skill eval: " << e.what());
+			return;
+		}
+
+		const float prevRating = skill.curRatings.GetRating("1v1", skill.config.initialRating);
+		ExternalSkillEvalRequest req;
+		req.saveFolder = saveFolder.parent_path();
+		req.currentPolicyFolder = evalFolder;
+		req.totalTimesteps = totalTimesteps;
+		req.currentRating = prevRating;
+
+		ExternalSkillEvalResult res;
+		try {
+			res = skill.config.externalEvaluator(req);
+		} catch (const std::exception& e) {
+			RG_LOG("Warning: External skill evaluator failed: " << e.what());
+			return;
+		}
+
+		if (!res.handled) {
+			RG_LOG("Warning: External skill evaluator did not handle evaluation; skipping rating update.");
+			return;
+		}
+
+		skill.curRatings.data["1v1"] = res.newRating;
+		const std::string rankLabel = !res.rankName.empty()
+			? res.rankName
+			: RankFrom1v1Elo(res.newRating);
+		skill.lastRankName = rankLabel;
+		const float delta = res.newRating - prevRating;
+		if (!res.summaryLine.empty())
+			RG_LOG(" > [TieredELO] " << res.summaryLine);
+		RG_LOG(" >  > 1v1 = " << res.newRating << " [" << rankLabel << "] (" << (delta >= 0.f ? "+" : "-") << std::abs(delta) << ")");
+		report["Rating/1v1"] = res.newRating;
+		return;
+	}
+
 	if (!skill.envSet || versions.empty())
 		return;
 	
@@ -324,7 +406,9 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 		float delta = pair.second - prevRating;
 
 		std::stringstream ratingLine;
-		ratingLine << " > " << pair.first << " = " << prevRating;
+		ratingLine << " > " << pair.first << " = " << pair.second;
+		if (pair.first == "1v1")
+			ratingLine << " [" << RankFrom1v1Elo(pair.second) << "]";
 		if (delta != 0)
 			ratingLine << " (" << (delta >= 0 ? '+' : '-') << abs(delta) << ")";
 
@@ -363,14 +447,17 @@ void GGL::PolicyVersionManager::AppendEloHistoryCsv(uint64_t totalTimesteps, con
 			return;
 		}
 		if (writeHeader)
-			output << "total_timesteps,mode,rating,delta\n";
+			output << "total_timesteps,mode,rating,delta,rank\n";
 		output << std::fixed << std::setprecision(6);
 		for (const auto& [modeName, rating] : skill.curRatings.data) {
 			float prevRating = skill.config.initialRating;
 			if (const auto it = prevRatings.data.find(modeName); it != prevRatings.data.end())
 				prevRating = it->second;
 			const float delta = rating - prevRating;
-			output << totalTimesteps << ',' << modeName << ',' << rating << ',' << delta << '\n';
+			const std::string rankLabel = (modeName == "1v1")
+				? (!skill.lastRankName.empty() ? skill.lastRankName : RankFrom1v1Elo(rating))
+				: std::string{};
+			output << totalTimesteps << ',' << modeName << ',' << rating << ',' << delta << ',' << rankLabel << '\n';
 		}
 		output.flush();
 	} catch (const std::exception& e) {
@@ -390,19 +477,20 @@ void GGL::PolicyVersionManager::OnIteration(struct PPOLearner* ppo, Report& repo
 	}
 
 	if (skill.config.enabled) {
+		const bool hasExternal = static_cast<bool>(skill.config.externalEvaluator);
 		bool shouldRunSkillMatches = false;
 		if (skill.config.updateOnNewVersion) {
-			shouldRunSkillMatches = savedNewVersion && versions.size() > 1;
+			shouldRunSkillMatches = savedNewVersion && (hasExternal || versions.size() > 1);
 		} else {
 			skill.iterationsSinceRan++;
-			if (skill.iterationsSinceRan >= skill.config.updateInterval && !versions.empty()) {
+			if (skill.iterationsSinceRan >= skill.config.updateInterval && (hasExternal || !versions.empty())) {
 				skill.iterationsSinceRan = 0;
 				shouldRunSkillMatches = true;
 			}
 		}
 		if (shouldRunSkillMatches) {
 			const SkillRating prevRatings = skill.curRatings;
-			RunSkillMatches(ppo, report, obsStat, maxObsMeanRange, minObsSTD);
+			RunSkillMatches(ppo, report, obsStat, maxObsMeanRange, minObsSTD, static_cast<uint64_t>(totalTimesteps));
 			AppendEloHistoryCsv(static_cast<uint64_t>(totalTimesteps), prevRatings);
 		}
 	}
