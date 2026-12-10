@@ -17,7 +17,7 @@ Necto = 899                # Diamond 2 in 1s
 Element = 837              # Diamond 1 in 1s
 
 [Grand Champ]
-Nexto = 1050               # Champ 1 - Champ 2 in 1s
+Nexto = 1075               # Champion 2 in 1s
 Rain = 1200                # Grand Champ 1 in 1s
 Ripple v1.0 = 1100         # Champ 3 Div 1 in 1s
 Ducky = 1285               # Grand Champ 2 Div 4 in 1s
@@ -27,7 +27,7 @@ Ripple v1.1 = 1258         # Grand Champ 2 in 1s
 
 [SSL]
 ChronosV2.1 = 1680         # Supersonic Legend in 1s
-GalactusV2 = 1520          # Supersonic Legend in 1s
+GalactusV2 = 1740          # Supersonic Legend in 1s (+60 over ChronosV2.1)
 Megabyte = 1400            # Supersonic Legend in 1s
 Kira = 1400                # Supersonic Legend in 1s
 Dice = 1400                # Supersonic Legend in 1s

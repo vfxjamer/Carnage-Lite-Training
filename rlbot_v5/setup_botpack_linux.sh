@@ -4,7 +4,11 @@ set -euo pipefail
 # Bootstrap headless RLBot v5 evaluation dependencies + BotPack on Kaggle/Colab Linux.
 BOTPACK_DIR="${1:-/tmp/botpack}"
 
-python3 -m pip install -q --upgrade rlbot rlbot_flatbuffers onnxruntime rlgym-compat numpy torch
+python3 -m pip install -q --upgrade rlbot rlbot_flatbuffers onnxruntime rlgym-compat numpy torch scipy numba rocketsim uv
+
+if ! command -v dotnet >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+    apt-get update -qq && apt-get install -y -qq dotnet-sdk-8.0 || true
+fi
 
 if [ ! -d "$BOTPACK_DIR/.git" ]; then
     git clone --depth 1 https://github.com/RLBot/botpack "$BOTPACK_DIR"

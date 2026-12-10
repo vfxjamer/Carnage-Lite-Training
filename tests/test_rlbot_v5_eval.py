@@ -23,7 +23,7 @@ from rlbot_v5.elo_math import (
     summarize_by_tier,
 )
 from rlbot_v5.eval_elo import filter_opponents, resolve_opponent_toml
-from rlbot_v5.rocketsim_server import parse_state_line
+from rlbot_v5.rocketsim_server import is_opponent_launchable, parse_state_line
 from rlbot_v5.tiered_eval import append_tiered_history, group_opponents_by_tier, run_progressive_gauntlet
 from rlbot_v5.obs_actions import (
     ACTION_COUNT,
@@ -223,13 +223,43 @@ class TestRLBotV5Eval(unittest.TestCase):
         self.assertEqual(elo_to_1v1_rank(717.0), "Platinum 2")
         self.assertEqual(elo_to_1v1_rank(837.0), "Diamond 1")
         self.assertEqual(elo_to_1v1_rank(899.0), "Diamond 2")
-        self.assertEqual(elo_to_1v1_rank(1050.0), "Champion 1")
+        self.assertEqual(elo_to_1v1_rank(1075.0), "Champion 2")
         self.assertEqual(elo_to_1v1_rank(1100.0), "Champion 3")
         self.assertEqual(elo_to_1v1_rank(1200.0), "Grand Champion 1")
         self.assertEqual(elo_to_1v1_rank(1258.0), "Grand Champion 2")
         self.assertEqual(elo_to_1v1_rank(1285.0), "Grand Champion 2")
-        self.assertEqual(elo_to_1v1_rank(1520.0), "Supersonic Legend")
         self.assertEqual(elo_to_1v1_rank(1680.0), "Supersonic Legend")
+        self.assertEqual(elo_to_1v1_rank(1740.0), "Supersonic Legend")
+
+    def test_launchable_resolution_for_linux_bots(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Empty run_command with bot.py (TensorBot style) -> launchable.
+            t_dir = root / "tensor"
+            t_dir.mkdir()
+            (t_dir / "bot.py").write_text("print('ok')\n", encoding="utf-8")
+            t_toml = t_dir / "bot.toml"
+            t_toml.write_text('[settings]\nname = "TensorBot"\n', encoding="utf-8")
+            ok_tensor, reason_tensor = is_opponent_launchable(t_toml, platform_name="posix")
+            self.assertTrue(ok_tensor, reason_tensor)
+
+            # Missing relative venv python -> falls back cleanly to active interpreter.
+            b_dir = root / "beast"
+            b_dir.mkdir()
+            (b_dir / "beastbot.py").write_text("print('ok')\n", encoding="utf-8")
+            b_toml = b_dir / "beast.bot.toml"
+            b_toml.write_text('[settings]\nname = "Beast"\nrun_command = "..\\\\venv\\\\Scripts\\\\python beastbot.py"\n', encoding="utf-8")
+            ok_beast, reason_beast = is_opponent_launchable(b_toml, platform_name="posix")
+            self.assertTrue(ok_beast, reason_beast)
+
+            # Unbuilt native binary (`./GGLBot`) -> skipped cleanly instead of crashing gauntlet.
+            c_dir = root / "chronos"
+            c_dir.mkdir()
+            c_toml = c_dir / "bot.toml"
+            c_toml.write_text('[settings]\nname = "Chronos"\nrun_command_linux = "./GGLBot"\n', encoding="utf-8")
+            ok_chronos, reason_chronos = is_opponent_launchable(c_toml, platform_name="posix")
+            self.assertFalse(ok_chronos)
+            self.assertIn("GGLBot", reason_chronos)
 
     def test_arena_host_wire_parse(self) -> None:
         pads = " ".join("1 0.00000" for _ in range(34))

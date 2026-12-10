@@ -46,6 +46,7 @@ namespace {
 		uint64_t modeStartTimesteps = 0;
 		uint64_t countedTimesteps = 0;
 		int phase = 1;
+		bool hasPolicyLROverride = false;
 		std::filesystem::path rewardMetricsPath;
 		uint64_t rewardMetricsInterval = Carnage::Training::kRewardMetricsIntervalTimesteps;
 		Carnage::Metrics::RewardIntervalAccumulator rewardMetrics;
@@ -401,6 +402,12 @@ namespace {
 			learner->SetPolicyTemperature(
 				Carnage::Training::Phase2PolicyTemperature(runtime.countedTimesteps)
 			);
+			if (!runtime.hasPolicyLROverride) {
+				const float targetCriticLR =
+					Carnage::Training::Phase2CriticLR(runtime.countedTimesteps);
+				if (learner->config.ppo.criticLR != targetCriticLR)
+					learner->SetLearningRates(learner->config.ppo.policyLR, targetCriticLR);
+			}
 		}
 	}
 }
@@ -446,6 +453,7 @@ int main(int argc, char* argv[]) {
 			else if (arg == "--no-render") renderMode = false;
 			else if (arg == "--arena-host") arenaHostMode = true;
 			else if (arg == "--tiered-elo") tieredConfig.enabled = true;
+			else if (arg == "--self-play-elo") tieredConfig.enabled = false;
 			else if (arg == "--botpack-dir") {
 				tieredConfig.botpackDir = nextArg(i, "--botpack-dir");
 				tieredConfig.enabled = true;
@@ -456,6 +464,7 @@ int main(int argc, char* argv[]) {
 			else if (arg == "--eval-match-seconds") tieredConfig.matchSeconds = std::stof(nextArg(i, "--eval-match-seconds"));
 			else if (arg == "--eval-advance-win-rate") tieredConfig.advanceWinRate = std::stof(nextArg(i, "--eval-advance-win-rate"));
 			else if (arg == "--include-non-1v1-tagged") tieredConfig.includeNon1v1Tagged = true;
+			else if (arg == "--strict-1v1-tagged") tieredConfig.includeNon1v1Tagged = false;
 			else if (!arg.starts_with("--")) meshesPath = arg;
 			else throw std::invalid_argument("Unknown option: " + arg);
 		}
@@ -619,7 +628,10 @@ int main(int argc, char* argv[]) {
 	config.ppo.gaeGamma = phaseSettings.gamma;
 	config.ppo.gaeLambda = 0.95f;
 	config.ppo.policyLR = policyLROverride > 0 ? policyLROverride : phaseSettings.policyLR;
-	config.ppo.criticLR = (phase == 2 && policyLROverride <= 0) ? 2e-4f : config.ppo.policyLR;
+	config.ppo.criticLR = (phase == 2 && policyLROverride <= 0)
+		? Carnage::Training::Phase2CriticLR(latestCheckpoint)
+		: config.ppo.policyLR;
+	runtime.hasPolicyLROverride = (policyLROverride > 0);
 	config.ppo.sharedHead = {};
 	config.ppo.policy.layerSizes = { 2048, 2048, 1024 };
 	config.ppo.critic.layerSizes = { 2048, 2048, 1024 };
@@ -632,8 +644,15 @@ int main(int argc, char* argv[]) {
 
 	Learner learner(envCreateFunc, config, StepCallback);
 	runtime.countedTimesteps = learner.totalTimesteps;
-	if (phase == 2)
+	if (phase == 2) {
 		learner.SetPolicyTemperature(Carnage::Training::Phase2PolicyTemperature(runtime.countedTimesteps));
+		if (!runtime.hasPolicyLROverride) {
+			learner.SetLearningRates(
+				config.ppo.policyLR,
+				Carnage::Training::Phase2CriticLR(runtime.countedTimesteps)
+			);
+		}
+	}
 	const uint64_t parameterCount = learner.GetModelParameterCount();
 	RG_LOG("Observation size: " << learner.obsSize << " | action count: " << learner.numActions);
 	RG_LOG("Policy + critic parameters: " << parameterCount);

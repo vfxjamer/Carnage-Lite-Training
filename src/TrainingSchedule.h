@@ -72,6 +72,10 @@ namespace Carnage::Training {
 	inline constexpr float kPhase2TempStart = 1.25f;
 	inline constexpr float kPhase2TempEnd = 1.05f;
 
+	inline constexpr std::uint64_t kPhase2CriticDropTimesteps = 8'000'000'000ULL;
+	inline constexpr float kPhase2PolicyLR = 1.5e-4f;
+	inline constexpr float kPhase2EarlyCriticLR = 2.0e-4f;
+
 	/// Computes the Phase 2 policy temperature linearly ramped over [kPhase2TempRampStartTimesteps, kPhase2TempRampEndTimesteps].
 	constexpr float Phase2PolicyTemperature(std::uint64_t totalTimesteps) {
 		if (totalTimesteps <= kPhase2TempRampStartTimesteps)
@@ -81,5 +85,12 @@ namespace Carnage::Training {
 		const double progress = static_cast<double>(totalTimesteps - kPhase2TempRampStartTimesteps)
 			/ static_cast<double>(kPhase2TempRampEndTimesteps - kPhase2TempRampStartTimesteps);
 		return static_cast<float>(kPhase2TempStart + (kPhase2TempEnd - kPhase2TempStart) * progress);
+	}
+
+	/// Steps Phase 2 critic LR instantaneously from 2.0e-4 to policyLR (1.5e-4) at 8B timesteps.
+	constexpr float Phase2CriticLR(std::uint64_t totalTimesteps) {
+		return totalTimesteps >= kPhase2CriticDropTimesteps
+			? kPhase2PolicyLR
+			: kPhase2EarlyCriticLR;
 	}
 }

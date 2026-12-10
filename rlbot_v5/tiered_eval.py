@@ -171,7 +171,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    from rlbot_v5.rocketsim_server import ArenaHostClient
+    from rlbot_v5.rocketsim_server import ArenaHostClient, is_opponent_launchable
 
     args = build_parser().parse_args(argv)
     all_opponents = load_roster(args.roster)
@@ -185,27 +185,48 @@ def main(argv: Sequence[str] | None = None) -> int:
     idx_map = index_botpack_by_agent_id(args.botpack_dir)
     resolved_paths: dict[str, Path] = {}
     available: list[BotOpponent] = []
+    skipped: list[dict[str, str]] = []
     for opp in opponents:
         bot_toml = resolve_opponent_toml(opp, args.botpack_dir, idx_map)
-        if bot_toml is not None:
-            resolved_paths[opp.key] = bot_toml
-            available.append(opp)
+        if bot_toml is None:
+            skipped.append({"name": opp.name, "tier": opp.tier, "reason": "bot.toml missing in botpack-dir"})
+            continue
+        ok, reason = is_opponent_launchable(bot_toml)
+        if not ok:
+            skipped.append({"name": opp.name, "tier": opp.tier, "reason": reason})
+            print(f"[TieredELO] Skipping unlaunchable {opp.name} ({opp.tier}): {reason}", file=sys.stderr)
+            continue
+        resolved_paths[opp.key] = bot_toml
+        available.append(opp)
 
     tier_groups = group_opponents_by_tier(available)
     if not tier_groups:
-        payload = {"handled": False, "new_rating": 0.0, "summary": "No BotPack opponents resolved"}
+        payload = {
+            "handled": False,
+            "new_rating": 0.0,
+            "skipped_opponents": skipped,
+            "summary": "No launchable BotPack opponents resolved",
+        }
+        args.out_json.parent.mkdir(parents=True, exist_ok=True)
         args.out_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         return 0
 
     host = ArenaHostClient(args.arena_bin, args.meshes, args.policy)
     try:
+        def _play_safe(opp: BotOpponent, team: int) -> tuple[int, int]:
+            try:
+                return host.play_match_with_rlbot_v5(
+                    resolved_paths[opp.key],
+                    carnage_team=team,
+                    match_seconds=args.match_seconds,
+                )
+            except Exception as exc:
+                print(f"[TieredELO] Match failed vs {opp.name} ({opp.tier}): {exc}", file=sys.stderr)
+                raise
+
         eval_result = run_progressive_gauntlet(
             tier_groups=tier_groups,
-            play_game_fn=lambda opp, team: host.play_match_with_rlbot_v5(
-                resolved_paths[opp.key],
-                carnage_team=team,
-                match_seconds=args.match_seconds,
-            ),
+            play_game_fn=_play_safe,
             games_per_opponent=args.games_per_opponent,
             advance_win_rate=args.advance_win_rate,
         )
@@ -214,6 +235,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     append_tiered_history(args.results_dir, args.timesteps, eval_result)
     serializable = {k: v for k, v in eval_result.items() if k != "records"}
+    if skipped:
+        serializable["skipped_opponents"] = skipped
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_text(json.dumps(serializable, indent=2), encoding="utf-8")
     return 0

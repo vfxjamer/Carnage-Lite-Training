@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
+import shutil
 import socket
 import struct
 import subprocess
@@ -257,19 +259,118 @@ def _expand_env_vars(raw: str, base_env: dict[str, str]) -> str:
     )
 
 
+def _rewrite_launch_command(
+    raw_cmd: str,
+    root_dir: Path,
+    platform_name: str | None = None,
+) -> tuple[str, str | None]:
+    """
+    Normalize a BotPack `run_command` / `run_command_linux` for the active OS.
+    Returns `(command_str, skip_reason_or_none)`.
+    """
+    plat = platform_name or os.name
+    cmd = raw_cmd.strip()
+
+    if not cmd:
+        for script_name in ("bot.py", "beastbot.py"):
+            if (root_dir / script_name).is_file():
+                return f"{shlex.quote(sys.executable)} {script_name}", None
+        return "", "no run_command and no bot.py entry script"
+
+    if plat == "nt":
+        return cmd, None
+
+    norm = cmd.replace("\\", "/")
+    tokens = shlex.split(norm, posix=True)
+    if not tokens:
+        return "", "empty run_command"
+
+    head = tokens[0]
+    head_base = Path(head).name.lower()
+
+    # Relative venv wrappers (`../venv/bin/python`, `..\venv\Scripts\python`) rarely
+    # exist in a freshly staged `/tmp/botpack`; fall back to active interpreter.
+    if head_base in ("python", "python3", "python.exe", "python3.exe"):
+        resolved_py = (root_dir / head) if ("/" in head or "\\" in head) else None
+        if resolved_py is None or not resolved_py.is_file():
+            rebuilt = [sys.executable, *tokens[1:]]
+            return shlex.join(rebuilt), None
+        return cmd, None
+
+    if head_base == "uv":
+        if shutil.which("uv"):
+            return cmd, None
+        # Fallback: extract `python ...` after `uv run` if present, or run the `.py` directly.
+        if "python" in tokens:
+            py_idx = tokens.index("python")
+            return shlex.join([sys.executable, *tokens[py_idx + 1:]]), None
+        for idx, tok in enumerate(tokens):
+            if tok.endswith(".py"):
+                return shlex.join([sys.executable, *tokens[idx:]]), None
+        return "", "uv is not installed and no Python script fallback found"
+
+    if head_base == "dotnet":
+        if shutil.which("dotnet"):
+            return cmd, None
+        return "", "dotnet SDK/runtime is not installed"
+
+    if head_base == "bash":
+        if len(tokens) >= 3 and tokens[1] in ("-lc", "-c") and tokens[2].startswith("./"):
+            target = root_dir / tokens[2][2:]
+            if not target.exists():
+                return "", f"missing Linux launcher script: {target.name}"
+        return cmd, None
+
+    if head.lower().endswith(".exe"):
+        # Check if it's a .NET assembly with a side-by-side `.dll` runnable via `dotnet`.
+        dll_candidate = root_dir / Path(head).with_suffix(".dll")
+        if dll_candidate.is_file() and shutil.which("dotnet"):
+            return shlex.join(["dotnet", str(dll_candidate), *tokens[1:]]), None
+        return "", f"Windows executable '{head}' has no Linux binary or dotnet host"
+
+    exe_candidate = root_dir / head
+    if head.startswith("./") or "/" in head:
+        if not exe_candidate.is_file():
+            return "", f"missing Linux binary '{head}' (needs build)"
+        return cmd, None
+
+    if not shutil.which(head) and not exe_candidate.is_file():
+        return "", f"missing executable '{head}'"
+    return cmd, None
+
+
+def is_opponent_launchable(bot_toml_path: Path, platform_name: str | None = None) -> tuple[bool, str]:
+    """Check whether an opponent's bot.toml can actually be launched on the current host."""
+    try:
+        data = tomllib.loads(bot_toml_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return False, f"unreadable bot.toml: {exc}"
+    settings = data.get("settings", {})
+    root_dir = (bot_toml_path.parent / str(settings.get("root_dir", "."))).resolve()
+    plat = platform_name or os.name
+    raw_cmd = (
+        str(settings.get("run_command", ""))
+        if plat == "nt"
+        else (str(settings.get("run_command_linux", "")) or str(settings.get("run_command", "")))
+    )
+    _, skip_reason = _rewrite_launch_command(raw_cmd, root_dir, platform_name=plat)
+    return (skip_reason is None, skip_reason or "")
+
+
 def _resolve_bot_launch(bot_toml_path: Path, port: int) -> tuple[str, Path, dict[str, str], str, str]:
     data = tomllib.loads(bot_toml_path.read_text(encoding="utf-8"))
     settings = data["settings"]
     root_dir = (bot_toml_path.parent / str(settings.get("root_dir", "."))).resolve()
     name = str(settings.get("name", bot_toml_path.stem))
     agent_id = str(settings.get("agent_id", ""))
-    run_cmd = (
+    raw_cmd = (
         str(settings.get("run_command", ""))
         if os.name == "nt"
-        else (str(settings.get("run_command_linux", "")) or f"wine {settings.get('run_command', '')}".strip())
+        else (str(settings.get("run_command_linux", "")) or str(settings.get("run_command", "")))
     )
-    if not run_cmd:
-        raise RuntimeError(f"No runnable command in {bot_toml_path}")
+    run_cmd, skip_reason = _rewrite_launch_command(raw_cmd, root_dir)
+    if skip_reason is not None or not run_cmd:
+        raise RuntimeError(f"Unlaunchable bot '{name}' ({bot_toml_path}): {skip_reason or 'no command'}")
 
     env = os.environ.copy()
     env_table = settings.get("environment", {})

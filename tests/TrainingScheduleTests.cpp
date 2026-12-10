@@ -51,5 +51,10 @@ int main() {
 		kCheckpointTimesteps + 100, kCheckpointTimesteps));
 	CHECK(!CrossedCheckpoint(kCheckpointTimesteps + 1,
 		kCheckpointTimesteps * 2 - 1, kCheckpointTimesteps));
+
+	CHECK(Phase2CriticLR(0) == kPhase2EarlyCriticLR);
+	CHECK(Phase2CriticLR(kPhase2CriticDropTimesteps - 1) == kPhase2EarlyCriticLR);
+	CHECK(Phase2CriticLR(kPhase2CriticDropTimesteps) == kPhase2PolicyLR);
+	CHECK(Phase2CriticLR(30'000'000'000ULL) == kPhase2PolicyLR);
 	return 0;
 }

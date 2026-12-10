@@ -97,7 +97,7 @@ tier = "grand_champ"
 agent_id = "rlgym/nexto"
 repo = "VirxEC/NectoFamily"
 bot_toml = "Botpack/NectoFamily/nexto/bot.toml"
-anchor_elo = 1050.0
+anchor_elo = 1075.0
 supports_1v1_tag = true
 
 [[opponents]]
@@ -157,7 +157,7 @@ tier = "ssl"
 agent_id = "SoldierDoge/GalactusV2"
 repo = "SoldierDoge/GalactusV2"
 bot_toml = "Botpack/GalactusV2/rlbot/bot.toml"
-anchor_elo = 1520.0
+anchor_elo = 1740.0
 supports_1v1_tag = true
 
 [[opponents]]

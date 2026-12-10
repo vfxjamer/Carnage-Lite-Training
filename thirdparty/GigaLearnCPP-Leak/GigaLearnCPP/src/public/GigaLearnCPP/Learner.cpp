@@ -1493,6 +1493,19 @@ void GGL::Learner::SetPolicyTemperature(float temp) {
 		ppo->config.policyTemperature = temp;
 }
 
+void GGL::Learner::SetLearningRates(float policyLR, float criticLR) {
+	if (policyLR <= 0.0f || criticLR <= 0.0f)
+		return;
+	const bool configMatches = config.ppo.policyLR == policyLR && config.ppo.criticLR == criticLR;
+	const bool ppoMatches = !ppo || (ppo->config.policyLR == policyLR && ppo->config.criticLR == criticLR);
+	if (configMatches && ppoMatches)
+		return;
+	config.ppo.policyLR = policyLR;
+	config.ppo.criticLR = criticLR;
+	if (ppo)
+		ppo->SetLearningRates(policyLR, criticLR);
+}
+
 GGL::Learner::~Learner() {
 	delete ppo;
 	delete envSet;

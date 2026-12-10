@@ -11,7 +11,7 @@
 
 namespace Carnage::Eval {
 	struct TieredSkillConfig {
-		bool enabled = false;
+		bool enabled = true;
 		std::filesystem::path executablePath;
 		std::filesystem::path meshesPath = "collision_meshes";
 		std::filesystem::path botpackDir;
@@ -20,7 +20,7 @@ namespace Carnage::Eval {
 		int gamesPerBot = 2;
 		float matchSeconds = 120.f;
 		float advanceWinRate = 0.50f;
-		bool includeNon1v1Tagged = false;
+		bool includeNon1v1Tagged = true;
 	};
 
 	namespace detail {
@@ -68,6 +68,30 @@ namespace Carnage::Eval {
 			}
 			return configured;
 		}
+
+		inline std::filesystem::path ResolveBotpackDir(const std::filesystem::path& configured, const std::filesystem::path& exePath) {
+			if (!configured.empty() && std::filesystem::exists(configured))
+				return configured;
+			std::vector<std::filesystem::path> candidates = {
+				"botpack",
+				"rlbot_v5/botpack",
+				"../botpack",
+				"../../botpack",
+				"/tmp/botpack",
+				"/kaggle/working/botpack",
+			};
+			if (!exePath.empty()) {
+				const auto exeDir = exePath.parent_path();
+				candidates.push_back(exeDir / "botpack");
+				candidates.push_back(exeDir.parent_path() / "botpack");
+				candidates.push_back(exeDir.parent_path() / "rlbot_v5/botpack");
+			}
+			for (const auto& candidate : candidates) {
+				if (std::filesystem::exists(candidate))
+					return std::filesystem::weakly_canonical(candidate);
+			}
+			return configured;
+		}
 	}
 
 	inline GGL::ExternalSkillEvalResult RunTieredExternalEval(
@@ -80,8 +104,9 @@ namespace Carnage::Eval {
 			RG_LOG("[TieredELO] Script not found: " << scriptPath.string());
 			return result;
 		}
-		if (cfg.botpackDir.empty() || !std::filesystem::exists(cfg.botpackDir)) {
-			RG_LOG("[TieredELO] --botpack-dir missing or not found: " << cfg.botpackDir.string());
+		const auto botpackDir = detail::ResolveBotpackDir(cfg.botpackDir, cfg.executablePath);
+		if (botpackDir.empty() || !std::filesystem::exists(botpackDir)) {
+			RG_LOG("[TieredELO] --botpack-dir missing or not found: " << botpackDir.string());
 			return result;
 		}
 
@@ -101,7 +126,7 @@ namespace Carnage::Eval {
 			<< " --arena-bin " << detail::QuoteShellArg(cfg.executablePath.string())
 			<< " --meshes " << detail::QuoteShellArg(cfg.meshesPath.string())
 			<< " --policy " << detail::QuoteShellArg(req.currentPolicyFolder.string())
-			<< " --botpack-dir " << detail::QuoteShellArg(cfg.botpackDir.string())
+			<< " --botpack-dir " << detail::QuoteShellArg(botpackDir.string())
 			<< " --out-json " << detail::QuoteShellArg(outJson.string())
 			<< " --games-per-opponent " << cfg.gamesPerBot
 			<< " --match-seconds " << cfg.matchSeconds
