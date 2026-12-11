@@ -222,6 +222,15 @@ namespace RLGC {
 			return std::sqrt(RS_CLAMP(player.boost, 0.f, 100.f) / 100.f);
 		}
 	};
+	/** Dense reward: sqrt of current boost, normalized to [0, 1]. */
+	class BoostAmountReward : public Reward {
+	public:
+		float GetReward(const Player& player, const GameState&, bool) override {
+			if (player.isDemoed)
+				return 0.f;
+			return std::sqrt(RS_CLAMP(player.boost, 0.f, 100.f) / 100.f);
+		}
+	};
 	/**
 	 * Rewards the scoring team linearly interpolated by ball speed at goal time
 	 * between 1 km/h (0.0) and 216 km/h (1.0; yields 10.0 at weight 10.0).
