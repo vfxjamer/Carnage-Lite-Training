@@ -90,8 +90,8 @@ namespace {
 				add("InAir", new AirReward(), earlyWeights.inAir);
 			add("Energy", new EnergyReward(), 0.15f, 1.0f);
 			add("GoalAndConcede", new GoalReward(earlyWeights.concedeScale), earlyWeights.goalWeight);
-			add("GoalSpeed", new GoalSpeedReward(), 100.0f);
-			add("AirDribbleGoal", new AirDribbleGoalReward(-0.8f, true), 50.0f);
+			add("GoalSpeed", new GoalSpeedReward(), 200.0f);
+			add("AirDribbleGoal", new AirDribbleGoalReward(-0.8f, true), 150.0f);
 			add("BoostPickup", new CarnageBoostPickupReward(), 5.0f, 1.0f);
 			add("wave dash", new WaveDashReward(), 10.0f);
 			add("wall wavedash", new WallWaveDashReward(), 3.0f);
@@ -102,9 +102,9 @@ namespace {
 			add("WallAirDribbleSetup", new WallAirDribbleSetupReward(300.f), 15.0f);
 			add("AirDribbleChase", new AirDribbleChaseReward(250.f, true), 5.0f);
 			add("AirShot", new AirShotReward(), 25.0f, 0.8f);
-			add("FlipResetHelp", new FlipResetHelpReward(), 0.35f);
-			add("FlipReset", new FlipResetReward(), 25.0f);
-			add("FlipResetStrike", new FlipResetStrikeReward(450.f, 72ULL, 0.20f), 50.0f);
+			add("FlipResetHelp", new FlipResetHelpReward(), 1.0f);
+			add("FlipReset", new FlipResetReward(), 75.0f);
+			add("FlipResetStrike", new FlipResetStrikeReward(450.f, 72ULL, 0.20f), 150.0f);
 			add("AirTouch", new AerialContactReward(), earlyWeights.airTouch, 0.8f);
 			return result;
 		}
