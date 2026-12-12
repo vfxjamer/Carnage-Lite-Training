@@ -91,7 +91,7 @@ namespace {
 			add("Energy", new EnergyReward(), 0.15f, 1.0f);
 			add("GoalAndConcede", new GoalReward(earlyWeights.concedeScale), earlyWeights.goalWeight);
 			add("GoalSpeed", new GoalSpeedReward(), 200.0f);
-			add("SaveBoost", new BoostAmountReward(), 0.01f, 1.0f);
+			add("SaveBoost", new BoostAmountReward(), 0.04f, 1.0f);
 			add("AirDribbleGoal", new AirDribbleGoalReward(-0.8f, true), 150.0f);
 			add("BoostPickup", new CarnageBoostPickupReward(), 10.0f, 1.0f);
 			add("wave dash", new WaveDashReward(), 10.0f);
@@ -101,7 +101,7 @@ namespace {
 			add("GroundedIdle", new GroundedIdlePenalty(), 0.08f);
 			add("WallClimbCarry", new WallClimbCarryReward(300.f), 1.5f);
 			add("WallAirDribbleSetup", new WallAirDribbleSetupReward(300.f), 15.0f);
-			add("AirDribbleChase", new AirDribbleChaseReward(250.f, true), 5.0f);
+			add("AirDribbleChase", new AirDribbleChaseReward(250.f, true), 2.5f);
 			add("AirShot", new AirShotReward(), 25.0f, 0.8f);
 			add("FlipResetHelp", new FlipResetHelpReward(), 1.0f);
 			add("FlipReset", new FlipResetReward(), 75.0f);
