@@ -620,7 +620,7 @@ int main(int argc, char* argv[]) {
 	config.ppo.batchSize = phaseSettings.timestepsPerIteration;
 	config.ppo.miniBatchSize = phaseSettings.miniBatchSize;
 	config.ppo.epochs = 2;
-	config.ppo.entropyScale = phase == 2 ? 0.02f : 0.02f;
+	config.ppo.entropyScale = phase == 2 ? 0.029f : 0.02f;
 	config.ppo.maskEntropy = phase == 2;
 	config.ppo.policyTemperature = phase == 2
 		? Carnage::Training::Phase2PolicyTemperature(latestCheckpoint)
