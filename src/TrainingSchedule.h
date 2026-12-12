@@ -69,7 +69,7 @@ namespace Carnage::Training {
 
 	inline constexpr std::uint64_t kPhase2TempRampStartTimesteps = 7'025'102'808ULL;
 	inline constexpr std::uint64_t kPhase2TempRampEndTimesteps = 9'950'000'000ULL;
-	inline constexpr float kPhase2TempStart = 1.15f;
+	inline constexpr float kPhase2TempStart = 1.05f;
 	inline constexpr float kPhase2TempEnd = 1.05f;
 
 	inline constexpr std::uint64_t kPhase2CriticDropTimesteps = 8'000'000'000ULL;
