@@ -67,8 +67,8 @@ namespace Carnage::Training {
 			&& totalTimesteps / checkpointInterval > previousTimesteps / checkpointInterval;
 	}
 
-	inline constexpr std::uint64_t kPhase2TempRampStartTimesteps = 3'450'000'000ULL;
-	inline constexpr std::uint64_t kPhase2TempRampEndTimesteps = 3'950'000'000ULL;
+	inline constexpr std::uint64_t kPhase2TempRampStartTimesteps = 7'025'102'808ULL;
+	inline constexpr std::uint64_t kPhase2TempRampEndTimesteps = 9'950'000'000ULL;
 	inline constexpr float kPhase2TempStart = 1.25f;
 	inline constexpr float kPhase2TempEnd = 1.05f;
 
