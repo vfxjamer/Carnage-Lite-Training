@@ -133,7 +133,7 @@ namespace {
 		add("AirShot", new AirShotReward(), 15.0f, 0.8f);
 		add("FlipReset", new FlipResetReward(), 6.0f);
 		add("FlipResetStrike", new FlipResetStrikeReward(450.f, 72ULL, 0.15f), 15.0f);
-		add("AirTouch", new AerialContactReward(), phase3 || phase4 ? 25.f : 15.f, 0.8f);
+		add("AirTouch", new AerialContactReward(), phase3 || phase4 ? 18.75f : 11.25f, 0.8f);
 		add("DemoOrBump", new DemoBumpReward(), 10.f);
 		if (kickoffOnlyCtx)
 			add("KickoffOnlyGoal", new KickoffOnlyGoalReward(kickoffOnlyCtx, -0.8f), 60.f);
