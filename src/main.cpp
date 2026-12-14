@@ -166,16 +166,13 @@ namespace {
 		case 2: {
 			StateSetter* combined = hasReplays
 				? new CombinedState({
-					{ replaySetter(), 60.f },
-					{ kickoffOnly(), 15.f },
-					{ new AerialShotState(), 12.5f },
-					{ new WallAirDribbleState(), 12.5f }
+					{ replaySetter(), 50.f },
+					{ kickoffOnly(), 25.f },
+					{ random(), 25.f }
 				})
 				: new CombinedState({
-					{ random(), 50.f },
-					{ kickoffOnly(), 20.f },
-					{ new AerialShotState(), 15.f },
-					{ new WallAirDribbleState(), 15.f }
+					{ random(), 75.f },
+					{ kickoffOnly(), 25.f }
 				});
 			return new KickoffOnlyDispatchSetter(combined, kickoffOnlyCtx);
 		}
@@ -570,8 +567,8 @@ int main(int argc, char* argv[]) {
 		RG_LOG("State setter: 100% StateSetter.Kickoff.Only");
 	} else if (phase == 2) {
 		RG_LOG("State setter: " << (replayDataset && !replayDataset->Empty()
-			? "60% SSL replays / 15% StateSetter.Kickoff.Only / 12.5% AerialShot / 12.5% WallAirDribble"
-			: "50% random / 20% StateSetter.Kickoff.Only / 15% AerialShot / 15% WallAirDribble"));
+			? "50% SSL replays / 25% StateSetter.Kickoff.Only / 25% Random"
+			: "75% Random / 25% StateSetter.Kickoff.Only"));
 	}
 
 #ifdef _WIN32
