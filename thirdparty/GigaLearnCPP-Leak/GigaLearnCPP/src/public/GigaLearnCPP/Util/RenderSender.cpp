@@ -2,6 +2,16 @@
 
 #include <nlohmann/json.hpp>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 using namespace nlohmann;
 using namespace RLGC;
 
@@ -77,50 +87,95 @@ std::vector<json> ActionSetToJSON(const std::vector<Action>& actions) {
 	return js;
 }
 
-void GGL::RenderSender::Send(const GameState& state) {
-	json j = {};
-	j["gamemode"] = (state.lastArena && (size_t)state.lastArena->gameMode < (sizeof(GAMEMODE_STRS) / sizeof(GAMEMODE_STRS[0])))
-		? GAMEMODE_STRS[(int)state.lastArena->gameMode]
-		: "soccar";
-	j["state"] = GameStateToJSON(state);
+namespace {
+	void SendStatePacket(pybind11::module& pyMod, const GameState& state) {
+		json j = {};
+		j["gamemode"] = (state.lastArena && (size_t)state.lastArena->gameMode < (sizeof(GAMEMODE_STRS) / sizeof(GAMEMODE_STRS[0])))
+			? GAMEMODE_STRS[(int)state.lastArena->gameMode]
+			: "soccar";
+		j["state"] = GameStateToJSON(state);
 
-	std::vector<Action> actions = {};
-	for (auto& player : state.players)
-		actions.push_back(player.prevAction);
+		std::vector<Action> actions = {};
+		for (auto& player : state.players)
+			actions.push_back(player.prevAction);
 
-	j["actions"] = ActionSetToJSON(actions);
-	
-	std::string jStr = j.dump();
+		j["actions"] = ActionSetToJSON(actions);
 
-	try {
-		pyMod.attr("render_state")(jStr);
-	} catch (std::exception& e) {
-		RG_ERR_CLOSE("RenderSender: Failed to send gamestate, exception: " << e.what());
+		std::string jStr = j.dump();
+
+		try {
+			pyMod.attr("render_state")(jStr);
+		} catch (std::exception& e) {
+			RG_ERR_CLOSE("RenderSender: Failed to send gamestate, exception: " << e.what());
+		}
 	}
+
+	void SleepPreciseMicroseconds(int64_t sleepMics) {
+		if (sleepMics <= 0)
+			return;
+#ifdef _WIN32
+		struct HighResTimerHandle {
+			HANDLE handle = NULL;
+			HighResTimerHandle() {
+				handle = CreateWaitableTimerExW(
+					NULL,
+					NULL,
+					CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+					TIMER_ALL_ACCESS
+				);
+			}
+			~HighResTimerHandle() {
+				if (handle)
+					CloseHandle(handle);
+			}
+		};
+		static thread_local HighResTimerHandle highResTimer;
+		if (highResTimer.handle) {
+			LARGE_INTEGER dueTime = {};
+			dueTime.QuadPart = -(sleepMics * 10LL);
+			if (SetWaitableTimerEx(highResTimer.handle, &dueTime, 0, NULL, NULL, NULL, 0)) {
+				WaitForSingleObject(highResTimer.handle, INFINITE);
+				return;
+			}
+		}
+#endif
+		std::this_thread::sleep_for(std::chrono::microseconds(sleepMics));
+	}
+}
+
+void GGL::RenderSender::SendReset(const GameState& state) {
+	// Send twice back-to-back so RocketSimVis updates both prev_pos and next_pos
+	// to the reset spawn even when the ball jumped less than TELEPORT_DIST_THRESH.
+	SendStatePacket(pyMod, state);
+	SendStatePacket(pyMod, state);
+	renderTimer.Reset();
+	adaptiveRenderDelay = -1;
+}
+
+void GGL::RenderSender::Send(const GameState& state) {
+	SendStatePacket(pyMod, state);
 
 	// Delay
 	{
-		namespace chr = std::chrono;
-
 		// Determine the desired delay and the actual delay (in seconds)
-		double targetDelay = state.deltaTime / timeScale;
+		double clampedDt = RS_CLAMP((double)state.deltaTime, 0.0, 0.25);
+		double targetDelay = (timeScale > 0.f) ? (clampedDt / timeScale) : 0.0;
 		double realDelay = renderTimer.Elapsed();
 		renderTimer.Reset();
 
 		constexpr double CORRECTION_SCALE = 0.3f; // Portion of the error we wil compensate for each step
 		double error = targetDelay - realDelay;
 
-		if (adaptiveRenderDelay == -1) {
+		if (adaptiveRenderDelay < 0) {
 			// Just initialize render delay as target delay
 			adaptiveRenderDelay = targetDelay;
 		} else {
 			adaptiveRenderDelay += error * CORRECTION_SCALE;
 		}
-		adaptiveRenderDelay = RS_CLAMP(adaptiveRenderDelay, 0, targetDelay);
+		adaptiveRenderDelay = RS_CLAMP(adaptiveRenderDelay, 0.0, targetDelay);
 
-		// Sleep for the new adaptive delay
 		int64_t sleepMics = (int64_t)(adaptiveRenderDelay * 1'000'000);
-		std::this_thread::sleep_for(chr::microseconds(sleepMics));
+		SleepPreciseMicroseconds(sleepMics);
 	}
 }
 

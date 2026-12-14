@@ -18,6 +18,7 @@ namespace GGL {
 		RG_NO_COPY(RenderSender);
 
 		void Send(const RLGC::GameState& state);
+		void SendReset(const RLGC::GameState& state);
 
 		~RenderSender();
 	};

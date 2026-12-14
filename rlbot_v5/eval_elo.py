@@ -6,7 +6,10 @@ import json
 import os
 import sys
 import time
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11
+    import tomli as tomllib  # type: ignore[no-redef]
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
@@ -220,7 +223,7 @@ def run_rlbot_gauntlet(
                     wait_for_agents=True,
                     existing_match_behavior=flat.ExistingMatchBehavior.Restart,
                     game_map_upk=args.map_upk,
-                    game_mode=flat.GameMode.Soccer,
+                    game_mode=getattr(flat.GameMode, "Soccar", getattr(flat.GameMode, "Soccer", None)),
                     skip_replays=args.skip_replays,
                     instant_start=args.instant_start,
                     enable_state_setting=False,

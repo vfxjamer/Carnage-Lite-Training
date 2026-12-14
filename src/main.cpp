@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -67,7 +68,10 @@ namespace {
 		}
 	}
 
-	std::vector<WeightedReward> MakeRewards(int phase) {
+	std::vector<WeightedReward> MakeRewards(
+		int phase,
+		const std::shared_ptr<KickoffOnlyContext>& kickoffOnlyCtx
+	) {
 		std::vector<WeightedReward> result;
 		const auto earlyWeights = Carnage::Training::GetEarlyPhaseRewardWeights(phase);
 		auto add = [&](const char* name, Reward* reward, float weight, float opponentScale = 0.f) {
@@ -81,6 +85,8 @@ namespace {
 			add("SpeedTowardBall", new SpeedTowardBallReward(), earlyWeights.speedTowardBall);
 			add("FaceBall", new FaceBallReward(), earlyWeights.faceBall);
 			add("InAir", new AirReward(), earlyWeights.inAir);
+			if (kickoffOnlyCtx)
+				add("KickoffOnlyGoal", new KickoffOnlyGoalReward(kickoffOnlyCtx, earlyWeights.concedeScale), 130.f);
 			return result;
 		}
 
@@ -90,6 +96,7 @@ namespace {
 				add("InAir", new AirReward(), earlyWeights.inAir);
 			add("Energy", new EnergyReward(), 0.15f, 1.0f);
 			add("GoalAndConcede", new GoalReward(earlyWeights.concedeScale), earlyWeights.goalWeight);
+			add("KickoffOnlyGoal", new KickoffOnlyGoalReward(kickoffOnlyCtx, earlyWeights.concedeScale), earlyWeights.goalWeight);
 			add("GoalSpeed", new GoalSpeedReward(), 200.0f);
 			add("SaveBoost", new BoostAmountReward(), 0.04f, 1.0f);
 			add("AirDribbleGoal", new AirDribbleGoalReward(-0.8f, true), 150.0f);
@@ -128,15 +135,23 @@ namespace {
 		add("FlipResetStrike", new FlipResetStrikeReward(450.f, 72ULL, 0.15f), 15.0f);
 		add("AirTouch", new AerialContactReward(), phase3 || phase4 ? 25.f : 15.f, 0.8f);
 		add("DemoOrBump", new DemoBumpReward(), 10.f);
+		if (kickoffOnlyCtx)
+			add("KickoffOnlyGoal", new KickoffOnlyGoalReward(kickoffOnlyCtx, -0.8f), 60.f);
 		return result;
 	}
 
 	StateSetter* MakeStateSetter(
 		int phase,
-		const std::shared_ptr<const ReplayDataset>& replayDataset
+		const std::shared_ptr<const ReplayDataset>& replayDataset,
+		const std::shared_ptr<KickoffOnlyContext>& kickoffOnlyCtx,
+		bool forceKickoffOnly = false
 	) {
 		auto random = [] { return new RandomState(true, true, false); };
 		auto kickoff = [] { return new KickoffState(); };
+		auto kickoffOnly = [&] { return new KickoffOnlyState(kickoffOnlyCtx); };
+		if (forceKickoffOnly) {
+			return new KickoffOnlyDispatchSetter(kickoffOnly(), kickoffOnlyCtx);
+		}
 		const bool hasReplays = replayDataset && !replayDataset->Empty();
 		auto replaySetter = [&]() {
 			return new ReplayStateSetter(
@@ -148,21 +163,22 @@ namespace {
 		switch (phase) {
 		case 1:
 			return random();
-		case 2:
-			if (hasReplays) {
-				return new CombinedState({
+		case 2: {
+			StateSetter* combined = hasReplays
+				? new CombinedState({
 					{ replaySetter(), 60.f },
-					{ kickoff(), 15.f },
+					{ kickoffOnly(), 15.f },
 					{ new AerialShotState(), 12.5f },
 					{ new WallAirDribbleState(), 12.5f }
+				})
+				: new CombinedState({
+					{ random(), 50.f },
+					{ kickoffOnly(), 20.f },
+					{ new AerialShotState(), 15.f },
+					{ new WallAirDribbleState(), 15.f }
 				});
-			}
-			return new CombinedState({
-				{ random(), 50.f },
-				{ kickoff(), 20.f },
-				{ new AerialShotState(), 15.f },
-				{ new WallAirDribbleState(), 15.f }
-			});
+			return new KickoffOnlyDispatchSetter(combined, kickoffOnlyCtx);
+		}
 		case 3:
 			if (hasReplays) {
 				return new CombinedState({
@@ -428,6 +444,7 @@ int main(int argc, char* argv[]) {
 	std::string replayArg = "auto";
 	bool renderMode = true;
 	bool arenaHostMode = false;
+	bool forceKickoffOnly = false;
 	Carnage::Eval::TieredSkillConfig tieredConfig;
 	tieredConfig.executablePath = argc > 0 && argv[0] ? std::filesystem::path(argv[0]) : std::filesystem::path("Carnage");
 
@@ -452,6 +469,7 @@ int main(int argc, char* argv[]) {
 			else if (arg == "--mode-start-step") modeStartTimesteps = std::stoll(nextArg(i, "--mode-start-step"));
 			else if (arg == "--policy-lr") policyLROverride = std::stof(nextArg(i, "--policy-lr"));
 			else if (arg == "--no-render") renderMode = false;
+			else if (arg == "--kickoff-only") forceKickoffOnly = true;
 			else if (arg == "--arena-host") arenaHostMode = true;
 			else if (arg == "--tiered-elo") tieredConfig.enabled = true;
 			else if (arg == "--self-play-elo") tieredConfig.enabled = false;
@@ -548,10 +566,12 @@ int main(int argc, char* argv[]) {
 	RG_LOG("Carnage-Lite (13.2M)");
 	RG_LOG("Mode: " << ModeName(runtime.mode) << " | phase: " << phase
 		<< " | checkpoint step: " << latestCheckpoint);
-	if (phase == 2) {
+	if (forceKickoffOnly) {
+		RG_LOG("State setter: 100% StateSetter.Kickoff.Only");
+	} else if (phase == 2) {
 		RG_LOG("State setter: " << (replayDataset && !replayDataset->Empty()
-			? "60% SSL replays / 15% kickoff / 12.5% AerialShot / 12.5% WallAirDribble"
-			: "50% random / 20% kickoff / 15% AerialShot / 15% WallAirDribble"));
+			? "60% SSL replays / 15% StateSetter.Kickoff.Only / 12.5% AerialShot / 12.5% WallAirDribble"
+			: "50% random / 20% StateSetter.Kickoff.Only / 15% AerialShot / 15% WallAirDribble"));
 	}
 
 #ifdef _WIN32
@@ -561,21 +581,26 @@ int main(int argc, char* argv[]) {
 #endif
 	RocketSim::Init(meshesPath);
 
-	auto envCreateFunc = [phase, playersPerTeam, replayDataset](int) -> EnvCreateResult {
+	auto envCreateFunc = [phase, playersPerTeam, replayDataset, forceKickoffOnly](int) -> EnvCreateResult {
 		EnvCreateResult result = {};
 		result.arena = Arena::Create(GameMode::SOCCAR);
 		for (int i = 0; i < playersPerTeam; i++) {
 			result.arena->AddCar(Team::BLUE);
 			result.arena->AddCar(Team::ORANGE);
 		}
+		auto kickoffOnlyCtx = (phase == 2 || forceKickoffOnly)
+			? std::make_shared<RLGC::KickoffOnlyContext>()
+			: nullptr;
 		result.actionParser = new CarnageAction();
 		result.obsBuilder = new DefaultObsPadded(2);
-		result.stateSetter = MakeStateSetter(phase, replayDataset);
+		result.stateSetter = MakeStateSetter(phase, replayDataset, kickoffOnlyCtx, forceKickoffOnly);
 		result.terminalConditions = {
 			new NoTouchCondition(10),
 			new GoalScoreCondition()
 		};
-		result.rewards = MakeRewards(phase);
+		if (kickoffOnlyCtx)
+			result.terminalConditions.push_back(new KickoffOnlyTerminalCondition(kickoffOnlyCtx));
+		result.rewards = MakeRewards(phase, kickoffOnlyCtx);
 		return result;
 	};
 

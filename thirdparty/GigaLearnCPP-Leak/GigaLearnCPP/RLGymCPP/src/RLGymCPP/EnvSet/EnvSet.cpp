@@ -1322,6 +1322,84 @@ void RLGC::EnvSet::StepSecondHalf(const IList& actionIndices, bool async) {
 	}, async);
 }
 
+void RLGC::EnvSet::StepFirstHalfForRender(
+	int arenaIdx,
+	GameState& renderState,
+	const std::function<void(const GameState&)>& onTick
+) {
+	Arena* arena = arenas[arenaIdx];
+	auto& gs = state.gameStates[arenaIdx];
+
+	state.prevGameStates[arenaIdx] = gs;
+	gs.ResetBeforeStep();
+
+	if (renderState.IsEmpty() || renderState.lastTickCount != arena->tickCount) {
+		renderState = gs;
+		renderState.prev = NULL;
+	}
+
+	std::vector<Action> heldActions;
+	heldActions.reserve(gs.players.size());
+	for (const auto& player : gs.players)
+		heldActions.push_back(player.prevAction);
+
+	for (int tick = 0; tick < config.actionDelay; tick++) {
+		arena->Step(1);
+		if (onTick) {
+			renderState.UpdateFromArena(arena, heldActions, NULL);
+			onTick(renderState);
+		}
+	}
+}
+
+void RLGC::EnvSet::StepSecondHalfForRender(
+	int arenaIdx,
+	const IList& actionIndices,
+	GameState& renderState,
+	const std::function<void(const GameState&)>& onTick
+) {
+	Arena* arena = arenas[arenaIdx];
+	auto& gs = state.gameStates[arenaIdx];
+	const int playerStartIdx = state.arenaPlayerStartIdx[arenaIdx];
+	const int numArenaPlayers = (int)gs.players.size();
+
+	auto& actions = _arenaActionScratch[arenaIdx];
+	actions.resize(numArenaPlayers);
+	const auto& carsVec = arena->_carsVec;
+	for (int i = 0; i < numArenaPlayers; i++) {
+		auto& player = gs.players[i];
+		Car* car = carsVec[i];
+		int actionIdx = (int)actionIndices[playerStartIdx + i];
+		Action action = actionParsers[arenaIdx]->ParseAction(actionIdx, player, gs);
+		car->controls = (CarControls)action;
+		actions[i] = action;
+	}
+
+	if (renderState.IsEmpty() || renderState.lastTickCount != arena->tickCount) {
+		renderState = gs;
+		renderState.prev = NULL;
+	}
+
+	const int remainingTicks = RS_MAX(0, config.tickSkip - config.actionDelay);
+	for (int tick = 0; tick < remainingTicks; tick++) {
+		arena->Step(1);
+		if (onTick) {
+			renderState.UpdateFromArena(arena, actions, NULL);
+			onTick(renderState);
+		}
+	}
+
+	if (eventTrackers[arenaIdx])
+		eventTrackers[arenaIdx]->Update(arena);
+
+	GameState* gsPrev = &state.prevGameStates[arenaIdx];
+	if (gsPrev->IsEmpty())
+		gsPrev = NULL;
+
+	gs.UpdateFromArena(arena, actions, gsPrev);
+	EvaluatePostStepArena(arenaIdx, 0, nullptr, true);
+}
+
 void RLGC::EnvSet::ResetArena(int index) {
 	ResetArenaInternal(index, 0, nullptr);
 #ifdef RLGC_ROCKETGPU_SUPPORT

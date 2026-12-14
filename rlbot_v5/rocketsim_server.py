@@ -8,7 +8,11 @@ import socket
 import struct
 import subprocess
 import sys
-import tomllib
+import time
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11
+    import tomli as tomllib  # type: ignore[no-redef]
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -167,6 +171,59 @@ def build_field_info() -> Any:
     return FieldInfo(boost_pads=boost_pads, goals=goals)
 
 
+def build_ball_prediction(state: ArenaWireState, num_slices: int = 720) -> Any:
+    """Predict 12 seconds of Soccar ball physics at 60 Hz for RLBot v5 bots."""
+    from rlbot_flatbuffers import BallPrediction, Physics, PredictionSlice, Rotator, Vector3
+
+    dt = 1.0 / 60.0
+    r = 91.25
+    x, y, z = state.ball_pos
+    vx, vy, vz = state.ball_vel
+    ax, ay, az = state.ball_ang
+    t = state.seconds_elapsed + (1.0 / 120.0)
+    drag = max(0.0, 1.0 - 0.0305 * dt)
+    slices: list[PredictionSlice] = []
+    for _ in range(num_slices):
+        vz -= 650.0 * dt
+        vx *= drag
+        vy *= drag
+        vz *= drag
+        x += vx * dt
+        y += vy * dt
+        z += vz * dt
+        t += dt
+        if x > 4096.0 - r:
+            x = 4096.0 - r
+            vx = -abs(vx) * 0.6
+        elif x < -4096.0 + r:
+            x = -4096.0 + r
+            vx = abs(vx) * 0.6
+        if y > 5120.0 - r:
+            y = 5120.0 - r
+            vy = -abs(vy) * 0.6
+        elif y < -5120.0 + r:
+            y = -5120.0 + r
+            vy = abs(vy) * 0.6
+        if z < r:
+            z = r
+            vz = abs(vz) * 0.6
+        elif z > 2044.0 - r:
+            z = 2044.0 - r
+            vz = -abs(vz) * 0.6
+        slices.append(
+            PredictionSlice(
+                game_seconds=t,
+                physics=Physics(
+                    location=Vector3(x, y, z),
+                    rotation=Rotator(0.0, 0.0, 0.0),
+                    velocity=Vector3(vx, vy, vz),
+                    angular_velocity=Vector3(ax, ay, az),
+                ),
+            )
+        )
+    return BallPrediction(slices=slices)
+
+
 def wire_to_game_packet(state: ArenaWireState, names: tuple[str, str], opp_last_ctrl: Any) -> Any:
     from rlbot_flatbuffers import (
         AirState,
@@ -234,7 +291,7 @@ def wire_to_game_packet(state: ArenaWireState, names: tuple[str, str], opp_last_
             )
         ],
         match_info=MatchInfo(
-            seconds_elapsed=state.seconds_elapsed,
+            seconds_elapsed=state.seconds_elapsed + (1.0 / 120.0),
             game_time_remaining=max(0.0, 300.0 - state.seconds_elapsed),
             is_overtime=False,
             is_unlimited_time=False,
@@ -242,7 +299,7 @@ def wire_to_game_packet(state: ArenaWireState, names: tuple[str, str], opp_last_
             world_gravity_z=-650.0,
             game_speed=1.0,
             last_spectated=0,
-            frame_num=state.frame_num,
+            frame_num=state.frame_num + 1,
         ),
         teams=[
             TeamInfo(team_index=0, score=state.blue_goals),
@@ -443,10 +500,12 @@ class ArenaHostClient:
             CustomBot,
             DisconnectSignal,
             GameMode,
+            InitComplete,
             InterfacePacket,
             Launcher,
             MatchConfiguration,
             PlayerConfiguration,
+            PlayerInput,
         )
         from rlbot.config import load_player_config
 
@@ -470,9 +529,12 @@ class ArenaHostClient:
             conn.settimeout(connect_timeout)
 
             # Read initial ConnectionSettings packet from opponent.
-            _ = InterfacePacket.unpack(_recv_framed(conn))
+            conn_pkt = InterfacePacket.unpack(_recv_framed(conn))
+            conn_msg = getattr(conn_pkt, "message", conn_pkt)
+            wants_ball_predictions = bool(getattr(conn_msg, "wants_ball_predictions", False))
 
-            opp_cfg = load_player_config(opp_bot_toml, opp_team, auto_start=False)
+            opp_cfg = load_player_config(opp_bot_toml, opp_team, loadout_override="", auto_start=False)
+            opp_cfg.player_id = opp_team + 1
             carnage_cfg = PlayerConfiguration(
                 variety=CustomBot(name="Carnage-Lite", root_dir=".", run_command="", agent_id="carnage/carnage-lite", hivemind=False),
                 team=carnage_team,
@@ -487,7 +549,7 @@ class ArenaHostClient:
                 game_map_upk="Stadium_P",
                 player_configurations=players_cfg,
                 script_configurations=[],
-                game_mode=GameMode.Soccer,
+                game_mode=getattr(GameMode, "Soccar", getattr(GameMode, "Soccer", None)),
             )
 
             _send_framed(conn, CorePacket(message=match_cfg).pack())
@@ -505,7 +567,8 @@ class ArenaHostClient:
             # Wait for InitComplete from opponent.
             while True:
                 pkt = InterfacePacket.unpack(_recv_framed(conn))
-                if pkt.message.type == "InitComplete":
+                msg = getattr(pkt, "message", pkt)
+                if isinstance(msg, InitComplete) or getattr(msg, "type", None) == "InitComplete":
                     break
 
             self.proc.stdin.write(
@@ -514,6 +577,7 @@ class ArenaHostClient:
             self.proc.stdin.flush()
 
             names = ("Carnage-Lite", opp_name) if carnage_team == 0 else (opp_name, "Carnage-Lite")
+            sent_initial_prediction = False
 
             while True:
                 raw = self.proc.stdout.readline()
@@ -534,15 +598,24 @@ class ArenaHostClient:
                     continue
 
                 wire = parse_state_line(line)
+                if wants_ball_predictions:
+                    _send_framed(conn, CorePacket(message=build_ball_prediction(wire)).pack())
+                    if not sent_initial_prediction:
+                        time.sleep(0.02)
+                        sent_initial_prediction = True
                 game_pkt = wire_to_game_packet(wire, names, last_sent_ctrl)
                 _send_framed(conn, CorePacket(message=game_pkt).pack())
 
                 # Drain opponent response until PlayerInput arrives for this tick.
-                conn.setblocking(True)
                 while True:
                     ipkt = InterfacePacket.unpack(_recv_framed(conn))
-                    if ipkt.message.type == "PlayerInput":
-                        opp_ctrl = ipkt.message.value.controller_state
+                    imsg = getattr(ipkt, "message", ipkt)
+                    if isinstance(imsg, PlayerInput):
+                        opp_ctrl = imsg.controller_state
+                        last_sent_ctrl = opp_ctrl
+                        break
+                    if getattr(imsg, "type", None) == "PlayerInput":
+                        opp_ctrl = imsg.value.controller_state
                         last_sent_ctrl = opp_ctrl
                         break
 

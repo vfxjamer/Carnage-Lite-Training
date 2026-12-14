@@ -1,6 +1,8 @@
 #include "CarnageStateSetters.h"
 #include "ReplayStateSetter.h"
 
+#include <RLGymCPP/StateSetters/CombinedState.h>
+
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -266,6 +268,38 @@ int main() {
 			CHECK(std::abs(wallBall.pos.x) >= 3500.f && std::abs(wallBall.pos.x) <= 3950.f);
 			CHECK(wallBall.pos.z >= 280.f && wallBall.pos.z <= 750.f);
 		}
+	}
+
+	// Verify KickoffOnlyState + KickoffOnlyDispatchSetter lifecycle.
+	{
+		auto ctx = std::make_shared<KickoffOnlyContext>();
+		std::unique_ptr<Arena> arena(Arena::Create(GameMode::THE_VOID));
+		arena->AddCar(Team::BLUE);
+		arena->AddCar(Team::ORANGE);
+
+		auto* combined = new RLGC::CombinedState({
+			{ new AerialShotState(), 50.f },
+			{ new KickoffOnlyState(ctx), 50.f }
+		});
+		KickoffOnlyDispatchSetter dispatcher(combined, ctx);
+
+		int activeCount = 0;
+		int inactiveCount = 0;
+		for (int i = 0; i < 64; i++) {
+			ctx->handled = true;
+			ctx->triggered = true;
+			dispatcher.ResetArena(arena.get());
+			CHECK(!ctx->handled);
+			CHECK(!ctx->triggered);
+			if (ctx->active) {
+				activeCount++;
+				const BallState koBall = arena->ball->GetState();
+				CHECK(std::abs(koBall.pos.x) < 1e-3f && std::abs(koBall.pos.y) < 1e-3f);
+			} else {
+				inactiveCount++;
+			}
+		}
+		CHECK(activeCount > 10 && inactiveCount > 10);
 	}
 
 	return 0;

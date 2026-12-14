@@ -160,6 +160,8 @@ namespace RLGC {
 		// Legacy API (used by SkillTracker / StartTransferLearn / RenderMode)
 		void StepFirstHalf(bool async);
 		void StepSecondHalf(const IList& actionIndices, bool async);
+		void StepFirstHalfForRender(int arenaIdx, GameState& renderState, const std::function<void(const GameState&)>& onTick);
+		void StepSecondHalfForRender(int arenaIdx, const IList& actionIndices, GameState& renderState, const std::function<void(const GameState&)>& onTick);
 		void Sync();
 		void ResetArena(int index);
 		void Reset();

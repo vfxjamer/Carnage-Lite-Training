@@ -25,3 +25,8 @@ add_executable(CarnageReplayStateTests ReplayStateSetterTests.cpp)
 target_include_directories(CarnageReplayStateTests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../src")
 target_link_libraries(CarnageReplayStateTests PRIVATE RLGymCPP)
 add_test(NAME CarnageReplayStateTests COMMAND CarnageReplayStateTests)
+
+add_executable(KickoffOnlyTests KickoffOnlyTests.cpp)
+target_include_directories(KickoffOnlyTests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../src")
+target_link_libraries(KickoffOnlyTests PRIVATE RLGymCPP)
+add_test(NAME KickoffOnlyTests COMMAND KickoffOnlyTests)

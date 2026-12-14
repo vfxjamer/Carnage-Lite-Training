@@ -1445,11 +1445,23 @@ void GGL::Learner::StartRender() {
 		StartQuitKeyThread(saveQueued, keyPressThread);
 		int64_t iterationsThisRun = 0;
 
+		bool sendResetFrame = true;
+		RLGC::GameState renderState = {};
+
 		while (true) {
 			Report report = {};
 			RG_NO_GRAD;
 
+			const bool wasTerminal = !envSet->state.terminals.empty()
+				&& (envSet->state.terminals[0] != RLGC::TerminalType::NOT_TERMINAL);
 			envSet->Reset();
+			if (sendResetFrame || wasTerminal) {
+				renderSender->SendReset(envSet->state.gameStates[0]);
+				renderState = envSet->state.gameStates[0];
+				renderState.prev = nullptr;
+				sendResetFrame = false;
+			}
+
 			torch::Tensor tStates = DIMLIST2_TO_TENSOR<float>(envSet->state.obs);
 			if (obsStat) {
 				std::vector<float> meanF32(obsSize), invStdF32(obsSize);
@@ -1461,18 +1473,33 @@ void GGL::Learner::StartRender() {
 			}
 			torch::Tensor tActionMasks = DIMLIST2_TO_TENSOR<uint8_t>(envSet->state.actionMasks);
 
-			envSet->StepFirstHalf(true);
-			torch::Tensor tActions, tLogProbs;
-			ppo->InferActions(tStates.to(ppo->device, true), tActionMasks.to(ppo->device, true), &tActions, &tLogProbs);
-			auto curActions = TENSOR_TO_VEC<int>(tActions.cpu());
+			if (envSet->rgpuBackend == nullptr && !envSet->arenas.empty()) {
+				torch::Tensor tActions, tLogProbs;
+				ppo->InferActions(tStates.to(ppo->device, true), tActionMasks.to(ppo->device, true), &tActions, &tLogProbs);
+				auto curActions = TENSOR_TO_VEC<int>(tActions.cpu());
 
-			envSet->Sync();
-			envSet->StepSecondHalf(curActions, false);
+				auto sendTick = [&](const RLGC::GameState& tickState) {
+					renderSender->Send(tickState);
+				};
+				envSet->StepFirstHalfForRender(0, renderState, sendTick);
+				envSet->StepSecondHalfForRender(0, curActions, renderState, sendTick);
 
-			if (stepCallback)
-				stepCallback(this, envSet->state.gameStates, report);
+				if (stepCallback)
+					stepCallback(this, envSet->state.gameStates, report);
+			} else {
+				envSet->StepFirstHalf(true);
+				torch::Tensor tActions, tLogProbs;
+				ppo->InferActions(tStates.to(ppo->device, true), tActionMasks.to(ppo->device, true), &tActions, &tLogProbs);
+				auto curActions = TENSOR_TO_VEC<int>(tActions.cpu());
 
-			renderSender->Send(envSet->state.gameStates[0]);
+				envSet->Sync();
+				envSet->StepSecondHalf(curActions, false);
+
+				if (stepCallback)
+					stepCallback(this, envSet->state.gameStates, report);
+
+				renderSender->Send(envSet->state.gameStates[0]);
+			}
 
 			if (saveQueued->load(std::memory_order_acquire)) {
 				if (!config.checkpointFolder.empty())

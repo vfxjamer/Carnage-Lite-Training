@@ -4,8 +4,12 @@
 #include <RLGymCPP/Math.h>
 #include <RLGymCPP/StateSetters/StateSetter.h>
 
+#include "CarnageRewards.h"
+
 #include <algorithm>
 #include <cmath>
+#include <memory>
+#include <utility>
 
 namespace RLGC {
 	namespace StateSetterDetail {
@@ -365,6 +369,41 @@ namespace RLGC {
 					));
 				}
 			}
+		}
+	};
+
+	/**
+	 * StateSetter.Kickoff.Only: spawns standard kickoff and arms KickoffOnlyContext.
+	 */
+	class KickoffOnlyState : public StateSetter {
+		std::shared_ptr<KickoffOnlyContext> ctx;
+
+	public:
+		explicit KickoffOnlyState(std::shared_ptr<KickoffOnlyContext> ctx)
+			: ctx(std::move(ctx)) {}
+
+		void ResetArena(Arena* arena) override {
+			arena->ResetToRandomKickoff();
+			if (ctx)
+				ctx->active = true;
+		}
+	};
+
+	/**
+	 * Resets KickoffOnlyContext cleanly before delegating to the inner StateSetter.
+	 */
+	class KickoffOnlyDispatchSetter : public StateSetter {
+		std::unique_ptr<StateSetter> inner;
+		std::shared_ptr<KickoffOnlyContext> ctx;
+
+	public:
+		KickoffOnlyDispatchSetter(StateSetter* inner, std::shared_ptr<KickoffOnlyContext> ctx)
+			: inner(inner), ctx(std::move(ctx)) {}
+
+		void ResetArena(Arena* arena) override {
+			if (ctx)
+				ctx->Reset();
+			inner->ResetArena(arena);
 		}
 	};
 }

@@ -2,6 +2,7 @@
 
 #include <RLGymCPP/Rewards/CommonRewards.h>
 #include <RLGymCPP/Rewards/Reward.h>
+#include <RLGymCPP/TerminalConditions/TerminalCondition.h>
 
 #include "RewardEpisodeMetrics.h"
 
@@ -9,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -1550,6 +1552,104 @@ namespace RLGC {
 			Carnage::Metrics::EpisodeRewardStats result = episodeStats;
 			episodeStats = {};
 			return result;
+		}
+	};
+
+	struct KickoffOnlyContext {
+		bool active = false;
+		bool started = false;
+		bool handled = false;
+		bool triggered = false;
+		std::uint64_t startTick = 0;
+		Team winner = Team::BLUE;
+
+		void Reset() {
+			active = false;
+			started = false;
+			handled = false;
+			triggered = false;
+			startTick = 0;
+			winner = Team::BLUE;
+		}
+	};
+
+	/**
+	 * Ports RLBotPack KickoffOnly logic: after kickoff starts (first touch/movement),
+	 * waits 0.5s (60 ticks at 120Hz) AND until |ball.y| >= BALL_RADIUS + 1.0f, then
+	 * terminates the episode as a normal goal for the kickoff winner.
+	 */
+	class KickoffOnlyTerminalCondition : public TerminalCondition {
+		static constexpr std::uint64_t kResetDelayTicks = 60ULL; // 0.5s at 120Hz
+		static constexpr float kBallOffset = 1.0f;
+		std::shared_ptr<KickoffOnlyContext> ctx;
+
+	public:
+		explicit KickoffOnlyTerminalCondition(std::shared_ptr<KickoffOnlyContext> ctx)
+			: ctx(std::move(ctx)) {}
+
+		bool IsTerminal(const GameState& state) override {
+			if (!ctx || !ctx->active || ctx->handled)
+				return false;
+
+			// If a real goal happened before 0.5s, let GoalScoreCondition + GoalReward handle it.
+			if (state.goalScored) {
+				ctx->triggered = false;
+				ctx->handled = true;
+				return false;
+			}
+
+			if (!ctx->started) {
+				bool ballMoved = state.ball.vel.LengthSq() > 1.f;
+				if (!ballMoved) {
+					for (const auto& player : state.players) {
+						if (player.ballTouchedStep) {
+							ballMoved = true;
+							break;
+						}
+					}
+				}
+				if (!ballMoved)
+					return false;
+
+				ctx->started = true;
+				ctx->startTick = state.lastTickCount;
+			}
+
+			if (state.lastTickCount < ctx->startTick)
+				ctx->startTick = state.lastTickCount;
+
+			const float minBallY = CommonValues::BALL_RADIUS + kBallOffset;
+			if ((state.lastTickCount - ctx->startTick) < kResetDelayTicks
+				|| std::fabs(state.ball.pos.y) < minBallY) {
+				ctx->handled = false;
+				return false;
+			}
+
+			ctx->winner = (state.ball.pos.y > 0.f) ? Team::BLUE : Team::ORANGE;
+			ctx->handled = true;
+			ctx->triggered = true;
+			return true;
+		}
+
+		bool IsTruncation() override {
+			return false; // Normal goal-equivalent termination, no value bootstrap.
+		}
+	};
+
+	class KickoffOnlyGoalReward : public Reward {
+		std::shared_ptr<KickoffOnlyContext> ctx;
+		float concedeScale;
+
+	public:
+		explicit KickoffOnlyGoalReward(
+			std::shared_ptr<KickoffOnlyContext> ctx,
+			float concedeScale = -0.8f
+		) : ctx(std::move(ctx)), concedeScale(concedeScale) {}
+
+		float GetReward(const Player& player, const GameState& state, bool) override {
+			if (!ctx || !ctx->triggered || state.goalScored)
+				return 0.f;
+			return (player.team == ctx->winner) ? 1.f : concedeScale;
 		}
 	};
 }
