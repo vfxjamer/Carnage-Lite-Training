@@ -1349,10 +1349,13 @@ void GGL::PPOLearner::RunPolicyCriticForwardBackwardOnBuffers(
 				static_cast<double>(batchSizeRatio),
 				config.maskEntropy
 			);
-			outAccEntropy.add_(mbPolicyStats.narrow(0, 0, 1));
-			outAccPolicyLoss.add_(mbPolicyStats.narrow(0, 1, 1));
-			outAccKL.add_(mbPolicyStats.narrow(0, 2, 1));
-			outAccClipFrac.add_(mbPolicyStats.narrow(0, 3, 1));
+			{
+				RG_NO_GRAD;
+				outAccEntropy.add_(mbPolicyStats.narrow(0, 0, 1));
+				outAccPolicyLoss.add_(mbPolicyStats.narrow(0, 1, 1));
+				outAccKL.add_(mbPolicyStats.narrow(0, 2, 1));
+				outAccClipFrac.add_(mbPolicyStats.narrow(0, 3, 1));
+			}
 		} else
 #endif
 		{
@@ -1375,11 +1378,10 @@ void GGL::PPOLearner::RunPolicyCriticForwardBackwardOnBuffers(
 
 			ppoLoss = (policyLoss - entropy * config.entropyScale) * batchSizeRatio;
 
-			outAccEntropy.add_(entropy.detach());
-			outAccPolicyLoss.add_(policyLoss.detach());
-
 			{
 				RG_NO_GRAD;
+				outAccEntropy.add_(entropy.detach());
+				outAccPolicyLoss.add_(policyLoss.detach());
 				auto detRatio = ratio.detach();
 				auto klTensor = (detRatio - 1.0f) - logRatio.detach();
 				outAccKL.add_(klTensor.mean());
@@ -1397,7 +1399,10 @@ void GGL::PPOLearner::RunPolicyCriticForwardBackwardOnBuffers(
 					);
 				}
 				auto guidingLoss = (guidingProbs - probs).abs().mean();
-				outAccGuidingLoss.add_(guidingLoss.detach());
+				{
+					RG_NO_GRAD;
+					outAccGuidingLoss.add_(guidingLoss.detach());
+				}
 				ppoLoss = ppoLoss + guidingLoss * (config.guidingStrength * batchSizeRatio);
 			}
 		}
@@ -1408,7 +1413,10 @@ void GGL::PPOLearner::RunPolicyCriticForwardBackwardOnBuffers(
 		auto vals = wCritic->Forward(criticIn, false).flatten().view_as(tgt);
 		auto criticLossScalar = torch::mse_loss(vals, tgt);
 		criticLoss = criticLossScalar * batchSizeRatio;
-		outAccCriticLoss.add_(criticLossScalar.detach());
+		{
+			RG_NO_GRAD;
+			outAccCriticLoss.add_(criticLossScalar.detach());
+		}
 	}
 
 	if (trainPolicy && trainCritic) {
@@ -1468,6 +1476,7 @@ void GGL::PPOLearner::RunMinibatchForwardBackwardBody(const ExperienceBuffer& ex
 }
 
 void GGL::PPOLearner::RunOptStepBody(bool trainPolicy, bool trainCritic, bool trainSharedHead) {
+	RG_NO_GRAD;
 	if (trainPolicy)
 		GraphSafeClipGradNorm(policyParams_, policyGradsScratch_, 0.5f);
 	if (trainCritic)
@@ -1478,6 +1487,7 @@ void GGL::PPOLearner::RunOptStepBody(bool trainPolicy, bool trainCritic, bool tr
 }
 
 void GGL::PPOLearner::CaptureOptStepGraph(bool trainPolicy, bool trainCritic, bool trainSharedHead) {
+	RG_NO_GRAD;
 	c10::cuda::CUDAGuard devGuard(device);
 	c10::cuda::CUDAStreamGuard streamGuard(*trainStream);
 
@@ -1564,20 +1574,21 @@ void GGL::PPOLearner::CaptureTrainGraph(const ExperienceBuffer& expBuf, bool tra
 
 	c10::cuda::CUDAStreamGuard streamGuard(*trainStream);
 
-	torch::arange_out(staticTrainMbIndices, config.miniBatchSize);
+	{
+		RG_NO_GRAD;
+		torch::arange_out(staticTrainMbIndices, config.miniBatchSize);
+	}
 
 	for (int w = 0; w < 3; w++) {
 		models.ZeroGrads(/*setToNone=*/false);
 		RunMinibatchForwardBackwardBody(expBuf, trainPolicy, trainCritic, batchSizeRatio);
 	}
 	models.ZeroGrads(/*setToNone=*/false);
-	accEntropy.zero_();
-	accRatio.zero_();
-	accPolicyLoss.zero_();
-	accCriticLoss.zero_();
-	accGuidingLoss.zero_();
-	accKL.zero_();
-	accClipFrac.zero_();
+	{
+		RG_NO_GRAD;
+		statsAccVec.zero_();
+		accRatio.zero_();
+	}
 	trainStream->synchronize();
 
 	if (trainGraphCaptured)
@@ -1597,6 +1608,7 @@ void GGL::PPOLearner::CaptureTrainGraph(const ExperienceBuffer& expBuf, bool tra
 }
 
 void GGL::PPOLearner::InitPeerTrainStates(int64_t miniBatchSize, bool /*trainPolicy*/, bool /*trainCritic*/, bool /*trainSharedHead*/) {
+	RG_NO_GRAD;
 	const float batchSizeRatio = static_cast<float>(miniBatchSize) / static_cast<float>(config.batchSize);
 	if (peerTrainStates.size() != peerModels.size()) {
 		peerTrainStates.clear();
@@ -1709,12 +1721,15 @@ void GGL::PPOLearner::CapturePeerTrainGraph(size_t peerIdx, int slotIdx, bool tr
 		? &peerGuidingModels[peerIdx]
 		: nullptr;
 
-	slot.obs.zero_();
-	slot.acts.zero_();
-	slot.masks.fill_(1);
-	slot.oldLp.zero_();
-	slot.adv.zero_();
-	slot.tgt.zero_();
+	{
+		RG_NO_GRAD;
+		slot.obs.zero_();
+		slot.acts.zero_();
+		slot.masks.fill_(1);
+		slot.oldLp.zero_();
+		slot.adv.zero_();
+		slot.tgt.zero_();
+	}
 
 	for (int w = 0; w < 3; w++) {
 		peerModels[peerIdx].ZeroGrads(/*setToNone=*/false);
@@ -1728,7 +1743,10 @@ void GGL::PPOLearner::CapturePeerTrainGraph(size_t peerIdx, int slotIdx, bool tr
 		);
 	}
 	peerModels[peerIdx].ZeroGrads(/*setToNone=*/false);
-	pts.statsAccVec.zero_();
+	{
+		RG_NO_GRAD;
+		pts.statsAccVec.zero_();
+	}
 	pts.trainStream->synchronize();
 
 	if (slot.captured && slot.trainGraph)
@@ -1951,218 +1969,222 @@ void GGL::PPOLearner::Learn(ExperienceBuffer& experience, Report& report, bool i
 				EnsurePeerGradReduceBuffers(p, trainPolicy, trainCritic, trainSharedHead);
 				c10::cuda::CUDAGuard pGuard(pts.peerDevice);
 				c10::cuda::CUDAStreamGuard pStreamGuard(*pts.trainStream);
-				pts.statsAccVec.zero_();
+				{
+					RG_NO_GRAD;
+					pts.statsAccVec.zero_();
+				}
 			}
 		}
 
 		c10::cuda::CUDAStreamGuard streamGuard(*trainStream);
 
-		const float desiredTrainInvTemp = 1.0f / config.policyTemperature;
-		if (appliedTrainInvTemp_ != desiredTrainInvTemp) {
-			trainGpuInvTemp_.fill_(desiredTrainInvTemp);
-			appliedTrainInvTemp_ = desiredTrainInvTemp;
-		}
+		torch::Tensor statsCPU;
+		{
+			RG_NO_GRAD;
 
-		if (!isFirstIteration) {
-			policyModel_->CopyParamsInto(policyBeforeBuf_);
-			criticModel_->CopyParamsInto(criticBeforeBuf_);
-		}
+			const float desiredTrainInvTemp = 1.0f / config.policyTemperature;
+			if (appliedTrainInvTemp_ != desiredTrainInvTemp) {
+				trainGpuInvTemp_.fill_(desiredTrainInvTemp);
+				appliedTrainInvTemp_ = desiredTrainInvTemp;
+			}
 
-		statsAccVec.zero_();
-		accRatio.zero_();
+			if (!isFirstIteration) {
+				policyModel_->CopyParamsInto(policyBeforeBuf_);
+				criticModel_->CopyParamsInto(criticBeforeBuf_);
+			}
 
-		bool firstBatch = true;
-		for (int epoch = 0; epoch < config.epochs; epoch++) {
-			experience.ShuffleIndices();
-			if (activePeers > 0)
-				shuffleDoneEvent.record(*trainStream);
+			statsAccVec.zero_();
+			accRatio.zero_();
 
-			for (int64_t batchStart = 0; batchStart < usableSteps; batchStart += config.batchSize) {
-				if (activePeers > 0) {
-					for (size_t p = 0; p < activePeers; p++) {
-						auto& pts = peerTrainStates[p];
-						{
-							c10::cuda::CUDAGuard mGuard(device);
-							c10::cuda::CUDAStreamGuard gGuard(*pts.primaryGatherStream);
-							if (!firstBatch)
-								primaryOptDoneEvent.block(*pts.primaryGatherStream);
-							if (!pts.paramStagePrimaryViews.empty())
-								at::_foreach_copy_(pts.paramStagePrimaryViews, pts.syncSrcParams, /*non_blocking=*/true);
-							pts.paramPackDoneEvent.record(*pts.primaryGatherStream);
-							shuffleDoneEvent.block(*pts.primaryGatherStream);
-						}
-						c10::cuda::CUDAGuard pGuard(pts.peerDevice);
-						{
-							c10::cuda::CUDAStreamGuard copyGuard(*pts.copyStream);
-							pts.paramPackDoneEvent.block(*pts.copyStream);
-							if (pts.paramStagePeer.defined() && pts.paramStagePrimary.defined()) {
-								pts.paramStagePeer.copy_(pts.paramStagePrimary, /*non_blocking=*/true);
-								at::_foreach_copy_(pts.syncDstParams, pts.paramStagePeerViews, /*non_blocking=*/true);
-							}
-							if (pts.appliedInvTemp != desiredTrainInvTemp) {
-								pts.gpuInvTemp.fill_(desiredTrainInvTemp);
-								pts.appliedInvTemp = desiredTrainInvTemp;
-							}
-							pts.syncDoneEvent.record(*pts.copyStream);
-						}
-						{
-							c10::cuda::CUDAStreamGuard pTrainGuard(*pts.trainStream);
-							if (!firstBatch)
-								pts.gradCopyDoneEvent.block(*pts.trainStream);
-							pts.syncDoneEvent.block(*pts.trainStream);
-							peerModels[p].ZeroGradsFor(trainPolicy, trainCritic, trainSharedHead, /*setToNone=*/false);
-						}
-					}
-				}
+			bool firstBatch = true;
+			for (int epoch = 0; epoch < config.epochs; epoch++) {
+				experience.ShuffleIndices();
+				if (activePeers > 0)
+					shuffleDoneEvent.record(*trainStream);
 
-				models.ZeroGradsFor(trainPolicy, trainCritic, trainSharedHead, /*setToNone=*/false);
-
-				if (activePeers == 0) {
-					for (int64_t mbs = 0; mbs < config.batchSize; mbs += config.miniBatchSize) {
-						staticTrainMbIndices.copy_(experience.permIndices.slice(0, batchStart + mbs, batchStart + mbs + config.miniBatchSize), /*non_blocking=*/true);
-						trainGraph->replay();
-					}
-				} else {
-					for (size_t wave = 0; wave * totalWorkers < static_cast<size_t>(numMinibatches); wave++) {
+				for (int64_t batchStart = 0; batchStart < usableSteps; batchStart += config.batchSize) {
+					if (activePeers > 0) {
 						for (size_t p = 0; p < activePeers; p++) {
-							const size_t mb = (p + 1) + wave * totalWorkers;
-							if (mb >= static_cast<size_t>(numMinibatches))
-								continue;
-
 							auto& pts = peerTrainStates[p];
-							const int s = static_cast<int>(wave & 1);
-							auto& slot = pts.slots[s];
-							const int64_t start = batchStart + static_cast<int64_t>(mb) * config.miniBatchSize;
-							auto mbIdx = experience.permIndices.slice(0, start, start + config.miniBatchSize);
-
 							{
 								c10::cuda::CUDAGuard mGuard(device);
 								c10::cuda::CUDAStreamGuard gGuard(*pts.primaryGatherStream);
-								if (slot.copyLaunched)
-									slot.copyDoneEvent.block(*pts.primaryGatherStream);
-#ifdef RG_CUDA_KERNELS
-								CUDAKernels::LaunchFusedGatherMinibatch(
-									mbIdx.const_data_ptr<int64_t>(),
-									experience.active.flatStates.const_data_ptr<float>(),
-									experience.active.flatActions.const_data_ptr<int64_t>(),
-									experience.active.flatActionMasks.const_data_ptr<uint8_t>(),
-									experience.active.flatLogProbs.const_data_ptr<float>(),
-									experience.active.flatAdvantages.const_data_ptr<float>(),
-									experience.active.flatTargetValues.const_data_ptr<float>(),
-									slot.gatherObs.data_ptr<float>(),
-									slot.gatherActs.data_ptr<int64_t>(),
-									slot.gatherMasks.data_ptr<uint8_t>(),
-									slot.gatherOldLp.data_ptr<float>(),
-									slot.gatherAdv.data_ptr<float>(),
-									slot.gatherTgt.data_ptr<float>(),
-									config.miniBatchSize,
-									obsSize,
-									numActions,
-									pts.primaryGatherStream->stream()
-								);
-#else
-								torch::index_select_out(slot.gatherObs,   experience.active.flatStates,       0, mbIdx);
-								torch::index_select_out(slot.gatherActs,  experience.active.flatActions,      0, mbIdx);
-								torch::index_select_out(slot.gatherMasks, experience.active.flatActionMasks,  0, mbIdx);
-								torch::index_select_out(slot.gatherOldLp, experience.active.flatLogProbs,     0, mbIdx);
-								torch::index_select_out(slot.gatherAdv,   experience.active.flatAdvantages,   0, mbIdx);
-								torch::index_select_out(slot.gatherTgt,   experience.active.flatTargetValues, 0, mbIdx);
-#endif
-								slot.gatherDoneEvent.record(*pts.primaryGatherStream);
+								if (!firstBatch)
+									primaryOptDoneEvent.block(*pts.primaryGatherStream);
+								if (!pts.paramStagePrimaryViews.empty())
+									at::_foreach_copy_(pts.paramStagePrimaryViews, pts.syncSrcParams, /*non_blocking=*/true);
+								pts.paramPackDoneEvent.record(*pts.primaryGatherStream);
+								shuffleDoneEvent.block(*pts.primaryGatherStream);
 							}
-
+							c10::cuda::CUDAGuard pGuard(pts.peerDevice);
 							{
-								c10::cuda::CUDAGuard pGuard(pts.peerDevice);
-								{
-									c10::cuda::CUDAStreamGuard cGuard(*pts.copyStream);
-									slot.gatherDoneEvent.block(*pts.copyStream);
-									if (slot.computeLaunched)
-										slot.computeDoneEvent.block(*pts.copyStream);
-									slot.obs.copy_(slot.gatherObs, /*non_blocking=*/true);
-									slot.acts.copy_(slot.gatherActs, /*non_blocking=*/true);
-									slot.masks.copy_(slot.gatherMasks, /*non_blocking=*/true);
-									slot.oldLp.copy_(slot.gatherOldLp, /*non_blocking=*/true);
-									slot.adv.copy_(slot.gatherAdv, /*non_blocking=*/true);
-									slot.tgt.copy_(slot.gatherTgt, /*non_blocking=*/true);
-									slot.copyDoneEvent.record(*pts.copyStream);
-									slot.copyLaunched = true;
+								c10::cuda::CUDAStreamGuard copyGuard(*pts.copyStream);
+								pts.paramPackDoneEvent.block(*pts.copyStream);
+								if (pts.paramStagePeer.defined() && pts.paramStagePrimary.defined()) {
+									pts.paramStagePeer.copy_(pts.paramStagePrimary, /*non_blocking=*/true);
+									at::_foreach_copy_(pts.syncDstParams, pts.paramStagePeerViews, /*non_blocking=*/true);
 								}
-								{
-									c10::cuda::CUDAStreamGuard pTrainGuard(*pts.trainStream);
-									slot.copyDoneEvent.block(*pts.trainStream);
-									slot.trainGraph->replay();
-									slot.computeDoneEvent.record(*pts.trainStream);
-									slot.computeLaunched = true;
+								if (pts.appliedInvTemp != desiredTrainInvTemp) {
+									pts.gpuInvTemp.fill_(desiredTrainInvTemp);
+									pts.appliedInvTemp = desiredTrainInvTemp;
 								}
+								pts.syncDoneEvent.record(*pts.copyStream);
+							}
+							{
+								c10::cuda::CUDAStreamGuard pTrainGuard(*pts.trainStream);
+								if (!firstBatch)
+									pts.gradCopyDoneEvent.block(*pts.trainStream);
+								pts.syncDoneEvent.block(*pts.trainStream);
+								peerModels[p].ZeroGradsFor(trainPolicy, trainCritic, trainSharedHead, /*setToNone=*/false);
 							}
 						}
+					}
 
-						const size_t primaryMb = wave * totalWorkers;
-						if (primaryMb < static_cast<size_t>(numMinibatches)) {
-							const int64_t start = batchStart + static_cast<int64_t>(primaryMb) * config.miniBatchSize;
-							staticTrainMbIndices.copy_(experience.permIndices.slice(0, start, start + config.miniBatchSize), /*non_blocking=*/true);
+					models.ZeroGradsFor(trainPolicy, trainCritic, trainSharedHead, /*setToNone=*/false);
+
+					if (activePeers == 0) {
+						for (int64_t mbs = 0; mbs < config.batchSize; mbs += config.miniBatchSize) {
+							staticTrainMbIndices.copy_(experience.permIndices.slice(0, batchStart + mbs, batchStart + mbs + config.miniBatchSize), /*non_blocking=*/true);
 							trainGraph->replay();
 						}
-					}
+					} else {
+						for (size_t wave = 0; wave * totalWorkers < static_cast<size_t>(numMinibatches); wave++) {
+							for (size_t p = 0; p < activePeers; p++) {
+								const size_t mb = (p + 1) + wave * totalWorkers;
+								if (mb >= static_cast<size_t>(numMinibatches))
+									continue;
 
-					for (size_t p = 0; p < activePeers; p++) {
-						auto& pts = peerTrainStates[p];
-						{
-							c10::cuda::CUDAGuard pGuard(pts.peerDevice);
-							c10::cuda::CUDAStreamGuard pTrainGuard(*pts.trainStream);
-							if (!pts.gradStagePeerViews.empty())
-								at::_foreach_copy_(pts.gradStagePeerViews, pts.peerGradSources, /*non_blocking=*/true);
-							pts.batchTrainDoneEvent.record(*pts.trainStream);
+								auto& pts = peerTrainStates[p];
+								const int s = static_cast<int>(wave & 1);
+								auto& slot = pts.slots[s];
+								const int64_t start = batchStart + static_cast<int64_t>(mb) * config.miniBatchSize;
+								auto mbIdx = experience.permIndices.slice(0, start, start + config.miniBatchSize);
+
+								{
+									c10::cuda::CUDAGuard mGuard(device);
+									c10::cuda::CUDAStreamGuard gGuard(*pts.primaryGatherStream);
+									if (slot.copyLaunched)
+										slot.copyDoneEvent.block(*pts.primaryGatherStream);
+#ifdef RG_CUDA_KERNELS
+									CUDAKernels::LaunchFusedGatherMinibatch(
+										mbIdx.const_data_ptr<int64_t>(),
+										experience.active.flatStates.const_data_ptr<float>(),
+										experience.active.flatActions.const_data_ptr<int64_t>(),
+										experience.active.flatActionMasks.const_data_ptr<uint8_t>(),
+										experience.active.flatLogProbs.const_data_ptr<float>(),
+										experience.active.flatAdvantages.const_data_ptr<float>(),
+										experience.active.flatTargetValues.const_data_ptr<float>(),
+										slot.gatherObs.data_ptr<float>(),
+										slot.gatherActs.data_ptr<int64_t>(),
+										slot.gatherMasks.data_ptr<uint8_t>(),
+										slot.gatherOldLp.data_ptr<float>(),
+										slot.gatherAdv.data_ptr<float>(),
+										slot.gatherTgt.data_ptr<float>(),
+										config.miniBatchSize,
+										obsSize,
+										numActions,
+										pts.primaryGatherStream->stream()
+									);
+#else
+									torch::index_select_out(slot.gatherObs,   experience.active.flatStates,       0, mbIdx);
+									torch::index_select_out(slot.gatherActs,  experience.active.flatActions,      0, mbIdx);
+									torch::index_select_out(slot.gatherMasks, experience.active.flatActionMasks,  0, mbIdx);
+									torch::index_select_out(slot.gatherOldLp, experience.active.flatLogProbs,     0, mbIdx);
+									torch::index_select_out(slot.gatherAdv,   experience.active.flatAdvantages,   0, mbIdx);
+									torch::index_select_out(slot.gatherTgt,   experience.active.flatTargetValues, 0, mbIdx);
+#endif
+									slot.gatherDoneEvent.record(*pts.primaryGatherStream);
+								}
+
+								{
+									c10::cuda::CUDAGuard pGuard(pts.peerDevice);
+									{
+										c10::cuda::CUDAStreamGuard cGuard(*pts.copyStream);
+										slot.gatherDoneEvent.block(*pts.copyStream);
+										if (slot.computeLaunched)
+											slot.computeDoneEvent.block(*pts.copyStream);
+										slot.obs.copy_(slot.gatherObs, /*non_blocking=*/true);
+										slot.acts.copy_(slot.gatherActs, /*non_blocking=*/true);
+										slot.masks.copy_(slot.gatherMasks, /*non_blocking=*/true);
+										slot.oldLp.copy_(slot.gatherOldLp, /*non_blocking=*/true);
+										slot.adv.copy_(slot.gatherAdv, /*non_blocking=*/true);
+										slot.tgt.copy_(slot.gatherTgt, /*non_blocking=*/true);
+										slot.copyDoneEvent.record(*pts.copyStream);
+										slot.copyLaunched = true;
+									}
+									{
+										c10::cuda::CUDAStreamGuard pTrainGuard(*pts.trainStream);
+										slot.copyDoneEvent.block(*pts.trainStream);
+										slot.trainGraph->replay();
+										slot.computeDoneEvent.record(*pts.trainStream);
+										slot.computeLaunched = true;
+									}
+								}
+							}
+
+							const size_t primaryMb = wave * totalWorkers;
+							if (primaryMb < static_cast<size_t>(numMinibatches)) {
+								const int64_t start = batchStart + static_cast<int64_t>(primaryMb) * config.miniBatchSize;
+								staticTrainMbIndices.copy_(experience.permIndices.slice(0, start, start + config.miniBatchSize), /*non_blocking=*/true);
+								trainGraph->replay();
+							}
 						}
-						pts.batchTrainDoneEvent.block(*trainStream);
-						if (pts.gradStagePrimary.defined() && pts.gradStagePeer.defined())
-							pts.gradStagePrimary.copy_(pts.gradStagePeer, /*non_blocking=*/true);
-						pts.gradCopyDoneEvent.record(*trainStream);
-						if (!pts.primaryGradTargets.empty())
-							torch::_foreach_add_(pts.primaryGradTargets, pts.gradStagePrimaryViews);
+
+						for (size_t p = 0; p < activePeers; p++) {
+							auto& pts = peerTrainStates[p];
+							{
+								c10::cuda::CUDAGuard pGuard(pts.peerDevice);
+								c10::cuda::CUDAStreamGuard pTrainGuard(*pts.trainStream);
+								if (!pts.gradStagePeerViews.empty())
+									at::_foreach_copy_(pts.gradStagePeerViews, pts.peerGradSources, /*non_blocking=*/true);
+								pts.batchTrainDoneEvent.record(*pts.trainStream);
+							}
+							pts.batchTrainDoneEvent.block(*trainStream);
+							if (pts.gradStagePrimary.defined() && pts.gradStagePeer.defined())
+								pts.gradStagePrimary.copy_(pts.gradStagePeer, /*non_blocking=*/true);
+							pts.gradCopyDoneEvent.record(*trainStream);
+							if (!pts.primaryGradTargets.empty())
+								torch::_foreach_add_(pts.primaryGradTargets, pts.gradStagePrimaryViews);
+						}
 					}
+
+					if (!optStepGraphCaptured ||
+						capturedOptPolicy != trainPolicy ||
+						capturedOptCritic != trainCritic ||
+						capturedOptShared != trainSharedHead) {
+						CaptureOptStepGraph(trainPolicy, trainCritic, trainSharedHead);
+					}
+
+					if (optStepGraphCaptured)
+						optStepGraph->replay();
+					else
+						RunOptStepBody(trainPolicy, trainCritic, trainSharedHead);
+
+					if (activePeers > 0)
+						primaryOptDoneEvent.record(*trainStream);
+					firstBatch = false;
 				}
+			}
 
-				if (!optStepGraphCaptured ||
-					capturedOptPolicy != trainPolicy ||
-					capturedOptCritic != trainCritic ||
-					capturedOptShared != trainSharedHead) {
-					CaptureOptStepGraph(trainPolicy, trainCritic, trainSharedHead);
+			if (activePeers > 0) {
+				for (size_t p = 0; p < activePeers; p++) {
+					auto& pts = peerTrainStates[p];
+					pts.statsReduceTmp.copy_(pts.statsAccVec, /*non_blocking=*/true);
+					statsAccVec.narrow(0, 0, 6).add_(pts.statsReduceTmp);
 				}
-
-				if (optStepGraphCaptured)
-					optStepGraph->replay();
-				else
-					RunOptStepBody(trainPolicy, trainCritic, trainSharedHead);
-
-				if (activePeers > 0)
-					primaryOptDoneEvent.record(*trainStream);
-				firstBatch = false;
 			}
-		}
 
-		if (activePeers > 0) {
-			for (size_t p = 0; p < activePeers; p++) {
-				auto& pts = peerTrainStates[p];
-				pts.statsReduceTmp.copy_(pts.statsAccVec, /*non_blocking=*/true);
-				statsAccVec.narrow(0, 0, 6).add_(pts.statsReduceTmp);
-			}
-		}
-
-		torch::Tensor statsCPU;
-		if (!isFirstIteration) {
-			{
-				RG_NO_GRAD;
+			if (!isFirstIteration) {
 				policyModel_->CopyParamsInto(policyAfterBuf_);
 				criticModel_->CopyParamsInto(criticAfterBuf_);
 				policyAfterBuf_.sub_(policyBeforeBuf_);
 				criticAfterBuf_.sub_(criticBeforeBuf_);
 				statsAccVec.select(0, 6).copy_(policyAfterBuf_.norm());
 				statsAccVec.select(0, 7).copy_(criticAfterBuf_.norm());
+				statsCPU = statsAccVec.cpu();
+			} else {
+				statsCPU = statsAccVec.narrow(0, 0, 2).cpu();
 			}
-			statsCPU = statsAccVec.cpu();
-		} else {
-			statsCPU = statsAccVec.narrow(0, 0, 2).cpu();
 		}
 		const float* s = statsCPU.const_data_ptr<float>();
 		const float invMB = 1.0f / (float)totalMinibatches;

@@ -377,6 +377,7 @@ std::vector<std::vector<int64_t>> GetSeqShapes(torch::nn::Sequential& seq) {
 }
 
 void GGL::Model::SetOptimLR(float newLR) {
+	RG_NO_GRAD;
 	currentLR = newLR;
 	SetOptimizerLR(optim, config.optimType, newLR);
 	if (fastLrTensor.defined())
@@ -384,6 +385,7 @@ void GGL::Model::SetOptimLR(float newLR) {
 }
 
 void GGL::Model::ZeroGrads(bool setToNone) {
+	RG_NO_GRAD;
 	if (!setToNone && fastAdamBuilt && !fastGrads.empty()) {
 		if (device.is_cpu()) {
 			for (const auto& g : fastGrads) {
