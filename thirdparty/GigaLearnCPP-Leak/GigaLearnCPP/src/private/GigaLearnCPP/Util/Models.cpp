@@ -362,10 +362,18 @@ void GGL::Model::SyncCudaStepCountsToOptim() {
 	cudaOptimDirty = false;
 }
 
-torch::Tensor GGL::Model::Forward(torch::Tensor input, bool /*halfPrec*/) {
+torch::Tensor GGL::Model::Forward(torch::Tensor input, bool halfPrec) {
 	if (input.scalar_type() != torch::kFloat32)
 		input = input.to(torch::kFloat32);
-	return seq->forward(input);
+#ifdef RG_CUDA_SUPPORT
+	CudaAmpScope ampGuard(halfPrec && device.is_cuda());
+#else
+	(void)halfPrec;
+#endif
+	torch::Tensor out = seq->forward(input);
+	if (out.scalar_type() != torch::kFloat32)
+		out = out.to(torch::kFloat32);
+	return out;
 }
 
 std::vector<std::vector<int64_t>> GetSeqShapes(torch::nn::Sequential& seq) {
@@ -405,11 +413,13 @@ void GGL::Model::ZeroGrads(bool setToNone) {
 	optim->zero_grad(setToNone);
 }
 
-void GGL::Model::StepOptim() {
+void GGL::Model::StepOptim(std::optional<torch::Tensor> foundInf) {
 	if (fastAdamSupported) {
 		EnsureFastAdamCache();
 		if (fastAdamBuilt) {
 			if (device.is_cpu()) {
+				if (foundInf.has_value() && foundInf->item<float>() != 0.0f)
+					return;
 				for (size_t i = 0; i < fastAdamEntries.size(); i++) {
 					FastAdamEntry& e = fastAdamEntries[i];
 					const torch::Tensor& g = e.param.grad();
@@ -461,12 +471,18 @@ void GGL::Model::StepOptim() {
 						fastGrads.push_back(p.grad());
 				}
 				at::_foreach_add_(fastStateSteps, 1);
+				std::optional<at::Tensor> foundInfArg = foundInf;
 				if (fastAdamIsAdamW) {
 					at::_fused_adamw_(fastParams, fastGrads, fastExpAvgs, fastExpAvgSqs, {}, fastStateSteps, fastLrTensor,
-						fastBeta1, fastBeta2, fastWeightDecay, fastEps, false, false);
+						fastBeta1, fastBeta2, fastWeightDecay, fastEps, false, false, std::nullopt, foundInfArg);
 				} else {
 					at::_fused_adam_(fastParams, fastGrads, fastExpAvgs, fastExpAvgSqs, {}, fastStateSteps, fastLrTensor,
-						fastBeta1, fastBeta2, fastWeightDecay, fastEps, false, false);
+						fastBeta1, fastBeta2, fastWeightDecay, fastEps, false, false, std::nullopt, foundInfArg);
+				}
+				if (foundInf.has_value()) {
+					if (fastFoundInfVec.size() != fastStateSteps.size() || fastFoundInfVec.empty() || !fastFoundInfVec[0].is_same(*foundInf))
+						fastFoundInfVec.assign(fastStateSteps.size(), *foundInf);
+					at::_foreach_sub_(fastStateSteps, fastFoundInfVec);
 				}
 				cudaOptimDirty = true;
 				return;
@@ -474,6 +490,8 @@ void GGL::Model::StepOptim() {
 #endif
 		}
 	}
+	if (foundInf.has_value() && foundInf->item<float>() != 0.0f)
+		return;
 	optim->step();
 	cpuWeightVersion++;
 }

@@ -426,6 +426,74 @@ namespace {
 
 		return 0;
 	}
+
+	int TestHalfPrecisionCpuFallbackSafety() {
+		if (RocketSim::GetStage() != RocketSimStage::INITIALIZED)
+			RocketSim::Init("collision_meshes", true);
+
+		TempDirGuard guard(std::filesystem::temp_directory_path() / "carnage_gigalearn_amp_cpu_fallback_test");
+		const auto& tempDir = guard.path;
+
+		auto envCreateFunc = [](int) -> RLGC::EnvCreateResult {
+			RLGC::EnvCreateResult result = {};
+			result.arena = Arena::Create(GameMode::SOCCAR);
+			result.arena->AddCar(Team::BLUE);
+			result.arena->AddCar(Team::ORANGE);
+			result.actionParser = new RLGC::CarnageAction();
+			result.obsBuilder = new RLGC::DefaultObsPadded(2);
+			result.stateSetter = new RLGC::KickoffState();
+			result.terminalConditions = {
+				new RLGC::NoTouchCondition(10),
+				new RLGC::GoalScoreCondition()
+			};
+			result.rewards = {
+				{ new RLGC::TouchBallReward(), 1.0f }
+			};
+			return result;
+		};
+
+		GGL::LearnerConfig cfg = {};
+		cfg.deviceType = GGL::LearnerDeviceType::CPU;
+		cfg.renderMode = false;
+		cfg.tickSkip = 8;
+		cfg.actionDelay = 7;
+		cfg.numGames = 2;
+		cfg.checkpointFolder = tempDir;
+		cfg.checkpointsToKeep = 2;
+		cfg.tsPerSave = 100000;
+		cfg.tsPerVersion = 100000;
+		cfg.maxIterations = 1;
+		cfg.randomSeed = 77;
+		cfg.standardizeReturns = true;
+		cfg.addRewardsToMetrics = false;
+		cfg.sendMetrics = false;
+		cfg.savePolicyVersions = false;
+		cfg.skillTracker.enabled = false;
+		cfg.ppo.useHalfPrecision = true;
+		cfg.ppo.tsPerItr = 64;
+		cfg.ppo.batchSize = 64;
+		cfg.ppo.miniBatchSize = 64;
+		cfg.ppo.epochs = 1;
+		cfg.ppo.policyLR = 1.5e-4f;
+		cfg.ppo.criticLR = 2.0e-4f;
+		cfg.ppo.sharedHead = {};
+		cfg.ppo.policy.layerSizes = { 64, 64 };
+		cfg.ppo.critic.layerSizes = { 64, 64 };
+		cfg.ppo.policy.addLayerNorm = true;
+		cfg.ppo.critic.addLayerNorm = true;
+		cfg.ppo.policy.activationType = GGL::ModelActivationType::RELU;
+		cfg.ppo.critic.activationType = GGL::ModelActivationType::RELU;
+		cfg.ppo.policy.optimType = GGL::ModelOptimType::ADAM;
+		cfg.ppo.critic.optimType = GGL::ModelOptimType::ADAM;
+
+		GGL::Learner learner(envCreateFunc, cfg);
+		learner.Start();
+		TEST_CHECK(learner.totalIterations == 1);
+		TEST_CHECK(learner.totalTimesteps >= 64);
+		TEST_CHECK(!at::autocast::is_autocast_enabled(at::kCUDA));
+		TEST_CHECK(!at::autocast::is_autocast_enabled(at::kCPU));
+		return 0;
+	}
 }
 
 int main() {
@@ -436,6 +504,8 @@ int main() {
 	if (TestLearnerLifecycleAndCheckpointRoundTrip() != 0)
 		return 1;
 	if (TestSignalStopAndSequentialLearners() != 0)
+		return 1;
+	if (TestHalfPrecisionCpuFallbackSafety() != 0)
 		return 1;
 	std::cout << "CarnageGigaLearnCpuTests: ALL PASSED\n";
 	return 0;

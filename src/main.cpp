@@ -20,6 +20,7 @@
 #include <fstream>
 #include <iomanip>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -494,6 +495,7 @@ int main(int argc, char* argv[]) {
 	bool renderMode = true;
 	bool arenaHostMode = false;
 	bool forceKickoffOnly = false;
+	std::optional<bool> precisionAmpOverride;
 	Carnage::Eval::TieredSkillConfig tieredConfig;
 	tieredConfig.executablePath = argc > 0 && argv[0] ? std::filesystem::path(argv[0]) : std::filesystem::path("Carnage");
 
@@ -533,6 +535,8 @@ int main(int argc, char* argv[]) {
 			else if (arg == "--eval-advance-win-rate") tieredConfig.advanceWinRate = std::stof(nextArg(i, "--eval-advance-win-rate"));
 			else if (arg == "--include-non-1v1-tagged") tieredConfig.includeNon1v1Tagged = true;
 			else if (arg == "--strict-1v1-tagged") tieredConfig.includeNon1v1Tagged = false;
+			else if (arg == "--fp32") precisionAmpOverride = false;
+			else if (arg == "--amp" || arg == "--fp16") precisionAmpOverride = true;
 			else if (!arg.starts_with("--")) meshesPath = arg;
 			else throw std::invalid_argument("Unknown option: " + arg);
 		}
@@ -708,6 +712,7 @@ int main(int argc, char* argv[]) {
 		: config.ppo.policyLR;
 	runtime.hasPolicyLROverride = (policyLROverride > 0);
 	config.ppo.sharedHead = {};
+	config.ppo.useHalfPrecision = precisionAmpOverride.value_or(deviceStr != "cpu");
 	config.ppo.policy.layerSizes = { 2048, 2048, 1024 };
 	config.ppo.critic.layerSizes = { 2048, 2048, 1024 };
 	config.ppo.policy.addLayerNorm = true;

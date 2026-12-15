@@ -17,6 +17,7 @@
 #include <ATen/ops/_fused_adamw.h>
 #include <ATen/ops/_foreach_zero.h>
 #include <ATen/ops/_foreach_add.h>
+#include <ATen/ops/_foreach_sub.h>
 #endif
 
 #include "MagSGD.h"
@@ -111,7 +112,7 @@ namespace GGL {
 		bool cudaOptimDirty = false;
 		float fastBeta1 = 0.9f, fastBeta2 = 0.999f, fastEps = 1e-8f, fastWeightDecay = 0.0f;
 		std::vector<FastAdamEntry> fastAdamEntries;
-		std::vector<torch::Tensor> fastParams, fastGrads, fastExpAvgs, fastExpAvgSqs, fastStateSteps;
+		std::vector<torch::Tensor> fastParams, fastGrads, fastExpAvgs, fastExpAvgSqs, fastStateSteps, fastFoundInfVec;
 		torch::Tensor fastLrTensor;
 
 		CPUKernels::PackedMLP cpuPackedMLP;
@@ -138,7 +139,7 @@ namespace GGL {
 
 		void SetOptimLR(float newLR);
 		void ZeroGrads(bool setToNone = false);
-		void StepOptim();
+		void StepOptim(std::optional<torch::Tensor> foundInf = std::nullopt);
 
 		std::filesystem::path GetSuffixedSavePath(std::filesystem::path folder, std::string suffix) const {
 			std::string filename = modelName + suffix;
@@ -226,12 +227,12 @@ namespace GGL {
 				model->StepOptim();
 		}
 
-		void StepOptimsFor(bool policy, bool critic, bool sharedHead) {
+		void StepOptimsFor(bool policy, bool critic, bool sharedHead, std::optional<torch::Tensor> foundInf = std::nullopt) {
 			for (Model* model : *this) {
 				bool active = (strcmp(model->modelName, "policy") == 0) ? policy
 					: ((strcmp(model->modelName, "critic") == 0) ? critic : sharedHead);
 				if (active)
-					model->StepOptim();
+					model->StepOptim(foundInf);
 			}
 		}
 

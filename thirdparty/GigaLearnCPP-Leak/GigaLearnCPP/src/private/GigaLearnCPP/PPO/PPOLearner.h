@@ -196,6 +196,7 @@ namespace GGL {
 			const torch::Tensor& adv,
 			const torch::Tensor& tgt,
 			const torch::Tensor& invTempTensor,
+			const torch::Tensor& gradScaleTensor,
 			torch::Tensor& mbPolicyStats,
 			torch::Tensor& outAccEntropy,
 			torch::Tensor& outAccPolicyLoss,
@@ -238,7 +239,12 @@ namespace GGL {
 			accClipFrac,
 			mbPolicyStatsOut,
 			statsAccVec,
-			trainGpuInvTemp_;
+			trainGpuInvTemp_,
+			ampGradScale_,
+			ampInvScale_,
+			ampFoundInf_,
+			ampGrowthTracker_;
+		std::vector<torch::Tensor> ampAllGradsScratch_;
 		float appliedTrainInvTemp_ = 0.0f;
 		torch::Tensor policyBeforeBuf_, policyAfterBuf_, criticBeforeBuf_, criticAfterBuf_;
 
@@ -263,7 +269,7 @@ namespace GGL {
 			std::array<PeerTrainSlot, 2> slots;
 
 			torch::Tensor accEntropy, accPolicyLoss, accCriticLoss, accGuidingLoss, accKL, accClipFrac;
-			torch::Tensor mbPolicyStatsOut, statsAccVec, statsReduceTmp, gpuInvTemp;
+			torch::Tensor mbPolicyStatsOut, statsAccVec, statsReduceTmp, gpuInvTemp, ampGradScale;
 			float appliedInvTemp = 0.0f;
 			c10::cuda::CUDAEvent paramPackDoneEvent;
 			c10::cuda::CUDAEvent syncDoneEvent;

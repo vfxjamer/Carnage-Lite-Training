@@ -38,6 +38,41 @@ namespace GGL {
 #endif
 	}
 
+#ifdef RG_CUDA_SUPPORT
+	// Scopes CUDA FP16 autocast tightly around MLP forward passes with cache disabled
+	// so CUDA Graph capture emits fresh FP32->FP16 casts on every replay while
+	// keeping LayerNorm, heads, loss, and optimizer master weights in FP32.
+	struct CudaAmpScope {
+		bool active = false;
+		bool prevEnabled = false;
+		at::ScalarType prevDtype = at::kFloat;
+		bool prevCacheEnabled = true;
+
+		explicit CudaAmpScope(bool enable) {
+			if (!enable)
+				return;
+			active = true;
+			prevEnabled = at::autocast::is_autocast_enabled(at::kCUDA);
+			prevDtype = at::autocast::get_autocast_dtype(at::kCUDA);
+			prevCacheEnabled = at::autocast::is_autocast_cache_enabled();
+			at::autocast::set_autocast_dtype(at::kCUDA, at::kHalf);
+			at::autocast::set_autocast_cache_enabled(false);
+			at::autocast::set_autocast_enabled(at::kCUDA, true);
+		}
+
+		~CudaAmpScope() {
+			if (!active)
+				return;
+			at::autocast::set_autocast_enabled(at::kCUDA, prevEnabled);
+			at::autocast::set_autocast_dtype(at::kCUDA, prevDtype);
+			at::autocast::set_autocast_cache_enabled(prevCacheEnabled);
+		}
+
+		CudaAmpScope(const CudaAmpScope&) = delete;
+		CudaAmpScope& operator=(const CudaAmpScope&) = delete;
+	};
+#endif
+
 	template <typename T>
 	inline torch::Tensor DIMLIST2_TO_TENSOR(const RLGC::DimList2<T>& list) {
 		return torch::tensor(list.data).reshape({ (int64_t)list.size[0], (int64_t)list.size[1] });

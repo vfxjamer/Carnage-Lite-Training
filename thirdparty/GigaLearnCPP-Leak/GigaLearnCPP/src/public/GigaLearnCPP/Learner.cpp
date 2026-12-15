@@ -98,7 +98,9 @@ GGL::Learner::Learner(EnvCreateFn envCreateFn, LearnerConfig config, StepCallbac
 		config.deviceType == LearnerDeviceType::GPU_CUDA || 
 		(config.deviceType == LearnerDeviceType::AUTO && torch::cuda::is_available())
 		) {
-		RG_LOG("\tUsing CUDA GPU device " << config.cudaDeviceIndex << " (strict FP32, TF32 disabled)...");
+		RG_LOG("\tUsing CUDA GPU device " << config.cudaDeviceIndex << (config.ppo.useHalfPrecision
+			? " (Safe FP16 AMP for Linear GEMMs, FP32 master/norms/heads, TF32 disabled)..."
+			: " (strict FP32, TF32 disabled)..."));
 
 		torch::Tensor t;
 		bool deviceTestFailed = false;
