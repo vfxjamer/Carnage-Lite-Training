@@ -44,11 +44,17 @@ namespace GGL {
 				}
 			};
 			Slot slots[2];
+			torch::Tensor fusedStatsGPU;
+			torch::Tensor fusedStatsCPU;
+			int fusedStatsDev = -1;
 			uint64_t useSeq = 0;
 
 			void Reset() {
 				slots[0].Reset();
 				slots[1].Reset();
+				fusedStatsGPU = torch::Tensor();
+				fusedStatsCPU = torch::Tensor();
+				fusedStatsDev = -1;
 			}
 
 			~CudaGraphState() {

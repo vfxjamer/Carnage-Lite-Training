@@ -1,0 +1,442 @@
+#include "CarnageAction.h"
+#include "TrainingSchedule.h"
+
+#include <GigaLearnCPP/Learner.h>
+#include <RLGymCPP/ObsBuilders/DefaultObsPadded.h>
+#include <RLGymCPP/Rewards/CommonRewards.h>
+#include <RLGymCPP/StateSetters/KickoffState.h>
+#include <RLGymCPP/TerminalConditions/GoalScoreCondition.h>
+#include <RLGymCPP/TerminalConditions/NoTouchCondition.h>
+
+#include <ATen/autocast_mode.h>
+#include <torch/torch.h>
+#include <private/GigaLearnCPP/Util/CPUKernels.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <csignal>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <utility>
+#include <vector>
+
+#define TEST_CHECK(expression) do { \
+	if (!(expression)) { \
+		std::cerr << "Check failed at line " << __LINE__ << ": " #expression << '\n'; \
+		return 1; \
+	} \
+} while (false)
+
+namespace {
+	struct TempDirGuard {
+		std::filesystem::path path;
+		explicit TempDirGuard(std::filesystem::path dir) : path(std::move(dir)) {
+			std::error_code ec;
+			std::filesystem::remove_all(path, ec);
+			std::filesystem::create_directories(path, ec);
+		}
+		~TempDirGuard() {
+			std::error_code ec;
+			std::filesystem::remove_all(path, ec);
+		}
+	};
+
+	int TestObsAndActionParity() {
+		RLGC::CarnageAction actionParser;
+		TEST_CHECK(actionParser.GetActionAmount() == 108);
+
+		RLGC::DefaultObsPadded obsBuilder(2);
+		RLGC::GameState state;
+		state.ball.pos = Vec(310.f, -1420.f, 240.f);
+		state.ball.vel = Vec(-500.f, 700.f, 120.f);
+		state.ball.angVel = Vec(1.2f, -0.7f, 2.3f);
+		state.ball.rotMat = RotMat(Vec(1, 0, 0), Vec(0, 1, 0), Vec(0, 0, 1));
+		for (int i = 0; i < RLGC::CommonValues::BOOST_LOCATIONS_AMOUNT; i++) {
+			state.boostPads[i] = (i % 3 == 0);
+			state.boostPadsInv[i] = ((RLGC::CommonValues::BOOST_LOCATIONS_AMOUNT - 1 - i) % 3 == 0);
+		}
+
+		auto makePlayer = [](int idx, uint32_t id, Team team, Vec pos, Vec vel) {
+			RLGC::Player p;
+			p.index = idx;
+			p.carId = id;
+			p.team = team;
+			p.pos = pos;
+			p.vel = vel;
+			p.angVel = Vec(0.3f, -0.4f, 0.5f);
+			p.rotMat = RotMat(Vec(0.f, 1.f, 0.f), Vec(-1.f, 0.f, 0.f), Vec(0.f, 0.f, 1.f));
+			p.boost = 64.f;
+			p.isOnGround = true;
+			p.hasJumped = false;
+			p.hasFlipped = false;
+			p.isDemoed = false;
+			return p;
+		};
+
+		state.players.push_back(makePlayer(0, 1, Team::BLUE, Vec(-800.f, -2000.f, 17.f), Vec(400.f, 900.f, 0.f)));
+		state.players.push_back(makePlayer(1, 2, Team::ORANGE, Vec(900.f, 2100.f, 17.f), Vec(-350.f, -800.f, 0.f)));
+
+		const auto& blue = state.players[0];
+		const auto& orange = state.players[1];
+
+		const auto legacyBlue = obsBuilder.BuildObs(blue, state);
+		TEST_CHECK(legacyBlue.size() == 127);
+
+		// Synchronize ::Math::GetRandEngine() state by seeding identically before BuildObs and BuildObsInto.
+		// Note: BuildObs uses std::shuffle while BuildObsInto uses (rng() & 1ULL) for 2-slot lists;
+		// verify exact bit-equality of non-shuffled prefix [0..88] and either 2-slot opponent permutation [89..126].
+		auto checkObsParity = [](const RLGC::FList& expected, const std::vector<float>& fast) -> bool {
+			for (int i = 0; i < 89; i++) {
+				if (std::memcmp(&expected[i], &fast[i], sizeof(float)) != 0) {
+					std::cerr << "Prefix mismatch at i=" << i << " expected=" << expected[i] << " fast=" << fast[i] << '\n';
+					return false;
+				}
+			}
+			bool directMatch = true;
+			bool swappedMatch = true;
+			for (int j = 0; j < 19; j++) {
+				if (std::memcmp(&expected[89 + j], &fast[89 + j], sizeof(float)) != 0 ||
+					std::memcmp(&expected[108 + j], &fast[108 + j], sizeof(float)) != 0)
+					directMatch = false;
+				if (std::memcmp(&expected[89 + j], &fast[108 + j], sizeof(float)) != 0 ||
+					std::memcmp(&expected[108 + j], &fast[89 + j], sizeof(float)) != 0)
+					swappedMatch = false;
+			}
+			if (!directMatch && !swappedMatch) {
+				std::cerr << "Opponent slot mismatch (neither direct nor swapped)\n";
+				return false;
+			}
+			return true;
+		};
+
+		::Math::GetRandEngine().seed(424242);
+		const RLGC::FList expectedBlue = obsBuilder.BuildObs(blue, state);
+		std::vector<float> fastBlue(127, 0.f);
+		::Math::GetRandEngine().seed(424242);
+		obsBuilder.BuildObsInto(blue, state, fastBlue.data(), 127);
+		TEST_CHECK(checkObsParity(expectedBlue, fastBlue));
+
+		::Math::GetRandEngine().seed(999999);
+		const RLGC::FList expectedOrange = obsBuilder.BuildObs(orange, state);
+		std::vector<float> fastOrange(127, 0.f);
+		::Math::GetRandEngine().seed(999999);
+		obsBuilder.BuildObsInto(orange, state, fastOrange.data(), 127);
+		TEST_CHECK(checkObsParity(expectedOrange, fastOrange));
+
+		return 0;
+	}
+
+	int TestCPUKernelsZeroMaskUniformity() {
+		constexpr int64_t A = 108;
+		constexpr int B = 2;
+		std::vector<float> logits(B * A);
+		for (int i = 0; i < B * A; i++)
+			logits[i] = static_cast<float>((i % 17) - 8) * 0.35f;
+
+		std::vector<uint8_t> zeroMask(B * A, 0);
+		std::vector<float> probsBuf(A, 0.f);
+		int64_t act = -1;
+		float lp = 0.f;
+
+		GGL::CPUKernels::MaskedSoftmaxSampleRow(
+			logits.data(), zeroMask.data(), A,
+			1.0f / 1.05f, /*deterministic=*/false,
+			probsBuf.data(), act, lp, 0x123456789abcdef0ULL
+		);
+
+		const float expectedUniform = 1.0f / static_cast<float>(A);
+		TEST_CHECK(act >= 0 && act < A);
+		TEST_CHECK(std::abs(lp - std::log(expectedUniform)) < 1e-5f);
+		for (int64_t a = 0; a < A; a++)
+			TEST_CHECK(std::abs(probsBuf[a] - expectedUniform) < 1e-5f);
+
+		std::vector<int64_t> acts = { 0, 5 };
+		std::vector<float> oldLp = { std::log(expectedUniform), std::log(expectedUniform) };
+		std::vector<float> adv = { 0.5f, -0.5f };
+		std::vector<float> dLogits(B * A, 1.f);
+		double ent = 0.0, pol = 0.0, kl = 0.0, clip = 0.0;
+
+		GGL::CPUKernels::ComputePolicyTileLossAndGrad(
+			logits.data(), zeroMask.data(), acts.data(), oldLp.data(), adv.data(),
+			B, A, 1.0f / 1.05f, 1.0f / B, 0.029f, 0.8f, 1.2f, 0.2f, /*maskEntropy=*/true,
+			dLogits.data(), ent, pol, kl, clip
+		);
+		TEST_CHECK(ent == 0.0); // maskEntropy=true & enabledCount <= 1 -> 0 entropy
+		TEST_CHECK(std::abs(kl) < 1e-5);
+		for (float g : dLogits)
+			TEST_CHECK(g == 0.0f);
+
+		std::fill(dLogits.begin(), dLogits.end(), 1.f);
+		ent = pol = kl = clip = 0.0;
+		GGL::CPUKernels::ComputePolicyTileLossAndGrad(
+			logits.data(), zeroMask.data(), acts.data(), oldLp.data(), adv.data(),
+			B, A, 1.0f / 1.05f, 1.0f / B, 0.029f, 0.8f, 1.2f, 0.2f, /*maskEntropy=*/false,
+			dLogits.data(), ent, pol, kl, clip
+		);
+		TEST_CHECK(std::abs(kl) < 1e-5);
+		for (float g : dLogits)
+			TEST_CHECK(g == 0.0f);
+
+		// Single-enabled-action mask (enabledCount == 1) with maskEntropy = true vs false
+		std::vector<uint8_t> oneMask(B * A, 0);
+		oneMask[0 * A + 0] = 1;
+		oneMask[1 * A + 5] = 1;
+
+		act = -1;
+		lp = 0.f;
+		std::fill(probsBuf.begin(), probsBuf.end(), 0.f);
+		GGL::CPUKernels::MaskedSoftmaxSampleRow(
+			logits.data(), oneMask.data(), A,
+			1.0f / 1.05f, /*deterministic=*/false,
+			probsBuf.data(), act, lp, 0x123456789abcdef0ULL
+		);
+		TEST_CHECK(act == 0);
+		TEST_CHECK(std::abs(lp) < 1e-5f);
+		TEST_CHECK(std::abs(probsBuf[0] - 1.0f) < 1e-5f);
+
+		std::vector<float> oneOldLp = { 0.0f, 0.0f };
+		std::fill(dLogits.begin(), dLogits.end(), 1.f);
+		double entMaskTrue = 0.0, polMaskTrue = 0.0, klMaskTrue = 0.0, clipMaskTrue = 0.0;
+		GGL::CPUKernels::ComputePolicyTileLossAndGrad(
+			logits.data(), oneMask.data(), acts.data(), oneOldLp.data(), adv.data(),
+			B, A, 1.0f / 1.05f, 1.0f / B, 0.029f, 0.8f, 1.2f, 0.2f, /*maskEntropy=*/true,
+			dLogits.data(), entMaskTrue, polMaskTrue, klMaskTrue, clipMaskTrue
+		);
+		TEST_CHECK(entMaskTrue == 0.0);
+		TEST_CHECK(std::abs(klMaskTrue) < 1e-5);
+		for (float g : dLogits)
+			TEST_CHECK(g == 0.0f);
+
+		std::fill(dLogits.begin(), dLogits.end(), 1.f);
+		double entMaskFalse = 0.0, polMaskFalse = 0.0, klMaskFalse = 0.0, clipMaskFalse = 0.0;
+		GGL::CPUKernels::ComputePolicyTileLossAndGrad(
+			logits.data(), oneMask.data(), acts.data(), oneOldLp.data(), adv.data(),
+			B, A, 1.0f / 1.05f, 1.0f / B, 0.029f, 0.8f, 1.2f, 0.2f, /*maskEntropy=*/false,
+			dLogits.data(), entMaskFalse, polMaskFalse, klMaskFalse, clipMaskFalse
+		);
+		TEST_CHECK(entMaskFalse >= 0.0 && entMaskFalse < 1e-5);
+		TEST_CHECK(std::abs(polMaskFalse - polMaskTrue) < 1e-7);
+		TEST_CHECK(std::abs(klMaskFalse - klMaskTrue) < 1e-7);
+		TEST_CHECK(clipMaskFalse == clipMaskTrue);
+		for (float g : dLogits)
+			TEST_CHECK(g == 0.0f);
+
+		return 0;
+	}
+
+	int TestLearnerLifecycleAndCheckpointRoundTrip() {
+		if (RocketSim::GetStage() != RocketSimStage::INITIALIZED)
+			RocketSim::Init("collision_meshes", true);
+
+		TempDirGuard tempGuard(std::filesystem::temp_directory_path() / "carnage_ggl_cpu_test");
+		const auto& tempDir = tempGuard.path;
+
+		auto envCreateFunc = [](int) -> RLGC::EnvCreateResult {
+			RLGC::EnvCreateResult res = {};
+			res.arena = Arena::Create(GameMode::SOCCAR);
+			res.arena->AddCar(Team::BLUE);
+			res.arena->AddCar(Team::ORANGE);
+			res.actionParser = new RLGC::CarnageAction();
+			res.obsBuilder = new RLGC::DefaultObsPadded(2);
+			res.stateSetter = new RLGC::KickoffState();
+			res.terminalConditions = { new RLGC::NoTouchCondition(10), new RLGC::GoalScoreCondition() };
+			res.rewards = { { new RLGC::TouchBallReward(), 1.0f } };
+			return res;
+		};
+
+		auto makeConfig = [&tempDir](int64_t maxIters) {
+			GGL::LearnerConfig cfg = {};
+			cfg.deviceType = GGL::LearnerDeviceType::CPU;
+			cfg.renderMode = false;
+			cfg.tickSkip = 8;
+			cfg.actionDelay = 7;
+			cfg.numGames = 2;
+			cfg.checkpointFolder = tempDir;
+			cfg.checkpointsToKeep = 3;
+			cfg.tsPerSave = 1;
+			cfg.tsPerVersion = 1;
+			cfg.maxOldVersions = 4;
+			cfg.maxIterations = maxIters;
+			cfg.randomSeed = 123;
+			cfg.standardizeReturns = true;
+			cfg.addRewardsToMetrics = false;
+			cfg.sendMetrics = false;
+			cfg.savePolicyVersions = true;
+			cfg.skillTracker.enabled = true;
+			cfg.skillTracker.externalEvaluator = [](const GGL::ExternalSkillEvalRequest&) {
+				return GGL::ExternalSkillEvalResult{};
+			};
+			cfg.ppo.tsPerItr = 64;
+			cfg.ppo.batchSize = 64;
+			cfg.ppo.miniBatchSize = 64;
+			cfg.ppo.epochs = 1;
+			cfg.ppo.policyTemperature = 1.05f;
+			cfg.ppo.policyLR = 1.5e-4f;
+			cfg.ppo.criticLR = 2.0e-4f;
+			cfg.ppo.sharedHead = {};
+			cfg.ppo.policy.layerSizes = { 2048, 2048, 1024 };
+			cfg.ppo.critic.layerSizes = { 2048, 2048, 1024 };
+			cfg.ppo.policy.addLayerNorm = true;
+			cfg.ppo.critic.addLayerNorm = true;
+			cfg.ppo.policy.activationType = GGL::ModelActivationType::RELU;
+			cfg.ppo.critic.activationType = GGL::ModelActivationType::RELU;
+			cfg.ppo.policy.optimType = GGL::ModelOptimType::ADAM;
+			cfg.ppo.critic.optimType = GGL::ModelOptimType::ADAM;
+			return cfg;
+		};
+
+		uint64_t savedSteps = 0;
+		{
+			GGL::Learner learner(envCreateFunc, makeConfig(1));
+			TEST_CHECK(learner.obsSize == 127);
+			TEST_CHECK(learner.numActions == 108);
+			TEST_CHECK(learner.GetModelParameterCount() == 13'245'549ULL);
+			TEST_CHECK(!at::autocast::is_autocast_enabled(at::kCUDA));
+			TEST_CHECK(!at::globalContext().allowTF32CuBLAS());
+			TEST_CHECK(!at::globalContext().allowTF32CuDNN());
+
+			learner.SetPolicyTemperature(1.15f);
+			TEST_CHECK(std::abs(learner.config.ppo.policyTemperature - 1.15f) < 1e-6f);
+			learner.SetLearningRates(1.2e-4f, 1.5e-4f);
+			TEST_CHECK(std::abs(learner.config.ppo.policyLR - 1.2e-4f) < 1e-7f);
+
+			learner.Start();
+			savedSteps = learner.totalTimesteps;
+			TEST_CHECK(savedSteps >= 64);
+			const auto ckptDir = tempDir / std::to_string(savedSteps);
+			TEST_CHECK(std::filesystem::exists(ckptDir / "RUNNING_STATS.json"));
+			TEST_CHECK(std::filesystem::exists(ckptDir / "POLICY.lt"));
+			TEST_CHECK(std::filesystem::exists(ckptDir / "CRITIC.lt"));
+			TEST_CHECK(std::filesystem::exists(ckptDir / "POLICY_OPTIM.lt"));
+			TEST_CHECK(std::filesystem::exists(ckptDir / "CRITIC_OPTIM.lt"));
+			TEST_CHECK(std::filesystem::exists(tempDir / "policy_versions" / std::to_string(savedSteps) / "POLICY.lt"));
+		}
+
+		{
+			// Reload checkpoint & resume training for 1 more iteration
+			GGL::Learner resumed(envCreateFunc, makeConfig(1));
+			TEST_CHECK(resumed.totalTimesteps == savedSteps);
+			TEST_CHECK(resumed.totalIterations == 1);
+			resumed.Start();
+			TEST_CHECK(resumed.totalTimesteps > savedSteps);
+			TEST_CHECK(resumed.totalIterations == 2);
+		}
+
+		return 0;
+	}
+
+	int TestSignalStopAndSequentialLearners() {
+		if (RocketSim::GetStage() != RocketSimStage::INITIALIZED)
+			RocketSim::Init("collision_meshes", true);
+
+		TempDirGuard tempGuard(std::filesystem::temp_directory_path() / "carnage_ggl_cpu_signal_test");
+		const auto& tempDir = tempGuard.path;
+
+		auto envCreateFunc = [](int) -> RLGC::EnvCreateResult {
+			RLGC::EnvCreateResult res = {};
+			res.arena = Arena::Create(GameMode::SOCCAR);
+			res.arena->AddCar(Team::BLUE);
+			res.arena->AddCar(Team::ORANGE);
+			res.actionParser = new RLGC::CarnageAction();
+			res.obsBuilder = new RLGC::DefaultObsPadded(2);
+			res.stateSetter = new RLGC::KickoffState();
+			res.terminalConditions = { new RLGC::NoTouchCondition(10), new RLGC::GoalScoreCondition() };
+			res.rewards = { { new RLGC::TouchBallReward(), 1.0f } };
+			return res;
+		};
+
+		std::atomic<int> evalCalls{ 0 };
+		auto makeConfig = [&tempDir, &evalCalls](int64_t maxIters) {
+			GGL::LearnerConfig cfg = {};
+			cfg.deviceType = GGL::LearnerDeviceType::CPU;
+			cfg.renderMode = false;
+			cfg.tickSkip = 8;
+			cfg.actionDelay = 7;
+			cfg.numGames = 2;
+			cfg.checkpointFolder = tempDir;
+			cfg.checkpointsToKeep = 3;
+			cfg.tsPerSave = 1;
+			cfg.tsPerVersion = 1;
+			cfg.maxOldVersions = 4;
+			cfg.maxIterations = maxIters;
+			cfg.randomSeed = 321;
+			cfg.standardizeReturns = true;
+			cfg.addRewardsToMetrics = false;
+			cfg.sendMetrics = false;
+			cfg.savePolicyVersions = true;
+			cfg.skillTracker.enabled = true;
+			cfg.skillTracker.updateOnNewVersion = true;
+			cfg.skillTracker.externalEvaluator = [&evalCalls](const GGL::ExternalSkillEvalRequest&) {
+				evalCalls.fetch_add(1, std::memory_order_relaxed);
+				return GGL::ExternalSkillEvalResult{};
+			};
+			cfg.ppo.tsPerItr = 64;
+			cfg.ppo.batchSize = 64;
+			cfg.ppo.miniBatchSize = 64;
+			cfg.ppo.epochs = 1;
+			cfg.ppo.policyTemperature = 1.05f;
+			cfg.ppo.policyLR = 1.5e-4f;
+			cfg.ppo.criticLR = 2.0e-4f;
+			cfg.ppo.sharedHead = {};
+			cfg.ppo.policy.layerSizes = { 128, 128 };
+			cfg.ppo.critic.layerSizes = { 128, 128 };
+			cfg.ppo.policy.addLayerNorm = true;
+			cfg.ppo.critic.addLayerNorm = true;
+			cfg.ppo.policy.activationType = GGL::ModelActivationType::RELU;
+			cfg.ppo.critic.activationType = GGL::ModelActivationType::RELU;
+			cfg.ppo.policy.optimType = GGL::ModelOptimType::ADAM;
+			cfg.ppo.critic.optimType = GGL::ModelOptimType::ADAM;
+			return cfg;
+		};
+
+		std::atomic<bool> signalRaised{ false };
+		uint64_t savedSteps = 0;
+		{
+			GGL::StepCallbackFn sigStepCb = [&signalRaised](GGL::Learner*, const std::vector<RLGC::GameState>&, GGL::Report&) {
+				if (!signalRaised.exchange(true, std::memory_order_acq_rel))
+					std::raise(SIGTERM);
+			};
+			GGL::Learner learner1(envCreateFunc, makeConfig(0), sigStepCb);
+			learner1.Start();
+
+			TEST_CHECK(signalRaised.load(std::memory_order_acquire));
+			TEST_CHECK(learner1.totalIterations == 1);
+			savedSteps = learner1.totalTimesteps;
+			TEST_CHECK(savedSteps >= 64);
+			TEST_CHECK(evalCalls.load(std::memory_order_relaxed) == 0);
+
+			const auto ckptDir = tempDir / std::to_string(savedSteps);
+			TEST_CHECK(std::filesystem::exists(ckptDir / "RUNNING_STATS.json"));
+			TEST_CHECK(std::filesystem::exists(ckptDir / "POLICY.lt"));
+		}
+
+		{
+			// Sequential Learner in the same process must reset g_signalStopRequested and run full maxIterations=2
+			GGL::Learner learner2(envCreateFunc, makeConfig(2));
+			TEST_CHECK(learner2.totalTimesteps == savedSteps);
+			TEST_CHECK(learner2.totalIterations == 1);
+			learner2.Start();
+			TEST_CHECK(learner2.totalIterations == 3);
+			TEST_CHECK(learner2.totalTimesteps > savedSteps);
+			TEST_CHECK(evalCalls.load(std::memory_order_relaxed) == 2);
+		}
+
+		return 0;
+	}
+}
+
+int main() {
+	if (TestObsAndActionParity() != 0)
+		return 1;
+	if (TestCPUKernelsZeroMaskUniformity() != 0)
+		return 1;
+	if (TestLearnerLifecycleAndCheckpointRoundTrip() != 0)
+		return 1;
+	if (TestSignalStopAndSequentialLearners() != 0)
+		return 1;
+	std::cout << "CarnageGigaLearnCpuTests: ALL PASSED\n";
+	return 0;
+}

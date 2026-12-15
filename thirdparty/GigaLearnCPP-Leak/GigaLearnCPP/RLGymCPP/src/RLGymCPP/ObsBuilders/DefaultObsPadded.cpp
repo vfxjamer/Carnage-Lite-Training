@@ -67,20 +67,33 @@ RLGC::FList RLGC::DefaultObsPadded::BuildObs(const Player& player, const GameSta
 	return result;
 }
 
-static inline float* WriteVecPadded(float* dst, const Vec& v) {
-	dst[0] = v.x;
-	dst[1] = v.y;
+static inline float* WriteVecScaled(float* dst, const Vec& v, const Vec& scale, bool inv) {
+	dst[0] = (inv ? -v.x : v.x) * scale.x;
+	dst[1] = (inv ? -v.y : v.y) * scale.y;
+	dst[2] = v.z * scale.z;
+	return dst + 3;
+}
+
+static inline float* WriteVecScaledScalar(float* dst, const Vec& v, float scale, bool inv) {
+	dst[0] = (inv ? -v.x : v.x) * scale;
+	dst[1] = (inv ? -v.y : v.y) * scale;
+	dst[2] = v.z * scale;
+	return dst + 3;
+}
+
+static inline float* WriteUnitVec(float* dst, const Vec& v, bool inv) {
+	dst[0] = inv ? -v.x : v.x;
+	dst[1] = inv ? -v.y : v.y;
 	dst[2] = v.z;
 	return dst + 3;
 }
 
 static inline void WritePlayerPadded(float* dst, const RLGC::Player& player, bool inv, const Vec& posCoef, float velCoef, float angVelCoef) {
-	auto phys = RLGC::InvertPhys(player, inv);
-	dst = WriteVecPadded(dst, phys.pos * posCoef);
-	dst = WriteVecPadded(dst, phys.rotMat.forward);
-	dst = WriteVecPadded(dst, phys.rotMat.up);
-	dst = WriteVecPadded(dst, phys.vel * velCoef);
-	dst = WriteVecPadded(dst, phys.angVel * angVelCoef);
+	dst = WriteVecScaled(dst, player.pos, posCoef, inv);
+	dst = WriteUnitVec(dst, player.rotMat.forward, inv);
+	dst = WriteUnitVec(dst, player.rotMat.up, inv);
+	dst = WriteVecScaledScalar(dst, player.vel, velCoef, inv);
+	dst = WriteVecScaledScalar(dst, player.angVel, angVelCoef, inv);
 	dst[0] = player.boost / 100;
 	dst[1] = (float)player.isOnGround;
 	dst[2] = (float)player.HasFlipOrJump();
@@ -96,13 +109,12 @@ void RLGC::DefaultObsPadded::BuildObsInto(const Player& player, const GameState&
 	RG_ASSERT(obsSize == expectedSize);
 
 	bool inv = player.team == Team::ORANGE;
-	auto ball = InvertPhys(state.ball, inv);
 	auto& pads = state.GetBoostPads(inv);
 
 	float* dst = outObs;
-	dst = WriteVecPadded(dst, ball.pos * posCoef);
-	dst = WriteVecPadded(dst, ball.vel * velCoef);
-	dst = WriteVecPadded(dst, ball.angVel * angVelCoef);
+	dst = WriteVecScaled(dst, state.ball.pos, posCoef, inv);
+	dst = WriteVecScaledScalar(dst, state.ball.vel, velCoef, inv);
+	dst = WriteVecScaledScalar(dst, state.ball.angVel, angVelCoef, inv);
 
 	for (int i = 0; i < player.prevAction.ELEM_AMOUNT; i++)
 		*dst++ = player.prevAction[i];
@@ -117,17 +129,39 @@ void RLGC::DefaultObsPadded::BuildObsInto(const Player& player, const GameState&
 	float* oppBase = dst + (size_t)(maxPlayers - 1) * DEF_PLAYER_FLOATS;
 	std::memset(dst, 0, (size_t)numSlotsTotal * DEF_PLAYER_FLOATS * sizeof(float));
 
-	static thread_local std::vector<int> tlTmOrder, tlOppOrder;
-	tlTmOrder.resize(maxPlayers - 1);
-	for (int i = 0; i < maxPlayers - 1; i++)
-		tlTmOrder[i] = i;
-	tlOppOrder.resize(maxPlayers);
-	for (int i = 0; i < maxPlayers; i++)
-		tlOppOrder[i] = i;
+	int tmOrder[16];
+	int oppOrder[16];
+	const int numTmSlots = maxPlayers - 1;
+	const int numOppSlots = maxPlayers;
+	if (numTmSlots > 16 || numOppSlots > 16)
+		RG_ERR_CLOSE("DefaultObsPadded: maxPlayers exceeds stack shuffle capacity");
 
-	auto& rng = ::Math::GetRandEngine();
-	std::shuffle(tlTmOrder.begin(), tlTmOrder.end(), rng);
-	std::shuffle(tlOppOrder.begin(), tlOppOrder.end(), rng);
+	for (int i = 0; i < numTmSlots; i++)
+		tmOrder[i] = i;
+	for (int i = 0; i < numOppSlots; i++)
+		oppOrder[i] = i;
+
+	if (numTmSlots == 2) {
+		auto& rng = ::Math::GetRandEngine();
+		if (rng() & 1ULL) {
+			tmOrder[0] = 1;
+			tmOrder[1] = 0;
+		}
+	} else if (numTmSlots > 2) {
+		auto& rng = ::Math::GetRandEngine();
+		std::shuffle(tmOrder, tmOrder + numTmSlots, rng);
+	}
+
+	if (numOppSlots == 2) {
+		auto& rng = ::Math::GetRandEngine();
+		if (rng() & 1ULL) {
+			oppOrder[0] = 1;
+			oppOrder[1] = 0;
+		}
+	} else if (numOppSlots > 2) {
+		auto& rng = ::Math::GetRandEngine();
+		std::shuffle(oppOrder, oppOrder + numOppSlots, rng);
+	}
 
 	int tmCount = 0, oppCount = 0;
 	for (const auto& otherPlayer : state.players) {
@@ -137,11 +171,11 @@ void RLGC::DefaultObsPadded::BuildObsInto(const Player& player, const GameState&
 		if (otherPlayer.team == player.team) {
 			if (tmCount >= maxPlayers - 1)
 				RG_ERR_CLOSE("DefaultObsPadded: Too many teammates for Obs, maximum is " << (maxPlayers - 1));
-			WritePlayerPadded(tmBase + (size_t)tlTmOrder[tmCount++] * DEF_PLAYER_FLOATS, otherPlayer, inv, posCoef, velCoef, angVelCoef);
+			WritePlayerPadded(tmBase + (size_t)tmOrder[tmCount++] * DEF_PLAYER_FLOATS, otherPlayer, inv, posCoef, velCoef, angVelCoef);
 		} else {
 			if (oppCount >= maxPlayers)
 				RG_ERR_CLOSE("DefaultObsPadded: Too many opponents for Obs, maximum is " << maxPlayers);
-			WritePlayerPadded(oppBase + (size_t)tlOppOrder[oppCount++] * DEF_PLAYER_FLOATS, otherPlayer, inv, posCoef, velCoef, angVelCoef);
+			WritePlayerPadded(oppBase + (size_t)oppOrder[oppCount++] * DEF_PLAYER_FLOATS, otherPlayer, inv, posCoef, velCoef, angVelCoef);
 		}
 	}
 }

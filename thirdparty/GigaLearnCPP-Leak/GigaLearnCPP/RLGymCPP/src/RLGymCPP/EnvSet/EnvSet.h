@@ -80,6 +80,8 @@ namespace RLGC {
 		const int32_t* actionPtr = nullptr;  // [groupPlayers]
 	};
 
+	typedef std::function<void(int arenaIdx, uint8_t finalTerm, const GameState& state)> PostStepArenaHookFn;
+
 	struct RocketGPUEnvBackend;
 
 	struct EnvSet {
@@ -110,6 +112,7 @@ namespace RLGC {
 
 		EnvState state = {};
 		RocketGPUEnvBackend* rgpuBackend = nullptr;
+		PostStepArenaHookFn postStepArenaHook = nullptr;
 
 		std::vector<std::vector<Action>> _arenaActionScratch;
 		std::vector<FList> _arenaRewardScratch;

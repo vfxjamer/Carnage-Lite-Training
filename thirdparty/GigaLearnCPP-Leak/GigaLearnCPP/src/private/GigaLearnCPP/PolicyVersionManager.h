@@ -62,6 +62,7 @@ namespace GGL {
 		std::filesystem::path saveFolder;
 		int maxVersions;
 		uint64_t tsPerVersion;
+		bool keepModelsOnDevice = true;
 
 		//////////////////
 
@@ -87,7 +88,7 @@ namespace GGL {
 		PolicyVersionManager(
 			std::filesystem::path saveFolder, int maxVersions, uint64_t tsPerVersion,
 			const SkillTrackerConfig& skillTrackerConfig, const RLGC::EnvSetConfig& envSetConfig,
-			RenderSender* renderSender = NULL);
+			RenderSender* renderSender = NULL, bool keepModelsOnDevice = true);
 
 		// NOTE: Passed models should not be already cloned
 		PolicyVersion& AddVersion(ModelSet modelsToClone, uint64_t timesteps);
@@ -103,8 +104,6 @@ namespace GGL {
 		void OnIteration(struct PPOLearner* ppo, Report& report, int64_t totalTimesteps, int64_t prevTotalTimesteps, const struct BatchedWelfordStat* obsStat = NULL, double maxObsMeanRange = 3.0, double minObsSTD = 1e-3);
 
 		~PolicyVersionManager();
-
-		void OnIteration(struct PPOLearner* ppo, Report& report, int64_t totalTimesteps, int64_t prevTotalTimesteps);
 
 		void AddRunningStatsToJSON(nlohmann::json& json);
 		void LoadRunningStatsFromJSON(const nlohmann::json& json);

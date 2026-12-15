@@ -7,16 +7,87 @@
 #include "RewardEpisodeMetrics.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace RLGC {
+	namespace detail {
+		template <typename StateT, std::size_t InlineCap = 8>
+		struct InlineCarMap {
+			struct Slot {
+				std::uint32_t carId = 0;
+				bool occupied = false;
+				StateT value{};
+			};
+			std::array<Slot, InlineCap> slots{};
+			std::vector<Slot> overflow;
+
+			void clear() {
+				for (auto& s : slots) {
+					if (s.occupied) {
+						s.occupied = false;
+						s.value = StateT{};
+					}
+				}
+				overflow.clear();
+			}
+
+			StateT& get_or_create(const Player& player) {
+				const int idx = player.index;
+				if (idx >= 0 && static_cast<std::size_t>(idx) < InlineCap) {
+					auto& s = slots[idx];
+					if (s.occupied && s.carId == player.carId)
+						return s.value;
+					if (!s.occupied) {
+						s.occupied = true;
+						s.carId = player.carId;
+						s.value = StateT{};
+						return s.value;
+					}
+				}
+				int firstFree = -1;
+				for (std::size_t i = 0; i < InlineCap; i++) {
+					if (slots[i].occupied) {
+						if (slots[i].carId == player.carId)
+							return slots[i].value;
+					} else if (firstFree < 0) {
+						firstFree = static_cast<int>(i);
+					}
+				}
+				if (firstFree >= 0) {
+					auto& s = slots[firstFree];
+					s.occupied = true;
+					s.carId = player.carId;
+					s.value = StateT{};
+					return s.value;
+				}
+				for (auto& s : overflow) {
+					if (s.carId == player.carId)
+						return s.value;
+				}
+				overflow.push_back(Slot{ player.carId, true, StateT{} });
+				return overflow.back().value;
+			}
+
+			StateT* find(std::uint32_t carId) {
+				for (std::size_t i = 0; i < InlineCap; i++) {
+					if (slots[i].occupied && slots[i].carId == carId)
+						return &slots[i].value;
+				}
+				for (auto& s : overflow) {
+					if (s.carId == carId)
+						return &s.value;
+				}
+				return nullptr;
+			}
+		};
+	}
+
 	class SpeedTowardBallReward : public Reward {
 	public:
 		float GetReward(const Player& player, const GameState& state, bool) override {
@@ -26,7 +97,11 @@ namespace RLGC {
 	};
 
 	class TouchBallTickDecayReward : public Reward {
-		std::unordered_map<std::uint32_t, std::uint64_t> previousTouchTicks;
+		struct TouchState {
+			std::uint64_t tick = 0;
+			bool valid = false;
+		};
+		detail::InlineCarMap<TouchState> previousTouchTicks;
 
 	public:
 		void Reset(const GameState&) override {
@@ -38,14 +113,15 @@ namespace RLGC {
 				return 0.f;
 
 			const std::uint64_t touchTick = player.ballHitInfo.tickCountWhenHit;
-			const auto previousTouch = previousTouchTicks.find(player.carId);
-			if (previousTouch == previousTouchTicks.end()) {
-				previousTouchTicks.emplace(player.carId, touchTick);
+			auto& previousTouch = previousTouchTicks.get_or_create(player);
+			if (!previousTouch.valid) {
+				previousTouch.tick = touchTick;
+				previousTouch.valid = true;
 				return 1.f;
 			}
 
-			const auto ticksSincePreviousTouch = touchTick - previousTouch->second;
-			previousTouch->second = touchTick;
+			const auto ticksSincePreviousTouch = touchTick - previousTouch.tick;
+			previousTouch.tick = touchTick;
 			return RS_CLAMP(static_cast<float>(ticksSincePreviousTouch) / 120.f, 0.f, 1.f);
 		}
 	};
@@ -61,6 +137,41 @@ namespace RLGC {
 			float speed = 0.f;
 		};
 
+		struct CarSpeedState {
+			std::vector<SpeedSample> samples;
+			std::size_t head = 0;
+			bool hasPrevSupersonic = false;
+			bool wasSupersonic = false;
+
+			void ClearSamples() {
+				samples.clear();
+				head = 0;
+			}
+
+			void ClearAll() {
+				ClearSamples();
+				hasPrevSupersonic = false;
+				wasSupersonic = false;
+			}
+
+			void PruneExpired(std::uint64_t tick, std::uint64_t maxWindowTicks) {
+				while (head < samples.size() && tick - samples[head].tick > maxWindowTicks)
+					head++;
+				if (head >= samples.size()) {
+					head = 0;
+					samples.clear();
+				}
+			}
+
+			void Append(SpeedSample s) {
+				if (head >= 32 && head * 2 >= samples.size()) {
+					samples.erase(samples.begin(), samples.begin() + static_cast<std::ptrdiff_t>(head));
+					head = 0;
+				}
+				samples.push_back(s);
+			}
+		};
+
 		static constexpr float kTicksPerSecond = 120.f;
 
 		float peakTimeSeconds = 0.5f;
@@ -68,8 +179,50 @@ namespace RLGC {
 		float minTimeFactor = 0.2f;
 		std::uint64_t maxWindowTicks = 156ULL;
 
-		std::unordered_map<std::uint32_t, std::deque<SpeedSample>> speedHistory;
-		std::unordered_map<std::uint32_t, bool> wasSupersonic;
+		std::array<CarSpeedState, 8> inlineStates{};
+		std::array<std::uint32_t, 8> inlineCarIds{};
+		std::array<bool, 8> inlineOccupied{};
+		struct OverflowSpeedEntry {
+			std::uint32_t carId = 0;
+			CarSpeedState state;
+		};
+		std::vector<OverflowSpeedEntry> overflowStates;
+
+		CarSpeedState& GetCarState(const Player& player) {
+			const int idx = player.index;
+			if (idx >= 0 && idx < 8) {
+				if (inlineOccupied[idx] && inlineCarIds[idx] == player.carId)
+					return inlineStates[idx];
+				if (!inlineOccupied[idx]) {
+					inlineOccupied[idx] = true;
+					inlineCarIds[idx] = player.carId;
+					inlineStates[idx].ClearAll();
+					return inlineStates[idx];
+				}
+			}
+			int firstFree = -1;
+			for (int i = 0; i < 8; i++) {
+				if (inlineOccupied[i]) {
+					if (inlineCarIds[i] == player.carId)
+						return inlineStates[i];
+				} else if (firstFree < 0) {
+					firstFree = i;
+				}
+			}
+			if (firstFree >= 0) {
+				inlineOccupied[firstFree] = true;
+				inlineCarIds[firstFree] = player.carId;
+				inlineStates[firstFree].ClearAll();
+				return inlineStates[firstFree];
+			}
+			for (auto& ov : overflowStates) {
+				if (ov.carId == player.carId)
+					return ov.state;
+			}
+			overflowStates.emplace_back();
+			overflowStates.back().carId = player.carId;
+			return overflowStates.back().state;
+		}
 
 	public:
 		explicit SupersonicBurstTickDecayReward(
@@ -82,38 +235,42 @@ namespace RLGC {
 			maxWindowTicks(static_cast<std::uint64_t>(std::lround(maxWindowSeconds * kTicksPerSecond))) {}
 
 		void Reset(const GameState&) override {
-			speedHistory.clear();
-			wasSupersonic.clear();
+			for (int i = 0; i < 8; i++) {
+				if (inlineOccupied[i]) {
+					inlineOccupied[i] = false;
+					inlineStates[i].ClearAll();
+				}
+			}
+			overflowStates.clear();
 		}
 
 		float GetReward(const Player& player, const GameState& state, bool) override {
 			const std::uint64_t tick = state.lastTickCount;
 			const float curSpeed = player.vel.Length();
-			auto& history = speedHistory[player.carId];
+			auto& carState = GetCarState(player);
 
-			if (!history.empty() && tick < history.back().tick) {
-				history.clear();
-				wasSupersonic.erase(player.carId);
-			}
+			if (carState.head < carState.samples.size() && tick < carState.samples.back().tick)
+				carState.ClearAll();
 
 			const bool nowSupersonic =
 				player.isSupersonic || curSpeed >= CommonValues::SUPERSONIC_THRESHOLD;
 			bool prevSupersonic = false;
-			if (const auto prevIt = wasSupersonic.find(player.carId); prevIt != wasSupersonic.end()) {
-				prevSupersonic = prevIt->second;
+			if (carState.hasPrevSupersonic) {
+				prevSupersonic = carState.wasSupersonic;
 			} else if (player.prev) {
 				prevSupersonic = player.prev->isSupersonic
 					|| player.prev->vel.Length() >= CommonValues::SUPERSONIC_THRESHOLD;
 			}
-			wasSupersonic[player.carId] = nowSupersonic;
+			carState.hasPrevSupersonic = true;
+			carState.wasSupersonic = nowSupersonic;
 
-			while (!history.empty() && tick - history.front().tick > maxWindowTicks)
-				history.pop_front();
+			carState.PruneExpired(tick, maxWindowTicks);
 
 			float reward = 0.f;
 			if (nowSupersonic && !prevSupersonic) {
 				const float decaySpan = RS_MAX(maxWindowSeconds - peakTimeSeconds, 1e-4f);
-				for (const auto& sample : history) {
+				for (std::size_t i = carState.head; i < carState.samples.size(); i++) {
+					const auto& sample = carState.samples[i];
 					const float elapsedSec = static_cast<float>(tick - sample.tick) / kTicksPerSecond;
 					const float gain = RS_CLAMP(
 						(CommonValues::SUPERSONIC_THRESHOLD - sample.speed) / CommonValues::SUPERSONIC_THRESHOLD,
@@ -134,7 +291,7 @@ namespace RLGC {
 				}
 			}
 
-			history.push_back({ tick, curSpeed });
+			carState.Append({ tick, curSpeed });
 			return reward;
 		}
 	};
@@ -284,7 +441,7 @@ namespace RLGC {
 		static constexpr float kWallMinZ = 25.f;
 		static constexpr float kWallOrCurveNormalZMin = -0.65f;
 
-		std::unordered_map<std::uint32_t, ComboState> combos;
+		detail::InlineCarMap<ComboState> combos;
 
 		virtual bool AcceptsDash(const Player& player) const = 0;
 
@@ -328,7 +485,7 @@ namespace RLGC {
 		}
 
 		float GetReward(const Player& player, const GameState& state, bool) override {
-			auto& combo = combos[player.carId];
+			auto& combo = combos.get_or_create(player);
 
 			if (!player.prev) {
 				RecordPreDashSample(combo, player);
@@ -445,7 +602,7 @@ namespace RLGC {
 		static constexpr float kFullAirTime = 1.0f;
 		static constexpr float kFullBallHeight = 1000.f;
 		static constexpr float kMinBaseReward = 0.2f;
-		std::unordered_map<std::uint32_t, bool> hadFirstAirTouch;
+		detail::InlineCarMap<bool> hadFirstAirTouch;
 
 	public:
 		void Reset(const GameState&) override {
@@ -462,7 +619,7 @@ namespace RLGC {
 			if (baseReward < kMinBaseReward)
 				return 0.f;
 
-			auto& touchedThisEpisode = hadFirstAirTouch[player.carId];
+			auto& touchedThisEpisode = hadFirstAirTouch.get_or_create(player);
 			const float scale = touchedThisEpisode ? kSubsequentTouchScale : 1.f;
 			touchedThisEpisode = true;
 			return baseReward * scale;
@@ -486,7 +643,7 @@ namespace RLGC {
 			std::uint64_t lastTick = 0;
 		};
 
-		std::unordered_map<std::uint32_t, StreakState> streaks;
+		detail::InlineCarMap<StreakState> streaks;
 
 		static float DistToClosestWall(float x, float y) {
 			const float absX = std::fabs(x);
@@ -515,7 +672,7 @@ namespace RLGC {
 		}
 
 		float GetReward(const Player& player, const GameState& state, bool) override {
-			auto& entry = streaks[player.carId];
+			auto& entry = streaks.get_or_create(player);
 			if (state.lastTickCount < entry.lastTick)
 				entry = {};
 			entry.lastTick = state.lastTickCount;
@@ -749,7 +906,7 @@ namespace RLGC {
 		};
 
 		float minWallZ;
-		std::unordered_map<std::uint32_t, WallTrack> tracks;
+		detail::InlineCarMap<WallTrack> tracks;
 
 	public:
 		explicit WallAirDribbleSetupReward(float minWallZ = CommonValues::GOAL_HEIGHT)
@@ -760,7 +917,7 @@ namespace RLGC {
 		}
 
 		float GetReward(const Player& player, const GameState& state, bool) override {
-			auto& track = tracks[player.carId];
+			auto& track = tracks.get_or_create(player);
 
 			if (state.lastTickCount < track.lastWallTick
 				|| (track.hasRewarded && state.lastTickCount < track.lastRewardTick)) {
@@ -843,7 +1000,7 @@ namespace RLGC {
 
 		float minBallFloorZ;
 		bool allowAirPopTrigger;
-		std::unordered_map<std::uint32_t, ChaseState> chases;
+		detail::InlineCarMap<ChaseState> chases;
 
 		static void ArmChase(
 			ChaseState& entry,
@@ -872,7 +1029,7 @@ namespace RLGC {
 		}
 
 		float GetReward(const Player& player, const GameState& state, bool) override {
-			auto& entry = chases[player.carId];
+			auto& entry = chases.get_or_create(player);
 
 			if (state.lastTickCount < entry.lastTick || state.lastTickCount < entry.lastWallTick)
 				entry = {};
@@ -1146,7 +1303,7 @@ namespace RLGC {
 		float maxFlipStartDist;
 		std::uint64_t strikeWindowTicks;
 		float flipUseBonus;
-		std::unordered_map<std::uint32_t, StrikeState> states;
+		detail::InlineCarMap<StrikeState> states;
 
 	public:
 		explicit FlipResetStrikeReward(
@@ -1163,7 +1320,7 @@ namespace RLGC {
 		}
 
 		float GetReward(const Player& player, const GameState& state, bool) override {
-			auto& entry = states[player.carId];
+			auto& entry = states.get_or_create(player);
 
 			if (state.lastTickCount < entry.lastTick)
 				entry = {};
@@ -1243,7 +1400,7 @@ namespace RLGC {
 
 		float concedeScale;
 		bool armOpenAerials;
-		std::unordered_map<std::uint32_t, CarryTrack> tracks;
+		detail::InlineCarMap<CarryTrack> tracks;
 
 	public:
 		explicit AirDribbleGoalReward(float concedeScale = -0.8f, bool armOpenAerials = false)
@@ -1254,7 +1411,7 @@ namespace RLGC {
 		}
 
 		float GetReward(const Player& player, const GameState& state, bool) override {
-			auto& entry = tracks[player.carId];
+			auto& entry = tracks.get_or_create(player);
 
 			if (state.lastTickCount < entry.lastTick)
 				entry = {};
@@ -1368,8 +1525,8 @@ namespace RLGC {
 				for (const auto& candidate : state.players) {
 					if (candidate.team == concededTeam)
 						continue;
-					const auto it = tracks.find(candidate.carId);
-					if (it != tracks.end() && it->second.armedUntilTick >= state.lastTickCount) {
+					const auto* track = tracks.find(candidate.carId);
+					if (track && track->armedUntilTick >= state.lastTickCount) {
 						scoringTeamHadCarry = true;
 						break;
 					}
@@ -1405,7 +1562,7 @@ namespace RLGC {
 			std::uint64_t lastTick = 0;
 		};
 
-		std::unordered_map<std::uint32_t, IdleState> idleStates;
+		detail::InlineCarMap<IdleState> idleStates;
 
 		static bool IsReversing(const Player& player) {
 			const bool reverseThrottle = player.lastControls.throttle < kReverseThrottleThreshold
@@ -1420,7 +1577,7 @@ namespace RLGC {
 		}
 
 		float GetReward(const Player& player, const GameState& state, bool) override {
-			auto& entry = idleStates[player.carId];
+			auto& entry = idleStates.get_or_create(player);
 
 			if (!player.prev
 				|| player.isDemoed

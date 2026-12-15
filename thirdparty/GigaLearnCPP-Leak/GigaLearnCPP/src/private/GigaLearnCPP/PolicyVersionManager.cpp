@@ -55,8 +55,8 @@ namespace {
 
 GGL::PolicyVersionManager::PolicyVersionManager(
 	std::filesystem::path saveFolder, int maxVersions, uint64_t tsPerVersion, 
-	const SkillTrackerConfig& skillTrackerConfig, const RLGC::EnvSetConfig& envSetConfig, RenderSender* renderSender) : 
-	saveFolder(saveFolder), maxVersions(maxVersions), tsPerVersion(tsPerVersion), 
+	const SkillTrackerConfig& skillTrackerConfig, const RLGC::EnvSetConfig& envSetConfig, RenderSender* renderSender, bool keepModelsOnDevice) : 
+	saveFolder(saveFolder), maxVersions(maxVersions), tsPerVersion(tsPerVersion), keepModelsOnDevice(keepModelsOnDevice),
 	renderSender(renderSender) {
 
 	skill.config = skillTrackerConfig;
@@ -105,7 +105,7 @@ GGL::PolicyVersionManager::~PolicyVersionManager() {
 GGL::PolicyVersion& GGL::PolicyVersionManager::AddVersion(ModelSet modelsToClone, uint64_t timesteps) {
 	RG_NO_GRAD;
 
-	auto models = modelsToClone.CloneAll();
+	auto models = keepModelsOnDevice ? modelsToClone.CloneAll() : modelsToClone.CloneAll(torch::kCPU);
 
 	auto newVersion = PolicyVersion{
 		timesteps,
@@ -196,8 +196,10 @@ void GGL::PolicyVersionManager::LoadVersions(ModelSet modelsTemplate, uint64_t c
 				"If you deleted some checkpoints, make sure to delete that far back in the saved policy versions as well");
 		}
 		auto path = saveFolder / std::to_string(savedTimesteps);
-		PolicyVersion& version = AddVersion(modelsTemplate, savedTimesteps);
-		version.models.Load(path, false, false);
+		auto models = keepModelsOnDevice ? modelsTemplate.EmptyCloneAll() : modelsTemplate.EmptyCloneAll(torch::kCPU);
+		models.Load(path, false, false);
+		versions.push_back(PolicyVersion{ static_cast<uint64_t>(savedTimesteps), models, skill.curRatings });
+		PolicyVersion& version = versions.back();
 
 		{ // Load JSON
 			// TODO: Repetitive
@@ -212,6 +214,12 @@ void GGL::PolicyVersionManager::LoadVersions(ModelSet modelsTemplate, uint64_t c
 	}
 
 	SortVersions();
+	const size_t maxCap = (size_t)RS_MAX(1, maxVersions);
+	while (versions.size() > maxCap) {
+		auto& toRemove = versions[0];
+		toRemove.models.Free();
+		versions.erase(versions.begin());
+	}
 
 	RG_LOG(" > Loaded " << versions.size() << " versions(s)");
 }
@@ -332,6 +340,14 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 
 	SkillRating prevCurRatings = skill.curRatings;
 
+	std::vector<float> meanF32, invStdF32;
+	if (obsStat && obsStat->width > 0) {
+		meanF32.resize(obsStat->width);
+		invStdF32.resize(obsStat->width);
+		obsStat->GetClampedMeanAndInvStd(maxObsMeanRange, minObsSTD, meanF32.data(), invStdF32.data());
+	}
+	std::vector<int> combinedActions(skill.envSet->state.numPlayers, -1);
+
 	float stepTime = skill.envSet->config.tickSkip * RLGC::CommonValues::TICK_TIME;
 	for (float t = 0; 
 		t < skill.config.simTime && totalSimTime < skill.config.maxSimTime && skill.curGoals < skill.envSet->arenas.size();
@@ -341,8 +357,6 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 
 		torch::Tensor tStates = DIMLIST2_TO_TENSOR<float>(skill.envSet->state.obs);
 		if (obsStat && obsStat->width == tStates.size(1)) {
-			std::vector<float> meanF32(obsStat->width), invStdF32(obsStat->width);
-			obsStat->GetClampedMeanAndInvStd(maxObsMeanRange, minObsSTD, meanF32.data(), invStdF32.data());
 			CPUKernels::StandardizeObsAVX2(
 				tStates.data_ptr<float>(), tStates.const_data_ptr<float>(),
 				meanF32.data(), invStdF32.data(), (int)tStates.size(0), obsStat->width
@@ -373,7 +387,6 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 		auto newActions = TENSOR_TO_VEC<int>(tNewActions);
 		auto oldActions = TENSOR_TO_VEC<int>(tOldActions);
 
-		auto combinedActions = std::vector<int>(skill.envSet->state.numPlayers, -1);
 		for (int i = 0; i < newActions.size(); i++)
 			combinedActions[newPlayers[i]] = newActions[i];
 		for (int i = 0; i < oldActions.size(); i++)

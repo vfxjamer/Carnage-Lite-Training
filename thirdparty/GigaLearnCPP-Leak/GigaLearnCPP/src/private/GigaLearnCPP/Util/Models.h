@@ -21,6 +21,7 @@
 
 #include "MagSGD.h"
 
+#include <optional>
 #include <GigaLearnCPP/PPO/PPOLearnerConfig.h>
 #include <GigaLearnCPP/Util/ModelConfig.h>
 
@@ -160,15 +161,16 @@ namespace GGL {
 
 		virtual torch::Tensor CopyParams() const;
 		torch::Tensor CopyParamsDevice() const;
+		void CopyParamsInto(torch::Tensor& dst) const;
 
-		Model* MakeEmptyClone() {
-			return new Model(modelName, config, device);
+		Model* MakeEmptyClone(std::optional<torch::Device> targetDevice = std::nullopt) {
+			return new Model(modelName, config, targetDevice.value_or(device));
 		}
 
-		Model* MakeClone() {
+		Model* MakeClone(std::optional<torch::Device> targetDevice = std::nullopt) {
 			RG_NO_GRAD;
 
-			Model* clone = MakeEmptyClone();
+			Model* clone = MakeEmptyClone(targetDevice);
 			auto fromParams = this->parameters();
 			auto toParams = clone->parameters();
 			for (int i = 0; i < (int)fromParams.size(); i++)
@@ -266,10 +268,17 @@ namespace GGL {
 		ModelIterator begin() { return map.begin(); }
 		ModelIterator end() { return map.end(); }
 
-		ModelSet CloneAll() {
+		ModelSet CloneAll(std::optional<torch::Device> targetDevice = std::nullopt) {
 			ModelSet clone = *this;
 			for (Model*& model : clone)
-				model = model->MakeClone();
+				model = model->MakeClone(targetDevice);
+			return clone;
+		}
+
+		ModelSet EmptyCloneAll(std::optional<torch::Device> targetDevice = std::nullopt) {
+			ModelSet clone = *this;
+			for (Model*& model : clone)
+				model = model->MakeEmptyClone(targetDevice);
 			return clone;
 		}
 

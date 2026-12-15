@@ -1,5 +1,8 @@
 #include "GAE.h"
 #include "../Util/CPUKernels.h"
+#ifdef RG_CUDA_KERNELS
+#include "../Util/GigaLearnKernels.h"
+#endif
 #include <cstring>
 #include <vector>
 #include <cmath>
@@ -230,6 +233,69 @@ void GGL::GAE::ComputeVectorized(
 
 #ifdef RG_CUDA_SUPPORT
 	c10::cuda::CUDAGuard devGuard(values.device());
+#endif
+
+#ifdef RG_CUDA_KERNELS
+	if (values.is_cuda() && rewards.is_contiguous() && terminals.is_contiguous() && values.is_contiguous()
+		&& outAdvantages.is_contiguous() && outTargetValues.is_contiguous() && outReturns.is_contiguous()) {
+		if (T > 1)
+			outTargetValues.slice(0, 0, T - 1).copy_(values.slice(0, 1, T));
+		outTargetValues[T - 1].copy_(lastValues);
+
+		if (truncFlatIndices.defined() && truncFlatIndices.numel() > 0)
+			outTargetValues.view({ -1 }).index_copy_(0, truncFlatIndices, truncValues);
+
+		const int devIdx = values.device().index();
+		auto stream = c10::cuda::getCurrentCUDAStream(devIdx);
+
+		torch::Tensor statsGPU, statsCPU;
+		if (graphState) {
+			if (!graphState->fusedStatsGPU.defined() || graphState->fusedStatsDev != devIdx) {
+				graphState->fusedStatsGPU = torch::empty({ 9 }, values.options().dtype(torch::kFloat64));
+				graphState->fusedStatsCPU = torch::empty({ 9 }, torch::TensorOptions().dtype(torch::kFloat64).pinned_memory(true));
+				graphState->fusedStatsDev = devIdx;
+			}
+			statsGPU = graphState->fusedStatsGPU;
+			statsCPU = graphState->fusedStatsCPU;
+		} else {
+			statsGPU = torch::empty({ 9 }, values.options().dtype(torch::kFloat64));
+			statsCPU = torch::empty({ 9 }, torch::TensorOptions().dtype(torch::kFloat64));
+		}
+
+		CUDAKernels::LaunchFusedGAE(
+			rewards.const_data_ptr<float>(),
+			terminals.const_data_ptr<uint8_t>(),
+			values.const_data_ptr<float>(),
+			outAdvantages.data_ptr<float>(),
+			outTargetValues.data_ptr<float>(),
+			outReturns.data_ptr<float>(),
+			statsGPU.data_ptr<double>(),
+			T, N, gamma, lambda, returnStd, clipRange, normalizeAdvantages,
+			static_cast<uint8_t>(RLGC::TerminalType::NOT_TERMINAL),
+			static_cast<uint8_t>(RLGC::TerminalType::NORMAL),
+			stream.stream()
+		);
+
+		statsCPU.copy_(statsGPU, /*non_blocking=*/true);
+		stream.synchronize();
+
+		const double* st = statsCPU.const_data_ptr<double>();
+		const double invTotal = 1.0 / static_cast<double>(T * N);
+		const bool doClip = (returnStd != 0.0f && clipRange > 0.0f);
+		outRewClipPortion = doClip
+			? static_cast<float>((st[2] - st[3]) / RS_MAX(st[2], 1e-7))
+			: 0.0f;
+		outRawAdvAbsMean = static_cast<float>(st[4] * invTotal);
+
+		if (outSummaryStats) {
+			outSummaryStats->avgStepReward = static_cast<float>(st[0] * invTotal);
+			outSummaryStats->normalTermFrac = static_cast<float>(st[1] * invTotal);
+			outSummaryStats->avgAbsReturn = static_cast<float>(st[5] * invTotal);
+			outSummaryStats->avgAbsTargetVal = static_cast<float>(st[6] * invTotal);
+			outSummaryStats->valid = true;
+		}
+		return;
+	}
 #endif
 
 	torch::Tensor nextValues = torch::empty_like(values);

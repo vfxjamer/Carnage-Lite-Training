@@ -104,7 +104,7 @@ find_package(Threads REQUIRED)
 target_link_libraries(rocketgpu PUBLIC Threads::Threads)
 
 target_compile_options(rocketgpu PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -ffp-contract=off>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU,Clang,AppleClang>>:-Wall -Wextra -ffp-contract=off>
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU,Clang,AppleClang>>:-Wpedantic>
 )
 if (NOT ROCKETGPU_USE_CUDA AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

@@ -95,6 +95,7 @@ namespace GGL {
 
 		void SaveTo(std::filesystem::path folderPath);
 		void LoadFrom(std::filesystem::path folderPath);
+		void SetPolicyTemperature(float temp);
 		void SetLearningRates(float policyLR, float criticLR);
 		ModelSet GetPolicyModels();
 
@@ -110,6 +111,8 @@ namespace GGL {
 			torch::Tensor staticActionsI32;
 			torch::Tensor staticLogProbs;
 			torch::Tensor staticValues;
+			torch::Tensor gpuInvTemp;
+			float appliedInvTemp = 0.0f;
 			// Reusable per-group staging for oldVersion path
 			torch::Tensor oldStagingRew;
 			torch::Tensor oldStagingTerm;
@@ -183,6 +186,31 @@ namespace GGL {
 		void CaptureOptStepGraph(bool trainPolicy, bool trainCritic, bool trainSharedHead);
 		void RunOptStepBody(bool trainPolicy, bool trainCritic, bool trainSharedHead);
 		void RunMinibatchForwardBackwardBody(const ExperienceBuffer& expBuf, bool trainPolicy, bool trainCritic, float batchSizeRatio);
+		void RunPolicyCriticForwardBackwardOnBuffers(
+			ModelSet& wModels,
+			ModelSet* wGuide,
+			const torch::Tensor& obs,
+			const torch::Tensor& acts,
+			const torch::Tensor& masks,
+			const torch::Tensor& oldLp,
+			const torch::Tensor& adv,
+			const torch::Tensor& tgt,
+			const torch::Tensor& invTempTensor,
+			torch::Tensor& mbPolicyStats,
+			torch::Tensor& outAccEntropy,
+			torch::Tensor& outAccPolicyLoss,
+			torch::Tensor& outAccCriticLoss,
+			torch::Tensor& outAccGuidingLoss,
+			torch::Tensor& outAccKL,
+			torch::Tensor& outAccClipFrac,
+			bool trainPolicy,
+			bool trainCritic,
+			float batchSizeRatio
+		);
+		void InitPeerTrainStates(int64_t miniBatchSize, bool trainPolicy, bool trainCritic, bool trainSharedHead);
+		void CapturePeerTrainGraph(size_t peerIdx, int slotIdx, bool trainPolicy, bool trainCritic, float batchSizeRatio);
+		void EnsurePeerParamSyncBuffers(size_t peerIdx, bool trainPolicy, bool trainCritic, bool trainSharedHead);
+		void EnsurePeerGradReduceBuffers(size_t peerIdx, bool trainPolicy, bool trainCritic, bool trainSharedHead);
 
 		std::unique_ptr<c10::cuda::CUDAStream> h2dStream, inferStream, d2hStream, trainStream;
 		c10::cuda::CUDAEvent h2dDoneEvents[2];
@@ -207,7 +235,62 @@ namespace GGL {
 			accCriticLoss,
 			accGuidingLoss,
 			accKL,
-			accClipFrac;
+			accClipFrac,
+			mbPolicyStatsOut,
+			statsAccVec,
+			trainGpuInvTemp_;
+		float appliedTrainInvTemp_ = 0.0f;
+		torch::Tensor policyBeforeBuf_, policyAfterBuf_, criticBeforeBuf_, criticAfterBuf_;
+
+		struct PeerTrainSlot {
+			torch::Tensor obs, acts, masks, oldLp, adv, tgt;
+			torch::Tensor gatherObs, gatherActs, gatherMasks, gatherOldLp, gatherAdv, gatherTgt;
+			std::unique_ptr<at::cuda::CUDAGraph> trainGraph;
+			bool captured = false;
+			bool copyLaunched = false;
+			bool computeLaunched = false;
+			c10::cuda::CUDAEvent gatherDoneEvent;
+			c10::cuda::CUDAEvent copyDoneEvent;
+			c10::cuda::CUDAEvent computeDoneEvent;
+		};
+
+		struct PeerTrainState {
+			torch::Device peerDevice = torch::kCPU;
+			std::unique_ptr<c10::cuda::CUDAStream> primaryGatherStream;
+			std::unique_ptr<c10::cuda::CUDAStream> copyStream;
+			std::unique_ptr<c10::cuda::CUDAStream> trainStream;
+			at::cuda::MempoolId_t trainMempool{ 0, 0 };
+			std::array<PeerTrainSlot, 2> slots;
+
+			torch::Tensor accEntropy, accPolicyLoss, accCriticLoss, accGuidingLoss, accKL, accClipFrac;
+			torch::Tensor mbPolicyStatsOut, statsAccVec, statsReduceTmp, gpuInvTemp;
+			float appliedInvTemp = 0.0f;
+			c10::cuda::CUDAEvent paramPackDoneEvent;
+			c10::cuda::CUDAEvent syncDoneEvent;
+			c10::cuda::CUDAEvent batchTrainDoneEvent;
+			c10::cuda::CUDAEvent gradCopyDoneEvent;
+
+			torch::Tensor paramStagePrimary, paramStagePeer;
+			std::vector<torch::Tensor> paramStagePrimaryViews, paramStagePeerViews;
+			std::vector<torch::Tensor> syncSrcParams, syncDstParams;
+			bool paramSyncBuilt = false;
+			bool paramSyncPolicy = false, paramSyncCritic = false, paramSyncShared = false;
+
+			torch::Tensor gradStagePrimary, gradStagePeer;
+			std::vector<torch::Tensor> gradStagePrimaryViews, gradStagePeerViews;
+			std::vector<torch::Tensor> primaryGradTargets, peerGradSources;
+			bool gradReduceBuilt = false;
+			bool gradReducePolicy = false, gradReduceCritic = false, gradReduceShared = false;
+
+			bool allocated = false;
+			int64_t allocatedMiniBatch = 0;
+			bool capturedTrainPolicy = false;
+			bool capturedTrainCritic = false;
+			bool capturedTrainShared = false;
+		};
+
+		std::vector<PeerTrainState> peerTrainStates;
+		c10::cuda::CUDAEvent shuffleDoneEvent, primaryOptDoneEvent;
 
 		std::unique_ptr<at::cuda::CUDAGraph> trainGraph;
 		std::unique_ptr<at::cuda::CUDAGraph> optStepGraph;
@@ -217,6 +300,7 @@ namespace GGL {
 		bool optStepGraphCaptured = false;
 		bool capturedTrainPolicy = false;
 		bool capturedTrainCritic = false;
+		bool capturedTrainShared = false;
 		bool capturedOptPolicy = false;
 		bool capturedOptCritic = false;
 		bool capturedOptShared = false;

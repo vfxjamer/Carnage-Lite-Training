@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 
 #ifdef RLGC_ROCKETGPU_SUPPORT
 #include "RocketGPUBridge.h"
@@ -350,14 +351,21 @@ void RLGC::EnvSet::ResetArenaInternal(int index, int groupPlayerOffset, const Gr
 
 #ifdef RLGC_ROCKETGPU_SUPPORT
 namespace {
+	inline void CheckEnvCuda(cudaError_t err, const char* what) {
+		if (err != cudaSuccess)
+			RG_ERR_CLOSE("EnvSet CUDA error (" << what << "): " << cudaGetErrorString(err));
+	}
+
 	struct CudaDeviceScope {
 		int prevDevice = 0;
 		bool switched = false;
 
 		explicit CudaDeviceScope(int targetDevice) {
 			if (cudaGetDevice(&prevDevice) == cudaSuccess && prevDevice != targetDevice) {
-				cudaSetDevice(targetDevice);
-				switched = true;
+				if (cudaSetDevice(targetDevice) == cudaSuccess)
+					switched = true;
+				else
+					cudaGetLastError();
 			}
 		}
 
@@ -387,6 +395,105 @@ namespace {
 		return out;
 	}
 
+	template <typename T>
+	struct PinnedHostBuffer {
+		T* ptr = nullptr;
+		size_t count = 0;
+		size_t capacity = 0;
+		bool pinned = false;
+
+		PinnedHostBuffer() = default;
+		~PinnedHostBuffer() { Free(); }
+		PinnedHostBuffer(const PinnedHostBuffer&) = delete;
+		PinnedHostBuffer& operator=(const PinnedHostBuffer&) = delete;
+
+		void Reserve(size_t newCap) {
+			if (newCap <= capacity)
+				return;
+			T* newPtr = nullptr;
+			bool newPinned = false;
+			size_t bytes = newCap * sizeof(T);
+			if (cudaHostAlloc(reinterpret_cast<void**>(&newPtr), bytes, cudaHostAllocDefault) == cudaSuccess) {
+				newPinned = true;
+			} else {
+				cudaGetLastError();
+				newPtr = static_cast<T*>(std::malloc(bytes));
+				if (!newPtr)
+					throw std::bad_alloc();
+				newPinned = false;
+			}
+			if (count > 0 && ptr)
+				std::memcpy(newPtr, ptr, count * sizeof(T));
+			FreeImpl();
+			ptr = newPtr;
+			pinned = newPinned;
+			capacity = newCap;
+		}
+
+		void Resize(size_t newCount) {
+			if (newCount > capacity) {
+				Free();
+				if (newCount > 0) {
+					T* newPtr = nullptr;
+					bool newPinned = false;
+					size_t bytes = newCount * sizeof(T);
+					if (cudaHostAlloc(reinterpret_cast<void**>(&newPtr), bytes, cudaHostAllocDefault) == cudaSuccess) {
+						newPinned = true;
+					} else {
+						cudaGetLastError();
+						newPtr = static_cast<T*>(std::malloc(bytes));
+						if (!newPtr)
+							throw std::bad_alloc();
+						newPinned = false;
+					}
+					ptr = newPtr;
+					pinned = newPinned;
+					capacity = newCount;
+				}
+			}
+			count = newCount;
+		}
+
+		void ResizeZero(size_t newCount) {
+			Resize(newCount);
+			if (count > 0 && ptr)
+				std::memset(ptr, 0, count * sizeof(T));
+		}
+
+		void Clear() { count = 0; }
+
+		void PushBack(const T& val) {
+			if (count >= capacity)
+				Reserve(std::max<size_t>(64, capacity * 2));
+			ptr[count++] = val;
+		}
+
+		void Free() {
+			FreeImpl();
+			count = 0;
+			capacity = 0;
+		}
+
+		T* data() { return ptr; }
+		const T* data() const { return ptr; }
+		size_t size() const { return count; }
+		bool empty() const { return count == 0; }
+		T& operator[](size_t idx) { return ptr[idx]; }
+		const T& operator[](size_t idx) const { return ptr[idx]; }
+
+	private:
+		void FreeImpl() {
+			if (ptr) {
+				if (pinned)
+					cudaFreeHost(ptr);
+				else
+					std::free(ptr);
+				ptr = nullptr;
+			}
+			pinned = false;
+		}
+	};
+
 	struct RocketGPUGroupState {
 		int cudaDevice = 0;
 		int arenaStart = 0;
@@ -403,25 +510,41 @@ namespace {
 		std::vector<uint64_t> envTickCounts;
 		std::vector<uint64_t> stepStartTicks;
 
-		std::vector<rocketgpu::CarControls> hostControls;
-		std::vector<rocketgpu::CarState> hostCars;
-		std::vector<rocketgpu::BallState> hostBalls;
-		std::vector<rocketgpu::EnvState> hostEnvs;
-		std::vector<rocketgpu::BoostPadState> hostPads;
+		PinnedHostBuffer<rocketgpu::CarControls> hostControls;
+		PinnedHostBuffer<rocketgpu::CarState> hostCars;
+		PinnedHostBuffer<rocketgpu::BallState> hostBalls;
+		PinnedHostBuffer<rocketgpu::EnvState> hostEnvs;
+		PinnedHostBuffer<rocketgpu::BoostPadState> hostPads;
 
 		std::vector<uint8_t> prevBumps;
 		std::vector<uint8_t> prevDemos;
 
-		std::vector<int32_t> dirtyEnvIdx;
-		std::vector<rocketgpu::BallState> dirtyBalls;
-		std::vector<rocketgpu::EnvState> dirtyEnvs;
-		std::vector<rocketgpu::BoostPadState> dirtyPads;
-		std::vector<int32_t> dirtyCarSlots;
-		std::vector<rocketgpu::CarState> dirtyCars;
-		std::vector<rocketgpu::CarControls> dirtyControls;
+		PinnedHostBuffer<int32_t> dirtyEnvIdx;
+		PinnedHostBuffer<rocketgpu::BallState> dirtyBalls;
+		PinnedHostBuffer<rocketgpu::EnvState> dirtyEnvs;
+		PinnedHostBuffer<rocketgpu::BoostPadState> dirtyPads;
+		PinnedHostBuffer<int32_t> dirtyCarSlots;
+		PinnedHostBuffer<rocketgpu::CarState> dirtyCars;
+		PinnedHostBuffer<rocketgpu::CarControls> dirtyControls;
 		RLGC::DirtyResetBatchCUDA dirtyCUDA = {};
 		std::vector<int> flushArenaIndicesScratch;
+		std::vector<int32_t> dirtyCarOffsetsScratch;
 		std::vector<uint8_t> dirtyResetMask;
+
+		void FreeHostBuffers() {
+			hostControls.Free();
+			hostCars.Free();
+			hostBalls.Free();
+			hostEnvs.Free();
+			hostPads.Free();
+			dirtyEnvIdx.Free();
+			dirtyBalls.Free();
+			dirtyEnvs.Free();
+			dirtyPads.Free();
+			dirtyCarSlots.Free();
+			dirtyCars.Free();
+			dirtyControls.Free();
+		}
 	};
 }
 
@@ -475,7 +598,7 @@ struct RLGC::RocketGPUEnvBackend {
 		}
 		gs.sim->set_env_car_count(counts.data(), counts.size(), gs.stream);
 		gs.sim->set_teams(teams.data(), teams.size(), gs.stream);
-		cudaStreamSynchronize(gs.stream);
+		CheckEnvCuda(cudaStreamSynchronize(gs.stream), "InitGroup set_teams sync");
 
 		// Map RocketGPU's pad indices <-> RLGymCPP CommonValues::BOOST_LOCATIONS & RocketSim Arena::_boostPads
 		const int numCommonPads = RLGC::CommonValues::BOOST_LOCATIONS_AMOUNT;
@@ -512,11 +635,11 @@ struct RLGC::RocketGPUEnvBackend {
 
 		gs.envTickCounts.assign(gs.numArenas, 0);
 		gs.stepStartTicks.assign(gs.numArenas, 0);
-		gs.hostControls.resize(gs.sim->car_capacity());
-		gs.hostCars.resize(gs.sim->car_capacity());
-		gs.hostBalls.resize(gs.numArenas);
-		gs.hostEnvs.resize(gs.numArenas);
-		gs.hostPads.resize((size_t)gs.numArenas * gs.padCount);
+		gs.hostControls.Resize(gs.sim->car_capacity());
+		gs.hostCars.Resize(gs.sim->car_capacity());
+		gs.hostBalls.Resize(gs.numArenas);
+		gs.hostEnvs.Resize(gs.numArenas);
+		gs.hostPads.Resize((size_t)gs.numArenas * gs.padCount);
 		gs.prevBumps.assign(gs.sim->car_capacity() * 7, 0);
 		gs.prevDemos.assign(gs.sim->car_capacity() * 7, 0);
 		gs.dirtyResetMask.assign(gs.numArenas, 0);
@@ -527,32 +650,38 @@ struct RLGC::RocketGPUEnvBackend {
 		for (int i = 0; i < gs.numArenas; i++)
 			gs.flushArenaIndicesScratch[i] = gs.arenaStart + i;
 		FlushResets(gs, envSet, gs.flushArenaIndicesScratch);
-		cudaStreamSynchronize(gs.stream);
+		CheckEnvCuda(cudaStreamSynchronize(gs.stream), "InitGroup FlushResets sync");
 	}
 
 	void FlushResets(RocketGPUGroupState& gs, RLGC::EnvSet& envSet, const std::vector<int>& dirtyArenas) {
 		if (dirtyArenas.empty())
 			return;
 
-		gs.dirtyEnvIdx.clear();
-		gs.dirtyBalls.clear();
-		gs.dirtyEnvs.clear();
-		gs.dirtyPads.clear();
-		gs.dirtyCarSlots.clear();
-		gs.dirtyCars.clear();
-		gs.dirtyControls.clear();
+		CudaDeviceScope devScope(gs.cudaDevice);
 
-		gs.dirtyEnvIdx.reserve(dirtyArenas.size());
-		gs.dirtyBalls.reserve(dirtyArenas.size());
-		gs.dirtyEnvs.reserve(dirtyArenas.size());
-		gs.dirtyPads.resize(dirtyArenas.size() * (size_t)gs.padCount);
+		const size_t numDirty = dirtyArenas.size();
+		gs.dirtyCarOffsetsScratch.resize(numDirty);
+		size_t totalDirtyCars = 0;
+		for (size_t di = 0; di < numDirty; di++) {
+			gs.dirtyCarOffsetsScratch[di] = (int32_t)totalDirtyCars;
+			totalDirtyCars += envSet.arenas[dirtyArenas[di]]->_carsVec.size();
+		}
 
-		for (size_t di = 0; di < dirtyArenas.size(); di++) {
+		gs.dirtyEnvIdx.Resize(numDirty);
+		gs.dirtyBalls.Resize(numDirty);
+		gs.dirtyEnvs.Resize(numDirty);
+		gs.dirtyPads.ResizeZero(numDirty * (size_t)gs.padCount);
+		gs.dirtyCarSlots.Resize(totalDirtyCars);
+		gs.dirtyCars.Resize(totalDirtyCars);
+		gs.dirtyControls.Resize(totalDirtyCars);
+
+		auto packDirtyArena = [&](int diInt) {
+			const size_t di = (size_t)diInt;
 			const int arenaIdx = dirtyArenas[di];
 			const int localEnv = arenaIdx - gs.arenaStart;
 			Arena* arena = envSet.arenas[arenaIdx];
 
-			gs.dirtyEnvIdx.push_back(localEnv);
+			gs.dirtyEnvIdx[di] = localEnv;
 			gs.envTickCounts[localEnv] = 0;
 			gs.stepStartTicks[localEnv] = 0;
 
@@ -563,7 +692,7 @@ struct RLGC::RocketGPUEnvBackend {
 			rgBall.ang_vel = ToRGVec(rsBall.angVel);
 			rgBall.rot = rocketgpu::compat::QuatFromRotMat(ToRGRotMat(rsBall.rotMat));
 			rgBall.tick_count_since_update = 0;
-			gs.dirtyBalls.push_back(rgBall);
+			gs.dirtyBalls[di] = rgBall;
 
 			rocketgpu::EnvState rgEnv = {};
 			rgEnv.tick = 0;
@@ -571,24 +700,24 @@ struct RLGC::RocketGPUEnvBackend {
 			rgEnv.car_visit_present_mask = (uint8_t)((1u << arena->_carsVec.size()) - 1u);
 			rgEnv.car_visit_order_packed = 0x76543210u;
 			rgEnv.last_scored_team = -1;
-			gs.dirtyEnvs.push_back(rgEnv);
+			gs.dirtyEnvs[di] = rgEnv;
+
+			rocketgpu::BoostPadState* padBase = gs.dirtyPads.data() + di * (size_t)gs.padCount;
+			const int bigLimit = std::min(gs.padCount, gs.simCfg.boost_pad_count);
+			for (int p = 0; p < bigLimit; p++)
+				padBase[p].is_big = gs.simCfg.boost_pads[p].is_big;
 
 			const auto& rsPads = arena->_boostPads;
-			for (int p = 0; p < gs.padCount; p++) {
-				gs.dirtyPads[di * (size_t)gs.padCount + p] = {};
-				if (p < gs.simCfg.boost_pad_count)
-					gs.dirtyPads[di * (size_t)gs.padCount + p].is_big = gs.simCfg.boost_pads[p].is_big;
-			}
-			for (size_t p = 0; p < rsPads.size() && p < gs.rsPadToRgPad.size(); p++) {
+			const size_t nRsPads = std::min(rsPads.size(), gs.rsPadToRgPad.size());
+			for (size_t p = 0; p < nRsPads; p++) {
 				int rgIdx = gs.rsPadToRgPad[p];
 				auto ps = rsPads[p]->GetState();
-				auto& dst = gs.dirtyPads[di * (size_t)gs.padCount + rgIdx];
+				auto& dst = padBase[rgIdx];
 				dst.is_active = ps.isActive ? 1 : 0;
 				dst.cooldown = ps.cooldown;
-				dst.cur_locked_car_id = 0;
-				dst.prev_locked_car_id = 0;
 			}
 
+			const size_t carBase = (size_t)gs.dirtyCarOffsetsScratch[di];
 			for (size_t c = 0; c < arena->_carsVec.size(); c++) {
 				const int32_t slot = localEnv * gs.maxCarsPerEnv + (int32_t)c;
 				CarState rsCar = arena->_carsVec[c]->GetState();
@@ -628,25 +757,31 @@ struct RLGC::RocketGPUEnvBackend {
 				std::memset(&gs.prevBumps[(size_t)slot * 7], 0, 7);
 				std::memset(&gs.prevDemos[(size_t)slot * 7], 0, 7);
 
-				gs.dirtyCarSlots.push_back(slot);
-				gs.dirtyCars.push_back(rgCar);
-				gs.dirtyControls.push_back(rocketgpu::CarControls{});
+				gs.dirtyCarSlots[carBase + c] = slot;
+				gs.dirtyCars[carBase + c] = rgCar;
+				gs.dirtyControls[carBase + c] = rocketgpu::CarControls{};
 			}
+		};
+
+		if (numDirty >= 32) {
+			RLGC::g_ThreadPool.StartBatchedJobsRange(0, (int)numDirty, packDirtyArena, false);
+		} else {
+			for (int di = 0; di < (int)numDirty; di++)
+				packDirtyArena(di);
 		}
 
-		CudaDeviceScope devScope(gs.cudaDevice);
 		gs.dirtyCUDA.Reserve(gs.dirtyEnvIdx.size(), (size_t)gs.padCount, gs.dirtyCarSlots.size());
 
-		cudaMemcpyAsync(gs.dirtyCUDA.dEnvIdx, gs.dirtyEnvIdx.data(), gs.dirtyEnvIdx.size() * sizeof(int32_t), cudaMemcpyHostToDevice, gs.stream);
-		cudaMemcpyAsync(gs.dirtyCUDA.dBalls, gs.dirtyBalls.data(), gs.dirtyBalls.size() * sizeof(rocketgpu::BallState), cudaMemcpyHostToDevice, gs.stream);
-		cudaMemcpyAsync(gs.dirtyCUDA.dEnvs, gs.dirtyEnvs.data(), gs.dirtyEnvs.size() * sizeof(rocketgpu::EnvState), cudaMemcpyHostToDevice, gs.stream);
+		CheckEnvCuda(cudaMemcpyAsync(gs.dirtyCUDA.dEnvIdx, gs.dirtyEnvIdx.data(), gs.dirtyEnvIdx.size() * sizeof(int32_t), cudaMemcpyHostToDevice, gs.stream), "FlushResets dEnvIdx");
+		CheckEnvCuda(cudaMemcpyAsync(gs.dirtyCUDA.dBalls, gs.dirtyBalls.data(), gs.dirtyBalls.size() * sizeof(rocketgpu::BallState), cudaMemcpyHostToDevice, gs.stream), "FlushResets dBalls");
+		CheckEnvCuda(cudaMemcpyAsync(gs.dirtyCUDA.dEnvs, gs.dirtyEnvs.data(), gs.dirtyEnvs.size() * sizeof(rocketgpu::EnvState), cudaMemcpyHostToDevice, gs.stream), "FlushResets dEnvs");
 		if (!gs.dirtyPads.empty()) {
-			cudaMemcpyAsync(gs.dirtyCUDA.dPads, gs.dirtyPads.data(), gs.dirtyPads.size() * sizeof(rocketgpu::BoostPadState), cudaMemcpyHostToDevice, gs.stream);
+			CheckEnvCuda(cudaMemcpyAsync(gs.dirtyCUDA.dPads, gs.dirtyPads.data(), gs.dirtyPads.size() * sizeof(rocketgpu::BoostPadState), cudaMemcpyHostToDevice, gs.stream), "FlushResets dPads");
 		}
 		if (!gs.dirtyCarSlots.empty()) {
-			cudaMemcpyAsync(gs.dirtyCUDA.dCarSlots, gs.dirtyCarSlots.data(), gs.dirtyCarSlots.size() * sizeof(int32_t), cudaMemcpyHostToDevice, gs.stream);
-			cudaMemcpyAsync(gs.dirtyCUDA.dCars, gs.dirtyCars.data(), gs.dirtyCars.size() * sizeof(rocketgpu::CarState), cudaMemcpyHostToDevice, gs.stream);
-			cudaMemcpyAsync(gs.dirtyCUDA.dControls, gs.dirtyControls.data(), gs.dirtyControls.size() * sizeof(rocketgpu::CarControls), cudaMemcpyHostToDevice, gs.stream);
+			CheckEnvCuda(cudaMemcpyAsync(gs.dirtyCUDA.dCarSlots, gs.dirtyCarSlots.data(), gs.dirtyCarSlots.size() * sizeof(int32_t), cudaMemcpyHostToDevice, gs.stream), "FlushResets dCarSlots");
+			CheckEnvCuda(cudaMemcpyAsync(gs.dirtyCUDA.dCars, gs.dirtyCars.data(), gs.dirtyCars.size() * sizeof(rocketgpu::CarState), cudaMemcpyHostToDevice, gs.stream), "FlushResets dCars");
+			CheckEnvCuda(cudaMemcpyAsync(gs.dirtyCUDA.dControls, gs.dirtyControls.data(), gs.dirtyControls.size() * sizeof(rocketgpu::CarControls), cudaMemcpyHostToDevice, gs.stream), "FlushResets dControls");
 		}
 
 		auto view = gs.sim->device_view();
@@ -654,37 +789,43 @@ struct RLGC::RocketGPUEnvBackend {
 			view, gs.dirtyCUDA.dCarSlots, gs.dirtyCUDA.dCars, gs.dirtyCUDA.dControls,
 			(int32_t)gs.dirtyCarSlots.size(), gs.stream
 		);
+		CheckEnvCuda(cudaGetLastError(), "LaunchScatterDirtyCars");
 		RLGC::LaunchScatterDirtyEnvs(
 			view, gs.simCfg, gs.dirtyCUDA.dEnvIdx, gs.dirtyCUDA.dBalls, gs.dirtyCUDA.dEnvs, gs.dirtyCUDA.dPads,
 			(int32_t)gs.dirtyEnvIdx.size(), gs.padCount, gs.padCount, gs.stream
 		);
+		CheckEnvCuda(cudaGetLastError(), "LaunchScatterDirtyEnvs");
 	}
 
 	void SyncStream(RocketGPUGroupState& gs) {
 		if (!gs.sim)
 			return;
 		CudaDeviceScope devScope(gs.cudaDevice);
-		cudaStreamSynchronize(gs.stream);
+		CheckEnvCuda(cudaStreamSynchronize(gs.stream), "SyncStream");
 	}
 
 	void StepFirstHalfGroup(RocketGPUGroupState& gs, RLGC::EnvSet& envSet, bool async) {
 		if (!gs.sim)
 			return;
-		for (int arenaIdx = gs.arenaStart; arenaIdx < gs.arenaEnd; arenaIdx++) {
+		{
+			CudaDeviceScope devScope(gs.cudaDevice);
+			gs.sim->step(envSet.config.actionDelay, gs.stream);
+		}
+		RLGC::g_ThreadPool.StartBatchedJobsRange(gs.arenaStart, gs.numArenas, [&](int arenaIdx) {
 			const int localEnv = arenaIdx - gs.arenaStart;
 			auto& gameSt = envSet.state.gameStates[arenaIdx];
 			envSet.state.prevGameStates[arenaIdx] = gameSt;
 			gameSt.ResetBeforeStep();
 			gs.stepStartTicks[localEnv] = gs.envTickCounts[localEnv];
 			gs.envTickCounts[localEnv] += (uint64_t)envSet.config.actionDelay;
+		}, false);
+		if (!async) {
+			CudaDeviceScope devScope(gs.cudaDevice);
+			CheckEnvCuda(cudaStreamSynchronize(gs.stream), "StepFirstHalfGroup sync");
 		}
-		CudaDeviceScope devScope(gs.cudaDevice);
-		gs.sim->step(envSet.config.actionDelay, gs.stream);
-		if (!async)
-			cudaStreamSynchronize(gs.stream);
 	}
 
-	void StepSecondHalfGroup(
+	void StepSecondHalfGroupSimOnly(
 		RocketGPUGroupState& gs,
 		RLGC::EnvSet& envSet,
 		int playerOffset,
@@ -694,7 +835,7 @@ struct RLGC::RocketGPUEnvBackend {
 		if (!gs.sim)
 			return;
 
-		// Parse controls across arenas in parallel into gs.hostControls
+		// Parse controls across arenas in parallel into pinned gs.hostControls
 		RLGC::g_ThreadPool.StartBatchedJobsRange(gs.arenaStart, gs.numArenas, [&](int arenaIdx) {
 			const int localEnv = arenaIdx - gs.arenaStart;
 			auto& gameSt = envSet.state.gameStates[arenaIdx];
@@ -722,21 +863,25 @@ struct RLGC::RocketGPUEnvBackend {
 
 		{
 			CudaDeviceScope devScope(gs.cudaDevice);
-			cudaStreamSynchronize(gs.stream);
+			// Stream ordering guarantees StepFirstHalfGroup's step(actionDelay) finishes before upload_controls reads hostControls
 			gs.sim->upload_controls(gs.hostControls.data(), gs.hostControls.size(), gs.stream);
 			const int remainingTicks = envSet.config.tickSkip - envSet.config.actionDelay;
 			if (remainingTicks > 0)
 				gs.sim->step(remainingTicks, gs.stream);
-			gs.sim->download_car_states(gs.hostCars.data(), gs.hostCars.size(), gs.stream);
-			gs.sim->download_ball_states(gs.hostBalls.data(), gs.hostBalls.size(), gs.stream);
-			gs.sim->download_boost_pad_states(gs.hostPads.data(), gs.hostPads.size(), gs.stream);
-			gs.sim->download_env_states(gs.hostEnvs.data(), gs.hostEnvs.size(), gs.stream);
-			cudaStreamSynchronize(gs.stream);
+			gs.sim->download_car_states_async(gs.hostCars.data(), gs.hostCars.size(), gs.stream);
+			gs.sim->download_ball_states_async(gs.hostBalls.data(), gs.hostBalls.size(), gs.stream);
+			gs.sim->download_boost_pad_states_async(gs.hostPads.data(), gs.hostPads.size(), gs.stream);
+			gs.sim->download_env_states_async(gs.hostEnvs.data(), gs.hostEnvs.size(), gs.stream);
+			CheckEnvCuda(cudaStreamSynchronize(gs.stream), "StepSecondHalfGroupSimOnly sync");
 		}
+	}
 
-		// Populate RLGC::GameState for each arena in parallel
-		const float ssThreshSq = gs.simCfg.mutator.supersonic_start_speed * gs.simCfg.mutator.supersonic_start_speed;
-		RLGC::g_ThreadPool.StartBatchedJobsRange(gs.arenaStart, gs.numArenas, [&](int arenaIdx) {
+	inline void UnpackArenaFromHost(
+		RocketGPUGroupState& gs,
+		RLGC::EnvSet& envSet,
+		int arenaIdx,
+		float ssThreshSq
+	) {
 			const int localEnv = arenaIdx - gs.arenaStart;
 			const int remainingTicks = envSet.config.tickSkip - envSet.config.actionDelay;
 			gs.envTickCounts[localEnv] += (uint64_t)remainingTicks;
@@ -893,7 +1038,10 @@ struct RLGC::RocketGPUEnvBackend {
 						pl.eventState.goal = true;
 				}
 			}
-		}, false);
+	}
+
+	inline float ComputeSupersonicThreshSq(const RocketGPUGroupState& gs) {
+		return gs.simCfg.mutator.supersonic_start_speed * gs.simCfg.mutator.supersonic_start_speed;
 	}
 
 	int MatchGroupIndex(int arenaStart, int arenaCount) const {
@@ -921,6 +1069,7 @@ struct RLGC::RocketGPUEnvBackend {
 				gs.stream = nullptr;
 			}
 			gs.dirtyCUDA.Free();
+			gs.FreeHostBuffers();
 			gs.sim.reset();
 		}
 		numGroups = 0;
@@ -1006,8 +1155,10 @@ void RLGC::EnvSet::StepGroupSecondHalf(int groupIdx, const GroupStepBuffers& buf
 		if (groupIdx >= 0 && groupIdx < rgpuBackend->numGroups) {
 			auto& gs = rgpuBackend->groups[groupIdx];
 			const auto& eg = groups[groupIdx];
-			rgpuBackend->StepSecondHalfGroup(gs, *this, eg.playerStart, &bufs, nullptr);
-			g_ThreadPool.StartBatchedJobsRange(eg.arenaStart, eg.NumArenas(), [this, eg, bufs, writePostObsOnTerminal](int arenaIdx) {
+			rgpuBackend->StepSecondHalfGroupSimOnly(gs, *this, eg.playerStart, &bufs, nullptr);
+			const float ssThreshSq = ComputeSupersonicThreshSq(gs);
+			g_ThreadPool.StartBatchedJobsRange(eg.arenaStart, eg.NumArenas(), [this, &gs, eg, bufs, writePostObsOnTerminal, ssThreshSq](int arenaIdx) {
+				UnpackArenaFromHost(gs, *this, arenaIdx, ssThreshSq);
 				EvaluatePostStepArena(arenaIdx, eg.playerStart, &bufs, writePostObsOnTerminal);
 			}, false);
 		}
@@ -1130,13 +1281,15 @@ void RLGC::EnvSet::AdvanceRangeFused(
 		const int gIdx = rgpuBackend->MatchGroupIndex(arenaStart, arenaCount);
 		if (gIdx >= 0) {
 			auto& rg = rgpuBackend->groups[gIdx];
-			rgpuBackend->StepSecondHalfGroup(rg, *this, playerOffset, &bufs, nullptr);
+			rgpuBackend->StepSecondHalfGroupSimOnly(rg, *this, playerOffset, &bufs, nullptr);
+			const float ssThreshSq = ComputeSupersonicThreshSq(rg);
 
 			std::fill(rg.dirtyResetMask.begin(), rg.dirtyResetMask.end(), 0);
 			g_ThreadPool.StartBatchedJobsRange(
 				arenaStart,
 				arenaCount,
 				[=, &truncCount, &rg](int arenaIdx) {
+					UnpackArenaFromHost(rg, *this, arenaIdx, ssThreshSq);
 					EvaluatePostStepArena(arenaIdx, playerOffset, &bufs, writePostObsOnTerminal);
 
 					const uint8_t envTerm = state.terminals[arenaIdx];
@@ -1174,6 +1327,10 @@ void RLGC::EnvSet::AdvanceRangeFused(
 
 					if (arenaTimedOut && envTerm == TerminalType::NOT_TERMINAL)
 						state.terminals[arenaIdx] = TerminalType::TRUNCATED;
+
+					const uint8_t finalArenaTerm = state.terminals[arenaIdx];
+					if (postStepArenaHook)
+						postStepArenaHook(arenaIdx, finalArenaTerm, state.gameStates[arenaIdx]);
 
 					const bool arenaShouldReset = (envTerm != TerminalType::NOT_TERMINAL) || arenaTimedOut;
 					if (arenaShouldReset) {
@@ -1248,6 +1405,10 @@ void RLGC::EnvSet::AdvanceRangeFused(
 			if (arenaTimedOut && envTerm == TerminalType::NOT_TERMINAL)
 				state.terminals[arenaIdx] = TerminalType::TRUNCATED;
 
+			const uint8_t finalArenaTerm = state.terminals[arenaIdx];
+			if (postStepArenaHook)
+				postStepArenaHook(arenaIdx, finalArenaTerm, state.gameStates[arenaIdx]);
+
 			const bool arenaShouldReset = (envTerm != TerminalType::NOT_TERMINAL) || arenaTimedOut;
 			if (arenaShouldReset) {
 				for (int p = 0; p < numArenaPlayers; p++)
@@ -1309,8 +1470,10 @@ void RLGC::EnvSet::StepSecondHalf(const IList& actionIndices, bool async) {
 	if (rgpuBackend) {
 		for (int g = 0; g < rgpuBackend->numGroups; g++) {
 			auto& rg = rgpuBackend->groups[g];
-			rgpuBackend->StepSecondHalfGroup(rg, *this, 0, nullptr, actPtr);
-			g_ThreadPool.StartBatchedJobsRange(rg.arenaStart, rg.numArenas, [this](int arenaIdx) {
+			rgpuBackend->StepSecondHalfGroupSimOnly(rg, *this, 0, nullptr, actPtr);
+			const float ssThreshSq = ComputeSupersonicThreshSq(rg);
+			g_ThreadPool.StartBatchedJobsRange(rg.arenaStart, rg.numArenas, [this, &rg, ssThreshSq](int arenaIdx) {
+				UnpackArenaFromHost(rg, *this, arenaIdx, ssThreshSq);
 				EvaluatePostStepArena(arenaIdx, 0, nullptr, true);
 			}, false);
 		}

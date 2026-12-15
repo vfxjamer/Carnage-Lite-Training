@@ -549,7 +549,7 @@ namespace CPUKernels {
 					maxLogit = s;
 				enabledCount++;
 			} else {
-				rp[a] = s + ACTION_DISABLED_LOGIT;
+				rp[a] = ACTION_DISABLED_LOGIT;
 			}
 		}
 
@@ -1528,7 +1528,7 @@ namespace CPUKernels {
 						maxLogit = s;
 					enabledCount++;
 				} else {
-					sBuf[a] = s + ACTION_DISABLED_LOGIT;
+					sBuf[a] = ACTION_DISABLED_LOGIT;
 				}
 			}
 			if (enabledCount == 0) {
@@ -1638,36 +1638,40 @@ namespace CPUKernels {
 			locKL += (double)((ratio - 1.0f) - logRatio);
 			locClip += (std::abs(ratio - 1.0f) > clipR) ? 1.0 : 0.0;
 
-			const float entCoeff = zeroMaskedEnt ? 0.0f : ((entScale * wOverM) / denom);
-			const bool useSurr1 = (surr1 < surr2) || (ratio >= clipLow && ratio <= clipHigh);
-			const float gradLpAct = useSurr1 ? (-wOverM * adv * ratio) : 0.0f;
+			if (enabledCount == 0) {
+				std::memset(rDLogits, 0, (size_t)A * sizeof(float));
+			} else {
+				const float entCoeff = zeroMaskedEnt ? 0.0f : ((entScale * wOverM) / denom);
+				const bool useSurr1 = (surr1 < surr2) || (ratio >= clipLow && ratio <= clipHigh);
+				const float gradLpAct = useSurr1 ? (-wOverM * adv * ratio) : 0.0f;
 
-			float dot = 0.0f;
-			for (int64_t a = 0; a < A; a++) {
-				if (enabledCount > 0 && !rMask[a]) {
-					gpBuf[a] = 0.0f;
-					continue;
+				float dot = 0.0f;
+				for (int64_t a = 0; a < A; a++) {
+					if (!rMask[a]) {
+						gpBuf[a] = 0.0f;
+						continue;
+					}
+					float cm = gpBuf[a];
+					float g = cm * entCoeff * (lpBuf[a] + 1.0f);
+					if (a == actIdx)
+						g += cm * (gradLpAct / pBuf[a]);
+					gpBuf[a] = g;
+					dot += sBuf[a] * g;
 				}
-				float cm = gpBuf[a];
-				float g = cm * entCoeff * (lpBuf[a] + 1.0f);
-				if (a == actIdx)
-					g += cm * (gradLpAct / pBuf[a]);
-				gpBuf[a] = g;
-				dot += sBuf[a] * g;
-			}
 
-			int64_t a = 0;
+				int64_t a = 0;
 #if defined(__AVX2__)
-			const __m256 vDot = _mm256_set1_ps(dot);
-			const __m256 vInvT = _mm256_set1_ps(invTemp);
-			for (; a + 8 <= A; a += 8) {
-				__m256 vs = _mm256_loadu_ps(sBuf + a);
-				__m256 vg = _mm256_sub_ps(_mm256_loadu_ps(gpBuf + a), vDot);
-				_mm256_storeu_ps(rDLogits + a, _mm256_mul_ps(vInvT, _mm256_mul_ps(vs, vg)));
-			}
+				const __m256 vDot = _mm256_set1_ps(dot);
+				const __m256 vInvT = _mm256_set1_ps(invTemp);
+				for (; a + 8 <= A; a += 8) {
+					__m256 vs = _mm256_loadu_ps(sBuf + a);
+					__m256 vg = _mm256_sub_ps(_mm256_loadu_ps(gpBuf + a), vDot);
+					_mm256_storeu_ps(rDLogits + a, _mm256_mul_ps(vInvT, _mm256_mul_ps(vs, vg)));
+				}
 #endif
-			for (; a < A; a++)
-				rDLogits[a] = invTemp * sBuf[a] * (gpBuf[a] - dot);
+				for (; a < A; a++)
+					rDLogits[a] = invTemp * sBuf[a] * (gpBuf[a] - dot);
+			}
 		}
 	}
 

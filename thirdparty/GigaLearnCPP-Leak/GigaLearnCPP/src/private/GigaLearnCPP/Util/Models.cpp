@@ -6,6 +6,9 @@
 #include <torch/nn/modules/linear.h>
 #include <cmath>
 #include <cstring>
+#ifdef RG_CUDA_SUPPORT
+#include <c10/cuda/CUDAGuard.h>
+#endif
 
 GGL::Model::Model(
 	const char* modelName,
@@ -343,6 +346,11 @@ void GGL::Model::EnsureFastAdamCache() {
 void GGL::Model::SyncCudaStepCountsToOptim() {
 	if (!cudaOptimDirty || !fastAdamBuilt)
 		return;
+#ifdef RG_CUDA_SUPPORT
+	std::optional<c10::cuda::CUDAGuard> devGuard;
+	if (device.is_cuda())
+		devGuard.emplace(device);
+#endif
 	for (size_t i = 0; i < fastAdamEntries.size() && i < fastStateSteps.size(); i++) {
 		int64_t stepVal = (int64_t)std::llround(fastStateSteps[i].item<float>());
 		if (fastAdamIsAdamW)
@@ -435,9 +443,20 @@ void GGL::Model::StepOptim() {
 #ifdef RG_CUDA_SUPPORT
 			if (!fastParams.empty()) {
 				RG_NO_GRAD;
-				fastGrads.clear();
-				for (const auto& p : fastParams)
-					fastGrads.push_back(p.grad());
+				bool gradsValid = (fastGrads.size() == fastParams.size());
+				if (gradsValid) {
+					for (size_t i = 0; i < fastParams.size(); i++) {
+						if (!fastParams[i].grad().defined() || fastGrads[i].data_ptr<float>() != fastParams[i].grad().data_ptr<float>()) {
+							gradsValid = false;
+							break;
+						}
+					}
+				}
+				if (!gradsValid) {
+					fastGrads.clear();
+					for (const auto& p : fastParams)
+						fastGrads.push_back(p.grad());
+				}
 				at::_foreach_add_(fastStateSteps, 1);
 				if (fastAdamIsAdamW) {
 					at::_fused_adamw_(fastParams, fastGrads, fastExpAvgs, fastExpAvgSqs, {}, fastStateSteps, fastLrTensor,
@@ -596,4 +615,20 @@ torch::Tensor GGL::Model::CopyParams() const {
 torch::Tensor GGL::Model::CopyParamsDevice() const {
 	RG_NO_GRAD;
 	return torch::nn::utils::parameters_to_vector(parameters()).detach();
+}
+
+void GGL::Model::CopyParamsInto(torch::Tensor& dst) const {
+	RG_NO_GRAD;
+	auto params = parameters();
+	int64_t total = 0;
+	for (const auto& p : params)
+		total += p.numel();
+	if (!dst.defined() || dst.numel() != total || dst.device() != device || dst.scalar_type() != torch::kFloat32)
+		dst = torch::empty({ total }, torch::TensorOptions().dtype(torch::kFloat32).device(device));
+	int64_t offset = 0;
+	for (const auto& p : params) {
+		const int64_t n = p.numel();
+		dst.slice(0, offset, offset + n).copy_(p.reshape({ n }));
+		offset += n;
+	}
 }

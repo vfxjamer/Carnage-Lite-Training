@@ -31,8 +31,27 @@ message(STATUS "PyTorch CMake prefix: ${TORCH_INSTALL_PREFIX}")
 # its package configuration and CUDA libraries are available to the subtree.
 find_package(CUDAToolkit QUIET)
 if(CUDAToolkit_FOUND)
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
+        find_program(CARNAGE_NVIDIA_SMI_EXECUTABLE nvidia-smi)
+        if(CARNAGE_NVIDIA_SMI_EXECUTABLE)
+            execute_process(
+                COMMAND "${CARNAGE_NVIDIA_SMI_EXECUTABLE}" --query-gpu=compute_cap --format=csv,noheader,nounits
+                OUTPUT_VARIABLE _carnage_cuda_compute_caps
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                ERROR_QUIET
+            )
+            string(REGEX MATCH "[0-9]+\\.[0-9]+" _carnage_first_compute_cap "${_carnage_cuda_compute_caps}")
+            if(_carnage_first_compute_cap)
+                string(REPLACE "." "" _carnage_cuda_arch "${_carnage_first_compute_cap}")
+                set(CMAKE_CUDA_ARCHITECTURES "${_carnage_cuda_arch}" CACHE STRING "CUDA architectures for Carnage" FORCE)
+            endif()
+        endif()
+        if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
+            set(CMAKE_CUDA_ARCHITECTURES "75" CACHE STRING "CUDA architectures for Carnage (default T4 sm_75)" FORCE)
+        endif()
+    endif()
     enable_language(CUDA)
-    message(STATUS "CUDA toolkit found: ${CUDAToolkit_VERSION}")
+    message(STATUS "CUDA toolkit found: ${CUDAToolkit_VERSION} (arch: ${CMAKE_CUDA_ARCHITECTURES})")
     message(STATUS "CUDA compiler: ${CMAKE_CUDA_COMPILER}")
 else()
     message(STATUS "CUDA toolkit not found - building CPU-only")
@@ -61,6 +80,9 @@ add_executable(Carnage ${CARNAGE_SRC})
 
 if(MSVC)
     target_link_options(Carnage PRIVATE /STACK:8388608)
+    target_compile_options(Carnage PRIVATE $<$<CONFIG:Release>:/O2 /arch:AVX2 /Ob3>)
+else()
+    target_compile_options(Carnage PRIVATE $<$<CONFIG:Release>:-O3 -march=native>)
 endif()
 
 # Do not link Torch::Torch here: the bundled GigaLearnCPP CMake target already

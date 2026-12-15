@@ -7,7 +7,9 @@
 #include <nlohmann/json.hpp>
 #include <pybind11/embed.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <csignal>
 #include <cstring>
 #include <random>
 
@@ -46,6 +48,20 @@ static void ConfigureWindowsProcessPerformance() {
 #include "Util/AvgTracker.h"
 
 using namespace RLGC;
+
+namespace {
+	volatile std::sig_atomic_t g_signalStopRequested = 0;
+
+	void HandleStopSignal(int) {
+		g_signalStopRequested = 1;
+	}
+
+	void InstallStopSignalHandlers() {
+		g_signalStopRequested = 0;
+		std::signal(SIGTERM, HandleStopSignal);
+		std::signal(SIGINT, HandleStopSignal);
+	}
+}
 
 GGL::Learner::Learner(EnvCreateFn envCreateFn, LearnerConfig config, StepCallbackFn stepCallback) :
 	envCreateFn(envCreateFn), config(config), stepCallback(stepCallback)
@@ -161,9 +177,12 @@ GGL::Learner::Learner(EnvCreateFn envCreateFn, LearnerConfig config, StepCallbac
 	if (config.savePolicyVersions && !config.renderMode) {
 		if (config.checkpointFolder.empty())
 			RG_ERR_CLOSE("Cannot save/load old policy versions with no checkpoint save folder");
+		const bool keepModelsOnDevice =
+			config.trainAgainstOldVersions ||
+			(config.skillTracker.enabled && !config.skillTracker.externalEvaluator);
 		versionMgr = new PolicyVersionManager(
 			config.checkpointFolder / "policy_versions", config.maxOldVersions, config.tsPerVersion,
-			config.skillTracker, envSet->config
+			config.skillTracker, envSet->config, NULL, keepModelsOnDevice
 		);
 	} else {
 		versionMgr = NULL;
@@ -420,6 +439,7 @@ void GGL::Learner::StartTransferLearn(const TransferLearnConfig& tlConfig) {
 	} tlCleanup{ oldObsBuilders, oldActionParsers, oldModels };
 
 	try {
+		InstallStopSignalHandlers();
 		auto saveQueued = std::make_shared<std::atomic<bool>>(false);
 		std::thread keyPressThread;
 		StartQuitKeyThread(saveQueued, keyPressThread);
@@ -529,13 +549,16 @@ void GGL::Learner::StartTransferLearn(const TransferLearnConfig& tlConfig) {
 			// Transfer learn
 			ppo->TransferLearn(oldModels, tNewObs, tOldObs, tNewActionMasks, tOldActionMasks, tActionMaps, report, tlConfig);
 
-			if (versionMgr)
+			const bool stopRequestedEarly = saveQueued->load(std::memory_order_acquire) || (g_signalStopRequested != 0);
+			if (versionMgr && !stopRequestedEarly)
 				versionMgr->OnIteration(ppo, report, totalTimesteps, prevTimesteps, obsStat, config.maxObsMeanRange, config.minObsSTD);
 
-			if (saveQueued->load(std::memory_order_acquire)) {
+			const bool stopRequested = stopRequestedEarly || saveQueued->load(std::memory_order_acquire) || (g_signalStopRequested != 0);
+			if (stopRequested) {
 				if (!config.checkpointFolder.empty())
 					Save();
-				exit(0);
+				saveQueued->store(true, std::memory_order_release);
+				return;
 			}
 
 			if (!config.checkpointFolder.empty()) {
@@ -571,6 +594,12 @@ void GGL::Learner::StartTransferLearn(const TransferLearnConfig& tlConfig) {
 	}
 }
 
+void GGL::Learner::SetFusedStepHooks(RLGC::PostStepArenaHookFn arenaHook, FusedStepCallbackFn postStepFn) {
+	if (envSet)
+		envSet->postStepArenaHook = std::move(arenaHook);
+	fusedStepCallback = std::move(postStepFn);
+}
+
 uint64_t GGL::Learner::GetModelParameterCount() const {
 	uint64_t parameterCount = 0;
 	for (Model* model : ppo->models)
@@ -600,6 +629,7 @@ void GGL::Learner::Start() {
 		try {
 			c10::cuda::CUDAGuard devGuard(ppo->device);
 			EnforceStrictFP32();
+			InstallStopSignalHandlers();
 
 			auto saveQueued = std::make_shared<std::atomic<bool>>(false);
 			std::thread keyPressThread;
@@ -677,6 +707,15 @@ void GGL::Learner::Start() {
 			std::vector<int> playerToRealSlot(numPlayers, 0);
 			torch::Tensor groupOldMask[2];
 			torch::Tensor groupNewLocalIdx[2];
+
+			std::vector<std::string> cachedRewardReportNames;
+			std::vector<AvgTracker> cachedRewardTrackers;
+			if (!envSet->rewards.empty() && !envSet->rewards[0].empty()) {
+				cachedRewardReportNames.reserve(envSet->rewards[0].size());
+				for (const auto& wr : envSet->rewards[0])
+					cachedRewardReportNames.push_back("Rewards/" + wr.reward->GetName());
+				cachedRewardTrackers.resize(cachedRewardReportNames.size());
+			}
 
 			envSet->WriteGroupInitialObs(0, pinned[0].ptrs);
 			envSet->StepGroupFirstHalf(0, true);
@@ -793,7 +832,7 @@ void GGL::Learner::Start() {
 							g, pinned[g].ptrs, stepIdx, activePlayers, maxEpisodeLength,
 							playerToRealSlot.data(), episodeStepCounts.data(),
 							truncObsPtr, truncIdxPtr, atomicTruncCount, maxTruncSlots,
-							/*stepFirstHalfAfter=*/true, /*async=*/false
+							/*stepFirstHalfAfter=*/true, /*async=*/(envSet->rgpuBackend != nullptr)
 						);
 					} else {
 						envSet->AdvanceRangeFused(
@@ -832,7 +871,7 @@ void GGL::Learner::Start() {
 							std::memcpy(pinned[g].lastObs.data_ptr<float>(), pinned[g].ptrs.obsPtr, (size_t)groupPlayers[g] * obsSize * sizeof(float));
 
 						if (!stepCallback) {
-							envSet->ResetGroup(g, pinned[g].ptrs, false);
+							envSet->ResetGroup(g, pinned[g].ptrs, /*async=*/true);
 							envSet->StepGroupFirstHalf(g, isLastStep);
 						}
 					}
@@ -840,15 +879,36 @@ void GGL::Learner::Start() {
 					if (config.addRewardsToMetrics && (Math::RandInt(0, config.rewardSampleRandInterval) == 0)) {
 						const auto& grp = envSet->groups[g];
 						int numSamples = RS_MIN(grp.NumArenas(), config.maxRewardSamples / 2 + 1);
-						std::unordered_map<std::string, AvgTracker> avgRewards;
-						for (int s = 0; s < numSamples; s++) {
-							int arenaIdx = Math::RandInt(grp.arenaStart, grp.arenaEnd);
-							auto& prevRewards = envSet->state.lastRewards[arenaIdx];
-							for (int j = 0; j < (int)envSet->rewards[arenaIdx].size(); j++)
-								avgRewards[envSet->rewards[arenaIdx][j].reward->GetName()] += prevRewards[j];
+						if (!cachedRewardTrackers.empty()) {
+							for (auto& tr : cachedRewardTrackers)
+								tr.Reset();
+							bool uniformCount = true;
+							for (int s = 0; s < numSamples; s++) {
+								int arenaIdx = Math::RandInt(grp.arenaStart, grp.arenaEnd);
+								auto& prevRewards = envSet->state.lastRewards[arenaIdx];
+								if (prevRewards.size() != cachedRewardTrackers.size()) {
+									uniformCount = false;
+									break;
+								}
+								for (size_t j = 0; j < prevRewards.size(); j++)
+									cachedRewardTrackers[j] += prevRewards[j];
+							}
+							if (uniformCount) {
+								for (size_t j = 0; j < cachedRewardTrackers.size(); j++)
+									if (cachedRewardTrackers[j].count > 0)
+										report.AddAvg(cachedRewardReportNames[j], cachedRewardTrackers[j].Get());
+							} else {
+								std::unordered_map<std::string, AvgTracker> avgRewards;
+								for (int s = 0; s < numSamples; s++) {
+									int arenaIdx = Math::RandInt(grp.arenaStart, grp.arenaEnd);
+									auto& prevRewards = envSet->state.lastRewards[arenaIdx];
+									for (int j = 0; j < (int)envSet->rewards[arenaIdx].size(); j++)
+										avgRewards[envSet->rewards[arenaIdx][j].reward->GetName()] += prevRewards[j];
+								}
+								for (auto& pair : avgRewards)
+									report.AddAvg("Rewards/" + pair.first, pair.second.Get());
+							}
 						}
-						for (auto& pair : avgRewards)
-							report.AddAvg("Rewards/" + pair.first, pair.second.Get());
 					}
 
 					ppo->UploadGroupRewardsTerminalsAsync(
@@ -907,7 +967,7 @@ void GGL::Learner::Start() {
 						stepCallback(this, callbackStates, report);
 
 						Timer resetTimer = {};
-						envSet->ResetGroup(0, pinned[0].ptrs, false);
+						envSet->ResetGroup(0, pinned[0].ptrs, /*async=*/true);
 						envSet->StepGroupFirstHalf(0, isLastStep);
 						cpuStepTime += resetTimer.Elapsed();
 
@@ -916,10 +976,12 @@ void GGL::Learner::Start() {
 
 						if (hasGroup1) {
 							Timer resetTimer1 = {};
-							envSet->ResetGroup(1, pinned[1].ptrs, false);
+							envSet->ResetGroup(1, pinned[1].ptrs, /*async=*/true);
 							envSet->StepGroupFirstHalf(1, isLastStep);
 							cpuStepTime += resetTimer1.Elapsed();
 						}
+					} else if (fusedStepCallback) {
+						fusedStepCallback(this, (int64_t)numPlayers, report);
 					}
 				}
 
@@ -985,6 +1047,7 @@ void GGL::Learner::Start() {
 					Timer gaeTimer = {};
 					float rewClipPortion = 0.0f;
 					float rawAdvAbsMean = 0.0f;
+					GAE::SummaryStats gaeStats;
 					GAE::ComputeVectorized(
 						experience.active.rewards,
 						experience.active.terminals,
@@ -1002,7 +1065,8 @@ void GGL::Learner::Start() {
 						returnStat ? (float)returnStat->GetSTD() : 0.0f,
 						config.ppo.rewardClipRange,
 						config.ppo.normalizeAdvantages,
-						&ppo->GetGAEGraphState()
+						&ppo->GetGAEGraphState(),
+						&gaeStats
 					);
 					report["GAE Time"] = gaeTimer.Elapsed();
 					report["Clipped Reward Portion"] = rewClipPortion;
@@ -1019,20 +1083,29 @@ void GGL::Learner::Start() {
 						}
 					}
 
-					// Batched scalar readback
-					torch::Tensor summaryGPU = torch::stack({
-						experience.active.rewards.mean(),
-						(experience.active.terminals == (uint8_t)RLGC::TerminalType::NORMAL).to(torch::kFloat32).mean(),
-						experience.active.returns.abs().mean(),
-						experience.active.targetValues.abs().mean()
-					}).cpu();
-					const float* sumPtr = summaryGPU.const_data_ptr<float>();
-					report["Average Step Reward"] = sumPtr[0];
-					report["Collected Timesteps"] = stepsCollected;
-					report["Episode Length"] = (sumPtr[1] > 0.f) ? (1.f / sumPtr[1]) : 0.f;
-					report["GAE/Avg Return"] = sumPtr[2];
-					report["GAE/Avg Advantage"] = rawAdvAbsMean;
-					report["GAE/Avg Val Target"] = sumPtr[3];
+					if (gaeStats.valid) {
+						report["Average Step Reward"] = gaeStats.avgStepReward;
+						report["Collected Timesteps"] = stepsCollected;
+						report["Episode Length"] = (gaeStats.normalTermFrac > 0.f) ? (1.f / gaeStats.normalTermFrac) : 0.f;
+						report["GAE/Avg Return"] = gaeStats.avgAbsReturn;
+						report["GAE/Avg Advantage"] = rawAdvAbsMean;
+						report["GAE/Avg Val Target"] = gaeStats.avgAbsTargetVal;
+					} else {
+						// Batched scalar readback
+						torch::Tensor summaryGPU = torch::stack({
+							experience.active.rewards.mean(),
+							(experience.active.terminals == (uint8_t)RLGC::TerminalType::NORMAL).to(torch::kFloat32).mean(),
+							experience.active.returns.abs().mean(),
+							experience.active.targetValues.abs().mean()
+						}).cpu();
+						const float* sumPtr = summaryGPU.const_data_ptr<float>();
+						report["Average Step Reward"] = sumPtr[0];
+						report["Collected Timesteps"] = stepsCollected;
+						report["Episode Length"] = (sumPtr[1] > 0.f) ? (1.f / sumPtr[1]) : 0.f;
+						report["GAE/Avg Return"] = sumPtr[2];
+						report["GAE/Avg Advantage"] = rawAdvAbsMean;
+						report["GAE/Avg Val Target"] = sumPtr[3];
+					}
 				}
 
 				Timer learnTimer = {};
@@ -1053,20 +1126,19 @@ void GGL::Learner::Start() {
 				iterationsThisRun++;
 				report["Total Iterations"] = totalIterations;
 
-				if (versionMgr)
+				const bool stopRequestedEarly = saveQueued->load(std::memory_order_acquire) || (g_signalStopRequested != 0);
+				if (versionMgr && !stopRequestedEarly)
 					versionMgr->OnIteration(ppo, report, totalTimesteps, prevTimesteps, obsStat, config.maxObsMeanRange, config.minObsSTD);
 
 				const bool reachedTimestepLimit = config.maxTotalTimesteps > 0 && (int64_t)totalTimesteps >= config.maxTotalTimesteps;
 				const bool reachedIterationLimit = config.maxIterations > 0 && iterationsThisRun >= config.maxIterations;
-				const bool shouldStop = reachedTimestepLimit || reachedIterationLimit || saveQueued->load(std::memory_order_acquire);
+				const bool stopRequested = stopRequestedEarly || saveQueued->load(std::memory_order_acquire) || (g_signalStopRequested != 0);
+				const bool shouldStop = reachedTimestepLimit || reachedIterationLimit || stopRequested;
 
 				if (!config.checkpointFolder.empty()) {
 					if ((totalTimesteps / config.tsPerSave > prevTimesteps / config.tsPerSave) || shouldStop)
 						Save();
 				}
-
-				if (saveQueued->load(std::memory_order_acquire))
-					exit(0);
 
 				report.Finish();
 				if (metricSender)
@@ -1098,8 +1170,11 @@ void GGL::Learner::Start() {
 					}
 				);
 
-				if (shouldStop)
+				if (shouldStop) {
+					envSet->Sync();
+					saveQueued->store(true, std::memory_order_release);
 					return;
+				}
 			}
 		} catch (std::exception& e) {
 			RG_ERR_CLOSE("Exception thrown during main learner loop: " << e.what());
@@ -1114,6 +1189,7 @@ void GGL::Learner::Start() {
 void GGL::Learner::StartCPU() {
 	try {
 		EnforceStrictFP32();
+		InstallStopSignalHandlers();
 
 		auto saveQueued = std::make_shared<std::atomic<bool>>(false);
 		std::thread keyPressThread;
@@ -1152,6 +1228,15 @@ void GGL::Learner::StartCPU() {
 		std::vector<float> returnSampleScratch;
 		torch::Tensor normLastObsBuf = obsStat ? torch::empty({ numPlayers, obsSize }, torch::kFloat32) : torch::Tensor();
 		const int learnTorchThreads = std::max(1, (int)std::thread::hardware_concurrency());
+
+		std::vector<std::string> cpuCachedRewardNames;
+		std::vector<AvgTracker> cpuCachedRewardTrackers;
+		if (!envSet->rewards.empty() && !envSet->rewards[0].empty()) {
+			cpuCachedRewardNames.reserve(envSet->rewards[0].size());
+			for (const auto& wr : envSet->rewards[0])
+				cpuCachedRewardNames.push_back("Rewards/" + wr.reward->GetName());
+			cpuCachedRewardTrackers.resize(cpuCachedRewardNames.size());
+		}
 
 		// Write initial post-reset obs and masks directly into step 0
 		RLGC::GroupStepBuffers initBufs{};
@@ -1259,19 +1344,42 @@ void GGL::Learner::StartCPU() {
 						envSet->ResetAndStepFirstHalf(stepBufs, false);
 						envStepTime += postStepTimer.Elapsed();
 					}
+				} else if (fusedStepCallback) {
+					fusedStepCallback(this, (int64_t)numPlayers, report);
 				}
 
 				if (config.addRewardsToMetrics && (Math::RandInt(0, config.rewardSampleRandInterval) == 0)) {
 					int numSamples = RS_MIN(numArenas, config.maxRewardSamples);
-					std::unordered_map<std::string, AvgTracker> avgRewards;
-					for (int i = 0; i < numSamples; i++) {
-						int arenaIdx = Math::RandInt(0, numArenas);
-						auto& prevRewards = envSet->state.lastRewards[arenaIdx];
-						for (int j = 0; j < (int)envSet->rewards[arenaIdx].size(); j++)
-							avgRewards[envSet->rewards[arenaIdx][j].reward->GetName()] += prevRewards[j];
+					if (!cpuCachedRewardTrackers.empty()) {
+						for (auto& tr : cpuCachedRewardTrackers)
+							tr.Reset();
+						bool uniformCount = true;
+						for (int i = 0; i < numSamples; i++) {
+							int arenaIdx = Math::RandInt(0, numArenas);
+							auto& prevRewards = envSet->state.lastRewards[arenaIdx];
+							if (prevRewards.size() != cpuCachedRewardTrackers.size()) {
+								uniformCount = false;
+								break;
+							}
+							for (size_t j = 0; j < prevRewards.size(); j++)
+								cpuCachedRewardTrackers[j] += prevRewards[j];
+						}
+						if (uniformCount) {
+							for (size_t j = 0; j < cpuCachedRewardTrackers.size(); j++)
+								if (cpuCachedRewardTrackers[j].count > 0)
+									report.AddAvg(cpuCachedRewardNames[j], cpuCachedRewardTrackers[j].Get());
+						} else {
+							std::unordered_map<std::string, AvgTracker> avgRewards;
+							for (int i = 0; i < numSamples; i++) {
+								int arenaIdx = Math::RandInt(0, numArenas);
+								auto& prevRewards = envSet->state.lastRewards[arenaIdx];
+								for (int j = 0; j < (int)envSet->rewards[arenaIdx].size(); j++)
+									avgRewards[envSet->rewards[arenaIdx][j].reward->GetName()] += prevRewards[j];
+							}
+							for (auto& pair : avgRewards)
+								report.AddAvg("Rewards/" + pair.first, pair.second.Get());
+						}
 					}
-					for (auto& pair : avgRewards)
-						report.AddAvg("Rewards/" + pair.first, pair.second.Get());
 				}
 			}
 
@@ -1385,20 +1493,19 @@ void GGL::Learner::StartCPU() {
 			iterationsThisRun++;
 			report["Total Iterations"] = totalIterations;
 
-			if (versionMgr)
+			const bool stopRequestedEarly = saveQueued->load(std::memory_order_acquire) || (g_signalStopRequested != 0);
+			if (versionMgr && !stopRequestedEarly)
 				versionMgr->OnIteration(ppo, report, totalTimesteps, prevTimesteps, obsStat, config.maxObsMeanRange, config.minObsSTD);
 
 			const bool reachedTimestepLimit = config.maxTotalTimesteps > 0 && (int64_t)totalTimesteps >= config.maxTotalTimesteps;
 			const bool reachedIterationLimit = config.maxIterations > 0 && iterationsThisRun >= config.maxIterations;
-			const bool shouldStop = reachedTimestepLimit || reachedIterationLimit || saveQueued->load(std::memory_order_acquire);
+			const bool stopRequested = stopRequestedEarly || saveQueued->load(std::memory_order_acquire) || (g_signalStopRequested != 0);
+			const bool shouldStop = reachedTimestepLimit || reachedIterationLimit || stopRequested;
 
 			if (!config.checkpointFolder.empty()) {
 				if ((totalTimesteps / config.tsPerSave > prevTimesteps / config.tsPerSave) || shouldStop)
 					Save();
 			}
-
-			if (saveQueued->load(std::memory_order_acquire))
-				exit(0);
 
 			report.Finish();
 			if (metricSender)
@@ -1430,8 +1537,10 @@ void GGL::Learner::StartCPU() {
 				}
 			);
 
-			if (shouldStop)
+			if (shouldStop) {
+				saveQueued->store(true, std::memory_order_release);
 				return;
+			}
 		}
 	} catch (std::exception& e) {
 		RG_ERR_CLOSE("Exception thrown during CPU learner loop: " << e.what());
@@ -1440,6 +1549,7 @@ void GGL::Learner::StartCPU() {
 
 void GGL::Learner::StartRender() {
 	try {
+		InstallStopSignalHandlers();
 		auto saveQueued = std::make_shared<std::atomic<bool>>(false);
 		std::thread keyPressThread;
 		StartQuitKeyThread(saveQueued, keyPressThread);
@@ -1501,10 +1611,11 @@ void GGL::Learner::StartRender() {
 				renderSender->Send(envSet->state.gameStates[0]);
 			}
 
-			if (saveQueued->load(std::memory_order_acquire)) {
+			if (saveQueued->load(std::memory_order_acquire) || (g_signalStopRequested != 0)) {
 				if (!config.checkpointFolder.empty())
 					Save();
-				exit(0);
+				saveQueued->store(true, std::memory_order_release);
+				return;
 			}
 		}
 	} catch (std::exception& e) {
@@ -1517,7 +1628,7 @@ void GGL::Learner::SetPolicyTemperature(float temp) {
 		return;
 	config.ppo.policyTemperature = temp;
 	if (ppo)
-		ppo->config.policyTemperature = temp;
+		ppo->SetPolicyTemperature(temp);
 }
 
 void GGL::Learner::SetLearningRates(float policyLR, float criticLR) {

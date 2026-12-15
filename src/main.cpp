@@ -42,6 +42,25 @@ namespace {
 		float gamma;
 	};
 
+	struct ArenaCachedMetric {
+		std::string name;
+		std::string blueMeanPrefix;
+		std::string blueEpTotalPrefix;
+		std::string blueSharePrefix;
+		std::string orangeMeanPrefix;
+		std::string orangeEpTotalPrefix;
+		std::string orangeSharePrefix;
+		EpisodeMetricReward* metric = nullptr;
+	};
+
+	struct PendingArenaStepRecord {
+		int numPlayers = 0;
+		bool terminal = false;
+		bool goalScored = false;
+		float ballSpeed = 0.f;
+		std::vector<Carnage::Metrics::EpisodeRewardStats> episodeStats;
+	};
+
 	struct TrainingRuntime {
 		Carnage::Training::GameMode mode = Carnage::Training::GameMode::OneVOne;
 		uint64_t modeStartTimesteps = 0;
@@ -51,6 +70,8 @@ namespace {
 		std::filesystem::path rewardMetricsPath;
 		uint64_t rewardMetricsInterval = Carnage::Training::kRewardMetricsIntervalTimesteps;
 		Carnage::Metrics::RewardIntervalAccumulator rewardMetrics;
+		std::vector<std::vector<ArenaCachedMetric>> arenaMetrics;
+		std::vector<PendingArenaStepRecord> pendingArenaRecords;
 	} runtime;
 
 	const char* ModeName(Carnage::Training::GameMode mode) {
@@ -324,46 +345,49 @@ namespace {
 		return startStep;
 	}
 
-	void AppendRewardEpisodeMetrics(
-		Learner* learner,
-		const GameState&,
-		size_t arenaIndex,
-		Report& report
-	) {
-		if (learner->envSet->state.terminals[arenaIndex] == TerminalType::NOT_TERMINAL)
-			return;
-
-		struct EpisodeMetricSample {
-			std::string name;
-			Carnage::Metrics::EpisodeRewardStats stats;
-		};
-		std::vector<EpisodeMetricSample> samples;
-		std::array<double, 2> teamAbsoluteTotals = {};
-
-		for (auto& weighted : learner->envSet->rewards[arenaIndex]) {
-			auto* metric = dynamic_cast<EpisodeMetricReward*>(weighted.reward);
-			if (!metric)
-				continue;
-			auto episodeStats = metric->TakeEpisodeStats();
-			runtime.rewardMetrics.AddEpisode(metric->GetName(), episodeStats);
-			for (int teamIndex = 0; teamIndex < 2; teamIndex++)
-				teamAbsoluteTotals[teamIndex] += episodeStats.teams[teamIndex].weightedAbsoluteTotal;
-			samples.push_back({ metric->GetName(), episodeStats });
-		}
-
-		for (const auto& sample : samples) {
-			for (int teamIndex = 0; teamIndex < 2; teamIndex++) {
-				const auto& stats = sample.stats.teams[teamIndex];
-				if (!stats.sampleCount)
+	void InitArenaMetricCache(Learner* learner) {
+		const size_t numArenas = learner->envSet->arenas.size();
+		runtime.arenaMetrics.assign(numArenas, {});
+		runtime.pendingArenaRecords.assign(numArenas, {});
+		for (size_t i = 0; i < numArenas; i++) {
+			auto& dst = runtime.arenaMetrics[i];
+			const auto& rewVec = learner->envSet->rewards[i];
+			dst.reserve(rewVec.size());
+			for (const auto& weighted : rewVec) {
+				auto* metric = dynamic_cast<EpisodeMetricReward*>(weighted.reward);
+				if (!metric)
 					continue;
-				const std::string prefix = "Rewards/" + sample.name + "/" + (teamIndex == 0 ? "Blue" : "Orange") + "/";
-				report.AddAvg(prefix + "MeanPerPlayerStep", stats.MeanPerPlayerStep());
-				report.AddAvg(prefix + "EpisodeTotalPerPlayer", stats.EpisodeTotalPerPlayer());
-				report.AddAvg(prefix + "ShareAbsoluteReward", teamAbsoluteTotals[teamIndex] > 0
-					? stats.weightedAbsoluteTotal / teamAbsoluteTotals[teamIndex]
-					: 0);
+				ArenaCachedMetric cached;
+				cached.name = metric->GetName();
+				const std::string bluePrefix = "Rewards/" + cached.name + "/Blue/";
+				const std::string orangePrefix = "Rewards/" + cached.name + "/Orange/";
+				cached.blueMeanPrefix = bluePrefix + "MeanPerPlayerStep";
+				cached.blueEpTotalPrefix = bluePrefix + "EpisodeTotalPerPlayer";
+				cached.blueSharePrefix = bluePrefix + "ShareAbsoluteReward";
+				cached.orangeMeanPrefix = orangePrefix + "MeanPerPlayerStep";
+				cached.orangeEpTotalPrefix = orangePrefix + "EpisodeTotalPerPlayer";
+				cached.orangeSharePrefix = orangePrefix + "ShareAbsoluteReward";
+				cached.metric = metric;
+				dst.push_back(std::move(cached));
 			}
+			runtime.pendingArenaRecords[i].episodeStats.reserve(dst.size());
 		}
+	}
+
+	void RecordArenaStepHook(int arenaIdx, uint8_t finalTerm, const GameState& state) {
+		auto& rec = runtime.pendingArenaRecords[arenaIdx];
+		rec.numPlayers = static_cast<int>(state.players.size());
+		rec.terminal = (finalTerm != TerminalType::NOT_TERMINAL);
+		rec.goalScored = state.goalScored;
+		rec.episodeStats.clear();
+		if (rec.terminal) {
+			const auto& metrics = runtime.arenaMetrics[arenaIdx];
+			rec.episodeStats.resize(metrics.size());
+			for (size_t k = 0; k < metrics.size(); k++)
+				rec.episodeStats[k] = metrics[k].metric->TakeEpisodeStats();
+		}
+		if (rec.goalScored)
+			rec.ballSpeed = state.ball.vel.Length();
 	}
 
 	void FlushRewardInterval(uint64_t boundaryTimesteps) {
@@ -392,12 +416,39 @@ namespace {
 		}
 	}
 
-	void StepCallback(Learner* learner, const std::vector<GameState>& states, Report& report) {
+	void FusedStepCallback(Learner* learner, int64_t, Report& report) {
 		uint64_t collectedTimesteps = 0;
-		for (size_t i = 0; i < states.size(); i++) {
+		const size_t numArenas = runtime.pendingArenaRecords.size();
+		for (size_t i = 0; i < numArenas; i++) {
+			const auto& rec = runtime.pendingArenaRecords[i];
 			const uint64_t previousTimesteps = runtime.countedTimesteps + collectedTimesteps;
-			collectedTimesteps += states[i].players.size();
-			AppendRewardEpisodeMetrics(learner, states[i], i, report);
+			collectedTimesteps += static_cast<uint64_t>(rec.numPlayers);
+
+			if (rec.terminal) {
+				const auto& metrics = runtime.arenaMetrics[i];
+				std::array<double, 2> teamAbsoluteTotals = {};
+				const size_t n = std::min(metrics.size(), rec.episodeStats.size());
+				for (size_t k = 0; k < n; k++) {
+					const auto& episodeStats = rec.episodeStats[k];
+					runtime.rewardMetrics.AddEpisode(metrics[k].name, episodeStats);
+					for (int teamIndex = 0; teamIndex < 2; teamIndex++)
+						teamAbsoluteTotals[teamIndex] += episodeStats.teams[teamIndex].weightedAbsoluteTotal;
+				}
+				for (size_t k = 0; k < n; k++) {
+					for (int teamIndex = 0; teamIndex < 2; teamIndex++) {
+						const auto& stats = rec.episodeStats[k].teams[teamIndex];
+						if (!stats.sampleCount)
+							continue;
+						const bool isBlue = (teamIndex == 0);
+						report.AddAvg(isBlue ? metrics[k].blueMeanPrefix : metrics[k].orangeMeanPrefix, stats.MeanPerPlayerStep());
+						report.AddAvg(isBlue ? metrics[k].blueEpTotalPrefix : metrics[k].orangeEpTotalPrefix, stats.EpisodeTotalPerPlayer());
+						report.AddAvg(isBlue ? metrics[k].blueSharePrefix : metrics[k].orangeSharePrefix, teamAbsoluteTotals[teamIndex] > 0
+							? stats.weightedAbsoluteTotal / teamAbsoluteTotals[teamIndex]
+							: 0);
+					}
+				}
+			}
+
 			const uint64_t currentTimesteps = runtime.countedTimesteps + collectedTimesteps;
 			Carnage::Metrics::ForEachCrossedIntervalBoundary(
 				previousTimesteps,
@@ -405,9 +456,10 @@ namespace {
 				runtime.rewardMetricsInterval,
 				FlushRewardInterval
 			);
-			if (states[i].goalScored) {
+
+			if (rec.goalScored) {
 				report.AddAvg("Game/Goal Scored", 1.f);
-				report.AddAvg("Game/Goal Speed", states[i].ball.vel.Length());
+				report.AddAvg("Game/Goal Speed", rec.ballSpeed);
 			}
 		}
 
@@ -665,7 +717,9 @@ int main(int argc, char* argv[]) {
 	config.ppo.policy.optimType = ModelOptimType::ADAM;
 	config.ppo.critic.optimType = ModelOptimType::ADAM;
 
-	Learner learner(envCreateFunc, config, StepCallback);
+	Learner learner(envCreateFunc, config);
+	InitArenaMetricCache(&learner);
+	learner.SetFusedStepHooks(RecordArenaStepHook, FusedStepCallback);
 	runtime.countedTimesteps = learner.totalTimesteps;
 	if (phase == 2) {
 		learner.SetPolicyTemperature(Carnage::Training::Phase2PolicyTemperature(runtime.countedTimesteps));
