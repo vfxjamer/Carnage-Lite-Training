@@ -1156,9 +1156,9 @@ void RLGC::EnvSet::StepGroupSecondHalf(int groupIdx, const GroupStepBuffers& buf
 			auto& gs = rgpuBackend->groups[groupIdx];
 			const auto& eg = groups[groupIdx];
 			rgpuBackend->StepSecondHalfGroupSimOnly(gs, *this, eg.playerStart, &bufs, nullptr);
-			const float ssThreshSq = ComputeSupersonicThreshSq(gs);
+			const float ssThreshSq = rgpuBackend->ComputeSupersonicThreshSq(gs);
 			g_ThreadPool.StartBatchedJobsRange(eg.arenaStart, eg.NumArenas(), [this, &gs, eg, bufs, writePostObsOnTerminal, ssThreshSq](int arenaIdx) {
-				UnpackArenaFromHost(gs, *this, arenaIdx, ssThreshSq);
+				rgpuBackend->UnpackArenaFromHost(gs, *this, arenaIdx, ssThreshSq);
 				EvaluatePostStepArena(arenaIdx, eg.playerStart, &bufs, writePostObsOnTerminal);
 			}, false);
 		}
@@ -1282,14 +1282,14 @@ void RLGC::EnvSet::AdvanceRangeFused(
 		if (gIdx >= 0) {
 			auto& rg = rgpuBackend->groups[gIdx];
 			rgpuBackend->StepSecondHalfGroupSimOnly(rg, *this, playerOffset, &bufs, nullptr);
-			const float ssThreshSq = ComputeSupersonicThreshSq(rg);
+			const float ssThreshSq = rgpuBackend->ComputeSupersonicThreshSq(rg);
 
 			std::fill(rg.dirtyResetMask.begin(), rg.dirtyResetMask.end(), 0);
 			g_ThreadPool.StartBatchedJobsRange(
 				arenaStart,
 				arenaCount,
 				[=, &truncCount, &rg](int arenaIdx) {
-					UnpackArenaFromHost(rg, *this, arenaIdx, ssThreshSq);
+					rgpuBackend->UnpackArenaFromHost(rg, *this, arenaIdx, ssThreshSq);
 					EvaluatePostStepArena(arenaIdx, playerOffset, &bufs, writePostObsOnTerminal);
 
 					const uint8_t envTerm = state.terminals[arenaIdx];
@@ -1471,9 +1471,9 @@ void RLGC::EnvSet::StepSecondHalf(const IList& actionIndices, bool async) {
 		for (int g = 0; g < rgpuBackend->numGroups; g++) {
 			auto& rg = rgpuBackend->groups[g];
 			rgpuBackend->StepSecondHalfGroupSimOnly(rg, *this, 0, nullptr, actPtr);
-			const float ssThreshSq = ComputeSupersonicThreshSq(rg);
+			const float ssThreshSq = rgpuBackend->ComputeSupersonicThreshSq(rg);
 			g_ThreadPool.StartBatchedJobsRange(rg.arenaStart, rg.numArenas, [this, &rg, ssThreshSq](int arenaIdx) {
-				UnpackArenaFromHost(rg, *this, arenaIdx, ssThreshSq);
+				rgpuBackend->UnpackArenaFromHost(rg, *this, arenaIdx, ssThreshSq);
 				EvaluatePostStepArena(arenaIdx, 0, nullptr, true);
 			}, false);
 		}

@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <thread>
 #ifdef RG_CUDA_SUPPORT
 #include <cuda_runtime_api.h>

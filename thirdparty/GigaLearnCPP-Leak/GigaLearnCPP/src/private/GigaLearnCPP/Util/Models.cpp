@@ -6,6 +6,7 @@
 #include <torch/nn/modules/linear.h>
 #include <cmath>
 #include <cstring>
+#include <optional>
 #ifdef RG_CUDA_SUPPORT
 #include <c10/cuda/CUDAGuard.h>
 #endif
