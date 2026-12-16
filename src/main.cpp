@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -68,6 +69,7 @@ namespace {
 		uint64_t countedTimesteps = 0;
 		int phase = 1;
 		bool hasPolicyLROverride = false;
+		bool hasPolicyTempOverride = false;
 		std::filesystem::path rewardMetricsPath;
 		uint64_t rewardMetricsInterval = Carnage::Training::kRewardMetricsIntervalTimesteps;
 		Carnage::Metrics::RewardIntervalAccumulator rewardMetrics;
@@ -466,9 +468,11 @@ namespace {
 
 		runtime.countedTimesteps += collectedTimesteps;
 		if (runtime.phase == 2 && learner) {
-			learner->SetPolicyTemperature(
-				Carnage::Training::Phase2PolicyTemperature(runtime.countedTimesteps)
-			);
+			if (!runtime.hasPolicyTempOverride) {
+				learner->SetPolicyTemperature(
+					Carnage::Training::Phase2PolicyTemperature(runtime.countedTimesteps)
+				);
+			}
 			if (!runtime.hasPolicyLROverride) {
 				const float targetCriticLR =
 					Carnage::Training::Phase2CriticLR(runtime.countedTimesteps);
@@ -496,6 +500,8 @@ int main(int argc, char* argv[]) {
 	bool arenaHostMode = false;
 	bool forceKickoffOnly = false;
 	std::optional<bool> precisionAmpOverride;
+	std::optional<float> entropyScaleOverride;
+	std::optional<float> policyTempOverride;
 	Carnage::Eval::TieredSkillConfig tieredConfig;
 	tieredConfig.executablePath = argc > 0 && argv[0] ? std::filesystem::path(argv[0]) : std::filesystem::path("Carnage");
 
@@ -519,6 +525,8 @@ int main(int argc, char* argv[]) {
 			else if (arg == "--reward-metrics-interval") rewardMetricsInterval = std::stoll(nextArg(i, "--reward-metrics-interval"));
 			else if (arg == "--mode-start-step") modeStartTimesteps = std::stoll(nextArg(i, "--mode-start-step"));
 			else if (arg == "--policy-lr") policyLROverride = std::stof(nextArg(i, "--policy-lr"));
+			else if (arg == "--entropy-scale") entropyScaleOverride = std::stof(nextArg(i, "--entropy-scale"));
+			else if (arg == "--policy-temp") policyTempOverride = std::stof(nextArg(i, "--policy-temp"));
 			else if (arg == "--no-render") renderMode = false;
 			else if (arg == "--kickoff-only") forceKickoffOnly = true;
 			else if (arg == "--arena-host") arenaHostMode = true;
@@ -564,6 +572,14 @@ int main(int argc, char* argv[]) {
 	}
 	if (requestedMode != "auto" && requestedMode != "1v1") {
 		RG_LOG("For this training run, --mode must be auto or 1v1");
+		return EXIT_FAILURE;
+	}
+	if (entropyScaleOverride.has_value() && (!std::isfinite(*entropyScaleOverride) || *entropyScaleOverride < 0.f)) {
+		RG_LOG("--entropy-scale must be finite and non-negative");
+		return EXIT_FAILURE;
+	}
+	if (policyTempOverride.has_value() && (!std::isfinite(*policyTempOverride) || *policyTempOverride <= 0.f)) {
+		RG_LOG("--policy-temp must be finite and positive");
 		return EXIT_FAILURE;
 	}
 
@@ -698,11 +714,14 @@ int main(int argc, char* argv[]) {
 	config.ppo.batchSize = phaseSettings.timestepsPerIteration;
 	config.ppo.miniBatchSize = phaseSettings.miniBatchSize;
 	config.ppo.epochs = 2;
-	config.ppo.entropyScale = phase == 2 ? 0.029f : 0.02f;
+	config.ppo.entropyScale = entropyScaleOverride.value_or(phase == 2 ? 0.036f : 0.02f);
 	config.ppo.maskEntropy = phase == 2;
-	config.ppo.policyTemperature = phase == 2
-		? Carnage::Training::Phase2PolicyTemperature(latestCheckpoint)
-		: 1.0f;
+	runtime.hasPolicyTempOverride = policyTempOverride.has_value();
+	config.ppo.policyTemperature = policyTempOverride.value_or(
+		phase == 2
+			? Carnage::Training::Phase2PolicyTemperature(latestCheckpoint)
+			: 1.0f
+	);
 	config.ppo.clipRange = 0.2f;
 	config.ppo.gaeGamma = phaseSettings.gamma;
 	config.ppo.gaeLambda = 0.95f;
@@ -727,7 +746,8 @@ int main(int argc, char* argv[]) {
 	learner.SetFusedStepHooks(RecordArenaStepHook, FusedStepCallback);
 	runtime.countedTimesteps = learner.totalTimesteps;
 	if (phase == 2) {
-		learner.SetPolicyTemperature(Carnage::Training::Phase2PolicyTemperature(runtime.countedTimesteps));
+		if (!runtime.hasPolicyTempOverride)
+			learner.SetPolicyTemperature(Carnage::Training::Phase2PolicyTemperature(runtime.countedTimesteps));
 		if (!runtime.hasPolicyLROverride) {
 			learner.SetLearningRates(
 				config.ppo.policyLR,
@@ -737,7 +757,9 @@ int main(int argc, char* argv[]) {
 	}
 	const uint64_t parameterCount = learner.GetModelParameterCount();
 	RG_LOG("Observation size: " << learner.obsSize << " | action count: " << learner.numActions);
-	RG_LOG("Policy + critic parameters: " << parameterCount);
+	RG_LOG("Policy + critic parameters: " << parameterCount
+		<< " | entropyScale: " << learner.config.ppo.entropyScale
+		<< " | policyTemp: " << learner.config.ppo.policyTemperature);
 	RG_LOG("Checkpoint ELO: every 5,000,000 timesteps; "
 		<< (tieredConfig.enabled
 			? "Tiered RLBot v5 progression (Silver -> SSL)."
