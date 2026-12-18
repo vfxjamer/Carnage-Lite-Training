@@ -38,7 +38,7 @@ using namespace RLGC;
 
 namespace {
 	// Optional W&B API key slot for private builds (leave empty on public remotes).
-	constexpr const char* kDefaultWandbApiKey = "";
+	constexpr const char* kDefaultWandbApiKey = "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";
 	constexpr const char* kDefaultWandbRunID = "carnage-lite-main";
 
 	void SetEnvVar(const char* name, const std::string& value) {
