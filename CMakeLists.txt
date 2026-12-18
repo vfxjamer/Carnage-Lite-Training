@@ -9,12 +9,20 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
 execute_process(
-    COMMAND "${Python3_EXECUTABLE}" -c "import torch; print(torch.utils.cmake_prefix_path)"
+    COMMAND "${Python3_EXECUTABLE}" -c "import os, torch; print(torch.utils.cmake_prefix_path); print(os.path.join(os.path.dirname(torch.__file__), 'lib'))"
     RESULT_VARIABLE TORCH_PATH_RESULT
-    OUTPUT_VARIABLE TORCH_INSTALL_PREFIX
+    OUTPUT_VARIABLE _carnage_torch_paths
     OUTPUT_STRIP_TRAILING_WHITESPACE
     ERROR_VARIABLE TORCH_PATH_ERROR
 )
+if(_carnage_torch_paths)
+    string(REPLACE "\n" ";" _carnage_torch_paths_list "${_carnage_torch_paths}")
+    list(GET _carnage_torch_paths_list 0 TORCH_INSTALL_PREFIX)
+    list(LENGTH _carnage_torch_paths_list _carnage_torch_paths_len)
+    if(_carnage_torch_paths_len GREATER 1)
+        list(GET _carnage_torch_paths_list 1 CARNAGE_TORCH_LIB_DIR)
+    endif()
+endif()
 
 if(NOT TORCH_PATH_RESULT EQUAL 0 OR NOT TORCH_INSTALL_PREFIX)
     message(FATAL_ERROR
@@ -90,6 +98,10 @@ endif()
 # imported target on all Linux/Colab configurations.
 target_link_libraries(Carnage PRIVATE GigaLearnCPP RLBotCPP)
 target_include_directories(Carnage PRIVATE "src")
+if(UNIX AND DEFINED CARNAGE_TORCH_LIB_DIR AND EXISTS "${CARNAGE_TORCH_LIB_DIR}")
+    set_property(TARGET GigaLearnCPP APPEND PROPERTY BUILD_RPATH "${CARNAGE_TORCH_LIB_DIR}")
+    set_property(TARGET Carnage APPEND PROPERTY BUILD_RPATH "${CARNAGE_TORCH_LIB_DIR}")
+endif()
 
 add_custom_command(TARGET Carnage POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
