@@ -37,6 +37,17 @@ using namespace GGL;
 using namespace RLGC;
 
 namespace {
+	// Optional W&B API key slot for private builds (leave empty on public remotes).
+	constexpr const char* kDefaultWandbApiKey = "";
+
+	void SetEnvVar(const char* name, const std::string& value) {
+#ifdef _WIN32
+		_putenv_s(name, value.c_str());
+#else
+		setenv(name, value.c_str(), 1);
+#endif
+	}
+
 	struct PhaseSettings {
 		int64_t timestepsPerIteration;
 		int64_t miniBatchSize;
@@ -466,6 +477,7 @@ int main(int argc, char* argv[]) {
 	std::string wandbProject = "Carnage-Lite-Training";
 	std::string wandbRunName = "Carnage-Lite-Training";
 	std::string wandbRunID;
+	std::string wandbApiKey;
 	std::optional<bool> precisionAmpOverride;
 	std::optional<float> entropyScaleOverride;
 	std::optional<float> policyTempOverride;
@@ -502,6 +514,7 @@ int main(int argc, char* argv[]) {
 			else if (arg == "--wandb-project") wandbProject = nextArg(i, "--wandb-project");
 			else if (arg == "--wandb-run") wandbRunName = nextArg(i, "--wandb-run");
 			else if (arg == "--wandb-id") wandbRunID = nextArg(i, "--wandb-id");
+			else if (arg == "--wandb-key") wandbApiKey = nextArg(i, "--wandb-key");
 			else if (arg == "--csv-metrics") writeCsvMetrics = true;
 			else if (arg == "--arena-host") arenaHostMode = true;
 			else if (arg == "--tiered-elo") tieredConfig.enabled = true;
@@ -622,11 +635,16 @@ int main(int argc, char* argv[]) {
 			: "")
 		<< " | checkpoint step: " << latestCheckpoint);
 
-#ifdef _WIN32
-	_putenv_s("ROCKETGPU_COLLISION_MESH_DIR", meshesPath.c_str());
-#else
-	setenv("ROCKETGPU_COLLISION_MESH_DIR", meshesPath.c_str(), 1);
-#endif
+	if (!disableWandb) {
+		const char* envApiKey = std::getenv("WANDB_API_KEY");
+		const bool hasEnvApiKey = (envApiKey && envApiKey[0] != '\0');
+		if (!wandbApiKey.empty()) {
+			SetEnvVar("WANDB_API_KEY", wandbApiKey);
+		} else if (!hasEnvApiKey && kDefaultWandbApiKey[0] != '\0') {
+			SetEnvVar("WANDB_API_KEY", kDefaultWandbApiKey);
+		}
+	}
+	SetEnvVar("ROCKETGPU_COLLISION_MESH_DIR", meshesPath);
 	RocketSim::Init(meshesPath);
 
 	const uint64_t runMaxTimesteps = Carnage::Training::BoundedRunTimesteps(maxTotalTimesteps);
