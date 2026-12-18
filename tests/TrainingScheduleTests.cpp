@@ -63,8 +63,9 @@ int main() {
 	CHECK(ModeAt(0) == GameMode::OneVOne);
 	CHECK(ModeAt(kOneVOneTimesteps - 1) == GameMode::OneVOne);
 	CHECK(ModeAt(kOneVOneTimesteps) == GameMode::TwoVTwo);
-	CHECK(IsNumericCheckpointName("5000000"));
-	CHECK(!IsNumericCheckpointName("5000000.tmp"));
+	CHECK(kCheckpointTimesteps == 25'000'000ULL);
+	CHECK(IsNumericCheckpointName("25000000"));
+	CHECK(!IsNumericCheckpointName("25000000.tmp"));
 	CHECK(!IsNumericCheckpointName(""));
 
 	CHECK(!CrossedCheckpoint(0, kCheckpointTimesteps - 1, kCheckpointTimesteps));

@@ -15,7 +15,7 @@ namespace Carnage::Training {
 	inline constexpr std::uint64_t kPhase1Timesteps = 100'000'000ULL;
 	inline constexpr std::uint64_t kPhase1_5Timesteps = 10'000'000'000ULL;
 	inline constexpr std::uint64_t kCurrentRunTimesteps = 30'000'000'000ULL;
-	inline constexpr std::uint64_t kCheckpointTimesteps = 5'000'000ULL;
+	inline constexpr std::uint64_t kCheckpointTimesteps = 25'000'000ULL;
 	inline constexpr std::uint64_t kRewardMetricsIntervalTimesteps = 5'000'000ULL;
 
 	constexpr bool IsEnabledPhase(int phase) {

@@ -766,7 +766,7 @@ int main(int argc, char* argv[]) {
 			<< " | entropyScale: " << learner.config.ppo.entropyScale
 			<< " | policyTemp: " << learner.config.ppo.policyTemperature
 			<< " | wandb: " << (config.sendMetrics && !config.renderMode ? config.metricsProjectName : "off"));
-		RG_LOG("Checkpoint ELO: every 5,000,000 timesteps; "
+		RG_LOG("Checkpoint ELO: every 25,000,000 timesteps; "
 			<< (tieredConfig.enabled
 				? "Tiered RLBot v5 progression (Silver -> SSL)."
 				: "self-play ELO separated by game mode."));
