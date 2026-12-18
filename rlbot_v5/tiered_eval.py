@@ -47,7 +47,7 @@ def group_opponents_by_tier(opponents: Sequence[BotOpponent]) -> list[tuple[str,
 
 def run_progressive_gauntlet(
     tier_groups: Sequence[tuple[str, Sequence[BotOpponent]]],
-    play_game_fn: Callable[[BotOpponent, int], tuple[int, int]],
+    play_game_fn: Callable[[BotOpponent, int], tuple[int, int] | None],
     games_per_opponent: int = 2,
     advance_win_rate: float = 0.50,
     initial_elo: float = 450.0,
@@ -68,7 +68,10 @@ def run_progressive_gauntlet(
         for opp in bots:
             for game_idx in range(games_per_opponent):
                 carnage_team = game_idx % 2
-                carnage_goals, opp_goals = play_game_fn(opp, carnage_team)
+                score = play_game_fn(opp, carnage_team)
+                if score is None:
+                    break
+                carnage_goals, opp_goals = score
                 rec = MatchRecord(
                     opponent_key=opp.key,
                     opponent_name=opp.name,
@@ -80,6 +83,22 @@ def run_progressive_gauntlet(
                 )
                 tier_records.append(rec)
                 all_records.append(rec)
+
+        if not tier_records:
+            tier_outcomes.append(
+                {
+                    "tier": tier_name,
+                    "games": 0,
+                    "wins": 0,
+                    "draws": 0,
+                    "losses": 0,
+                    "goals_for": 0,
+                    "goals_against": 0,
+                    "win_rate": 0.0,
+                    "passed": False,
+                }
+            )
+            break
 
         tier_stats = summarize_by_tier(tier_records).get(tier_name, {})
         win_rate = float(tier_stats.get("win_rate", 0.0))
@@ -223,7 +242,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     host = ArenaHostClient(args.arena_bin, args.meshes, args.policy)
     try:
-        def _play_safe(opp: BotOpponent, team: int) -> tuple[int, int]:
+        def _play_safe(opp: BotOpponent, team: int) -> tuple[int, int] | None:
             try:
                 return host.play_match_with_rlbot_v5(
                     resolved_paths[opp.key],
@@ -231,8 +250,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     match_seconds=args.match_seconds,
                 )
             except Exception as exc:
-                print(f"[TieredELO] Match failed vs {opp.name} ({opp.tier}): {exc}", file=sys.stderr)
-                raise
+                print(f"[TieredELO] Skipping failed opponent {opp.name} ({opp.tier}): {exc}", file=sys.stderr)
+                return None
 
         eval_result = run_progressive_gauntlet(
             tier_groups=tier_groups,

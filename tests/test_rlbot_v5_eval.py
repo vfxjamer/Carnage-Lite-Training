@@ -263,6 +263,16 @@ class TestRLBotV5Eval(unittest.TestCase):
             self.assertFalse(ok_chronos)
             self.assertIn("GGLBot", reason_chronos)
 
+            # Shell wrapper around unbuilt GGLBot (`bash -lc ./run.sh`) -> skipped cleanly.
+            r_dir = root / "rain"
+            r_dir.mkdir()
+            (r_dir / "run.sh").write_text('#!/usr/bin/env bash\nexec "$SCRIPT_DIR/GGLBot" "$@"\n', encoding="utf-8")
+            r_toml = r_dir / "bot.toml"
+            r_toml.write_text('[settings]\nname = "Rain"\nrun_command_linux = "bash -lc ./run.sh"\n', encoding="utf-8")
+            ok_rain, reason_rain = is_opponent_launchable(r_toml, platform_name="posix")
+            self.assertFalse(ok_rain)
+            self.assertIn("GGLBot", reason_rain)
+
     def test_arena_host_wire_parse(self) -> None:
         pads = " ".join("1 0.00000" for _ in range(34))
         car = " ".join(["0.0"] * 12 + ["33.0", "0", "-1.0", "-1.0", "0", "0", "0", "0"])

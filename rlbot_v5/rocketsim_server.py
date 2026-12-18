@@ -331,27 +331,31 @@ def _rewrite_launch_command(
     if not cmd:
         for script_name in ("bot.py", "beastbot.py"):
             if (root_dir / script_name).is_file():
-                return f"{shlex.quote(sys.executable)} {script_name}", None
+                exe = subprocess.list2cmdline([sys.executable, script_name]) if plat == "nt" else f"{shlex.quote(sys.executable)} {script_name}"
+                return exe, None
         return "", "no run_command and no bot.py entry script"
-
-    if plat == "nt":
-        return cmd, None
 
     norm = cmd.replace("\\", "/")
     tokens = shlex.split(norm, posix=True)
     if not tokens:
         return "", "empty run_command"
 
+    def _join_cmd(parts: list[str]) -> str:
+        return subprocess.list2cmdline(parts) if plat == "nt" else shlex.join(parts)
+
     head = tokens[0]
     head_base = Path(head).name.lower()
 
     # Relative venv wrappers (`../venv/bin/python`, `..\venv\Scripts\python`) rarely
-    # exist in a freshly staged `/tmp/botpack`; fall back to active interpreter.
+    # exist in a freshly staged botpack; fall back to active interpreter.
     if head_base in ("python", "python3", "python.exe", "python3.exe"):
         resolved_py = (root_dir / head) if ("/" in head or "\\" in head) else None
-        if resolved_py is None or not resolved_py.is_file():
-            rebuilt = [sys.executable, *tokens[1:]]
-            return shlex.join(rebuilt), None
+        has_local_py = bool(
+            resolved_py is not None
+            and (resolved_py.is_file() or (plat == "nt" and resolved_py.with_suffix(".exe").is_file()))
+        )
+        if not has_local_py:
+            return _join_cmd([sys.executable, *tokens[1:]]), None
         return cmd, None
 
     if head_base == "uv":
@@ -360,10 +364,10 @@ def _rewrite_launch_command(
         # Fallback: extract `python ...` after `uv run` if present, or run the `.py` directly.
         if "python" in tokens:
             py_idx = tokens.index("python")
-            return shlex.join([sys.executable, *tokens[py_idx + 1:]]), None
+            return _join_cmd([sys.executable, *tokens[py_idx + 1:]]), None
         for idx, tok in enumerate(tokens):
             if tok.endswith(".py"):
-                return shlex.join([sys.executable, *tokens[idx:]]), None
+                return _join_cmd([sys.executable, *tokens[idx:]]), None
         return "", "uv is not installed and no Python script fallback found"
 
     if head_base == "dotnet":
@@ -371,11 +375,24 @@ def _rewrite_launch_command(
             return cmd, None
         return "", "dotnet SDK/runtime is not installed"
 
+    if plat == "nt":
+        if head_base == "cmd" and len(tokens) >= 3 and tokens[1].lower() == "/c":
+            bat_target = root_dir / tokens[2]
+            if not bat_target.exists():
+                return "", f"missing Windows launcher script: {bat_target.name}"
+            bat_text = bat_target.read_text(encoding="utf-8", errors="replace")
+            if "GGLBot.exe" in bat_text and not (root_dir / "GGLBot.exe").is_file():
+                return "", "missing Windows binary 'GGLBot.exe' (needs build)"
+        return cmd, None
+
     if head_base == "bash":
         if len(tokens) >= 3 and tokens[1] in ("-lc", "-c") and tokens[2].startswith("./"):
             target = root_dir / tokens[2][2:]
             if not target.exists():
                 return "", f"missing Linux launcher script: {target.name}"
+            sh_text = target.read_text(encoding="utf-8", errors="replace")
+            if "GGLBot" in sh_text and not (root_dir / "GGLBot").is_file():
+                return "", "missing Linux binary 'GGLBot' (needs build)"
         return cmd, None
 
     if head.lower().endswith(".exe"):
@@ -525,7 +542,20 @@ class ArenaHostClient:
         last_sent_ctrl = ControllerState()
 
         try:
-            conn, _ = srv.accept()
+            deadline = time.monotonic() + connect_timeout
+            srv.settimeout(min(0.5, connect_timeout))
+            while True:
+                try:
+                    conn, _ = srv.accept()
+                    break
+                except socket.timeout:
+                    rc = opp_proc.poll()
+                    if rc is not None:
+                        raise RuntimeError(f"Opponent '{opp_name}' exited before connecting (code {rc})")
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        raise TimeoutError(f"Timed out waiting for opponent '{opp_name}' to connect")
+                    srv.settimeout(min(0.5, remaining))
             conn.settimeout(connect_timeout)
 
             # Read initial ConnectionSettings packet from opponent.
