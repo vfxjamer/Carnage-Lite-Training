@@ -39,6 +39,7 @@ using namespace RLGC;
 namespace {
 	// Optional W&B API key slot for private builds (leave empty on public remotes).
 	constexpr const char* kDefaultWandbApiKey = "";
+	constexpr const char* kDefaultWandbRunID = "carnage-lite-main";
 
 	void SetEnvVar(const char* name, const std::string& value) {
 #ifdef _WIN32
@@ -591,10 +592,30 @@ int main(int argc, char* argv[]) {
 	runtime.countedTimesteps = latestCheckpoint;
 	runtime.rewardMetricsInterval = static_cast<uint64_t>(rewardMetricsInterval);
 	runtime.rewardMetricsPath = std::filesystem::path(saveDir) / "reward_episode_metrics.csv";
-	if (wandbRunID.empty()) {
-		if (const char* envRunId = std::getenv("WANDB_RUN_ID"))
-			wandbRunID = envRunId;
+	const char* envApiKey = std::getenv("WANDB_API_KEY");
+	const bool hasEnvApiKey = (envApiKey && envApiKey[0] != '\0');
+	if (!wandbApiKey.empty()) {
+		SetEnvVar("WANDB_API_KEY", wandbApiKey);
+		if (disableWandb) {
+			RG_LOG("W&B key provided via --wandb-key; overriding --no-wandb.");
+			disableWandb = false;
+		}
+	} else if (kDefaultWandbApiKey[0] != '\0') {
+		if (!hasEnvApiKey)
+			SetEnvVar("WANDB_API_KEY", kDefaultWandbApiKey);
+		if (disableWandb) {
+			RG_LOG("W&B key configured in main.cpp (kDefaultWandbApiKey); overriding --no-wandb.");
+			disableWandb = false;
+		}
 	}
+	if (wandbRunID.empty()) {
+		if (const char* envRunId = std::getenv("WANDB_RUN_ID"); envRunId && envRunId[0] != '\0')
+			wandbRunID = envRunId;
+		else
+			wandbRunID = kDefaultWandbRunID;
+	}
+	if (!disableWandb && !wandbRunID.empty())
+		SetEnvVar("WANDB_RUN_ID", wandbRunID);
 	const bool resolvedWriteCsv = writeCsvMetrics || disableWandb || renderMode;
 	runtime.writeCsvMetrics = resolvedWriteCsv;
 
@@ -635,15 +656,6 @@ int main(int argc, char* argv[]) {
 			: "")
 		<< " | checkpoint step: " << latestCheckpoint);
 
-	if (!disableWandb) {
-		const char* envApiKey = std::getenv("WANDB_API_KEY");
-		const bool hasEnvApiKey = (envApiKey && envApiKey[0] != '\0');
-		if (!wandbApiKey.empty()) {
-			SetEnvVar("WANDB_API_KEY", wandbApiKey);
-		} else if (!hasEnvApiKey && kDefaultWandbApiKey[0] != '\0') {
-			SetEnvVar("WANDB_API_KEY", kDefaultWandbApiKey);
-		}
-	}
 	SetEnvVar("ROCKETGPU_COLLISION_MESH_DIR", meshesPath);
 	RocketSim::Init(meshesPath);
 
