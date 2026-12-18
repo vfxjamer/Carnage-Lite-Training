@@ -100,7 +100,7 @@ namespace {
 	PhaseSettings GetPhaseSettings(int phase) {
 		switch (phase) {
 		case 1: return { 50'000, 25'000, 2e-4f, 2e-4f, 0.99f };
-		case Carnage::Training::kPhase1_5Id: return { 200'000, 25'000, 2e-4f, 1.5e-4f, 0.99f };
+		case Carnage::Training::kPhase1_5Id: return { 100'000, 25'000, 2e-4f, 1.5e-4f, 0.99f };
 		case 2: return { 200'000, 25'000, 1e-4f, 1e-4f, 0.99f };
 		default: throw std::invalid_argument("Phase must be 1, 1.5, or 2");
 		}
