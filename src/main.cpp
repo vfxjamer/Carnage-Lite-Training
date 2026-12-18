@@ -41,6 +41,7 @@ namespace {
 		int64_t timestepsPerIteration;
 		int64_t miniBatchSize;
 		float policyLR;
+		float criticLR;
 		float gamma;
 	};
 
@@ -83,12 +84,10 @@ namespace {
 
 	PhaseSettings GetPhaseSettings(int phase) {
 		switch (phase) {
-		case 1: return { 50'000, 25'000, 2e-4f, 0.99f };
-		case 2: return { 200'000, 25'000, 1.5e-4f, 0.99f };
-		case 3: return { 200'000, 25'000, 1e-4f, 0.99f };
-		case 4: return { 300'000, 25'000, 0.8e-4f, 0.995f };
-		case 5: return { 400'000, 25'000, 0.8e-4f, 0.999f };
-		default: throw std::invalid_argument("Phase must be between 1 and 5");
+		case 1: return { 50'000, 25'000, 2e-4f, 2e-4f, 0.99f };
+		case Carnage::Training::kPhase1_5Id: return { 200'000, 25'000, 2e-4f, 1.5e-4f, 0.99f };
+		case 2: return { 200'000, 25'000, 1e-4f, 1e-4f, 0.99f };
+		default: throw std::invalid_argument("Phase must be 1, 1.5, or 2");
 		}
 	}
 
@@ -97,7 +96,8 @@ namespace {
 		const std::shared_ptr<KickoffOnlyContext>& kickoffOnlyCtx
 	) {
 		std::vector<WeightedReward> result;
-		const auto earlyWeights = Carnage::Training::GetEarlyPhaseRewardWeights(phase);
+		const int weightPhase = (phase == Carnage::Training::kPhase1_5Id) ? 2 : phase;
+		const auto earlyWeights = Carnage::Training::GetEarlyPhaseRewardWeights(weightPhase);
 		auto add = [&](const char* name, Reward* reward, float weight, float opponentScale = 0.f) {
 			if (opponentScale > 0.f)
 				reward = new ZeroSumReward(reward, 0.f, opponentScale);
@@ -109,12 +109,11 @@ namespace {
 			add("SpeedTowardBall", new SpeedTowardBallReward(), earlyWeights.speedTowardBall);
 			add("FaceBall", new FaceBallReward(), earlyWeights.faceBall);
 			add("InAir", new AirReward(), earlyWeights.inAir);
-			if (kickoffOnlyCtx)
-				add("KickoffOnlyGoal", new KickoffOnlyGoalReward(kickoffOnlyCtx, earlyWeights.concedeScale), 130.f);
+			add("GroundedIdle", new GroundedIdlePenalty(), 0.08f);
 			return result;
 		}
 
-		if (phase == 2) {
+		if (phase == 2 || phase == Carnage::Training::kPhase1_5Id) {
 			add("TouchBall", new TouchBallTickDecayReward(), earlyWeights.touchBall);
 			if (earlyWeights.inAir > 0.f)
 				add("InAir", new AirReward(), earlyWeights.inAir);
@@ -125,43 +124,24 @@ namespace {
 			add("SaveBoost", new BoostAmountReward(), 0.04f, 1.0f);
 			add("AirDribbleGoal", new AirDribbleGoalReward(-0.8f, true), 150.0f);
 			add("BoostPickup", new CarnageBoostPickupReward(), 10.0f, 1.0f);
-			add("wave dash", new WaveDashReward(), 10.0f);
-			add("wall wavedash", new WallWaveDashReward(), 3.0f);
+			add("wave dash", new WaveDashReward(), 20.0f);
+			add("wall wavedash", new WallWaveDashReward(), 6.0f);
 			add("SupersonicBurst", new SupersonicBurstTickDecayReward(), 5.0f);
 			add("SupersonicBoostWaste", new SupersonicBoostWastePenalty(), 0.25f);
 			add("GroundedIdle", new GroundedIdlePenalty(), 0.08f);
 			add("WallClimbCarry", new WallClimbCarryReward(300.f), 1.5f);
 			add("WallAirDribbleSetup", new WallAirDribbleSetupReward(300.f), 15.0f);
 			add("AirDribbleChase", new AirDribbleChaseReward(250.f, true), 2.5f);
-			add("AirShot", new AirShotReward(), 25.0f, 0.8f);
+			add("AirShot", new AirShotReward(), 25.0f);
 			add("FlipResetHelp", new FlipResetHelpReward(), 1.0f);
 			add("FlipReset", new FlipResetReward(), 75.0f);
 			add("FlipResetStrike", new FlipResetStrikeReward(450.f, 72ULL, 0.20f), 150.0f);
-			add("AirTouch", new AerialContactReward(), earlyWeights.airTouch, 0.8f);
+			add("AirTouch", new AerialContactReward(), earlyWeights.airTouch);
+			add("DemoOrBump", new DemoBumpReward(), phase == Carnage::Training::kPhase1_5Id ? 5.0f : 2.0f);
 			return result;
 		}
 
-		const bool phase3 = phase == 3;
-		const bool phase4 = phase == 4;
-		add("StrongTouch", new StrongTouchReward(), phase3 ? 15.f : phase4 ? 10.f : 8.f);
-		add("SpeedTowardBall", new SpeedTowardBallReward(), phase3 ? 0.3f : 0.2f);
-		add("FaceBall", new FaceBallReward(), phase3 ? 0.03f : 0.02f);
-		add("Energy", new EnergyReward(), 0.10f, 1.0f);
-		add("BallVelocityTowardGoal", new VelocityBallToGoalReward(), 1.5f);
-		add("GoalAndConcede", new GoalReward(-0.8f), 60.f);
-		add("GoalSpeed", new GoalSpeedReward(), 10.0f);
-		add("AirDribbleGoal", new AirDribbleGoalReward(-0.8f, true), 25.0f);
-		add("BoostPickup", new PickupBoostReward(), 3.f);
-		add("SupersonicSpeedup", new SupersonicSpeedupReward(), 5.0f);
-		add("SupersonicBoostWaste", new SupersonicBoostWastePenalty(), 0.1f);
-		add("AirShot", new AirShotReward(), 15.0f, 0.8f);
-		add("FlipReset", new FlipResetReward(), 6.0f);
-		add("FlipResetStrike", new FlipResetStrikeReward(450.f, 72ULL, 0.15f), 15.0f);
-		add("AirTouch", new AerialContactReward(), phase3 || phase4 ? 18.75f : 11.25f, 0.8f);
-		add("DemoOrBump", new DemoBumpReward(), 10.f);
-		if (kickoffOnlyCtx)
-			add("KickoffOnlyGoal", new KickoffOnlyGoalReward(kickoffOnlyCtx, -0.8f), 60.f);
-		return result;
+		throw std::invalid_argument("Phase must be 1, 1.5, or 2");
 	}
 
 	StateSetter* MakeStateSetter(
@@ -186,57 +166,30 @@ namespace {
 
 		switch (phase) {
 		case 1:
-			return random();
+			return hasReplays ? static_cast<StateSetter*>(replaySetter()) : static_cast<StateSetter*>(random());
+		case Carnage::Training::kPhase1_5Id:
 		case 2: {
+			StateSetter* airDribble = new CombinedState({
+				{ new KaiyotechGroundAirDribbleState(), 50.f },
+				{ new WallAirDribbleState(), 50.f }
+			});
 			StateSetter* combined = hasReplays
 				? new CombinedState({
-					{ replaySetter(), 50.f },
+					{ replaySetter(), 25.f },
 					{ kickoffOnly(), 25.f },
-					{ random(), 25.f }
+					{ new KaiyotechWallFlipResetState(), 25.f },
+					{ airDribble, 25.f }
 				})
 				: new CombinedState({
-					{ random(), 75.f },
-					{ kickoffOnly(), 25.f }
+					{ random(), 25.f },
+					{ kickoffOnly(), 25.f },
+					{ new KaiyotechWallFlipResetState(), 25.f },
+					{ airDribble, 25.f }
 				});
 			return new KickoffOnlyDispatchSetter(combined, kickoffOnlyCtx);
 		}
-		case 3:
-			if (hasReplays) {
-				return new CombinedState({
-					{ replaySetter(), 50.f },
-					{ kickoff(), 30.f },
-					{ random(), 20.f }
-				});
-			}
-			return new CombinedState({ { random(), 50.f }, { kickoff(), 50.f } });
-		case 4:
-			if (hasReplays) {
-				return new CombinedState({
-					{ replaySetter(), 50.f },
-					{ kickoff(), 30.f },
-					{ new SetPlayState(), 10.f },
-					{ random(), 10.f }
-				});
-			}
-			return new CombinedState({
-				{ kickoff(), 70.f },
-				{ random(), 20.f },
-				{ new SetPlayState(), 10.f }
-			});
-		case 5:
-			if (hasReplays) {
-				return new CombinedState({
-					{ replaySetter(), 50.f },
-					{ kickoff(), 30.f },
-					{ new ProceduralMidGameState(), 20.f }
-				});
-			}
-			return new CombinedState({
-				{ kickoff(), 50.f },
-				{ new ProceduralMidGameState(), 50.f }
-			});
 		default:
-			throw std::invalid_argument("Phase must be between 1 and 5");
+			throw std::invalid_argument("Phase must be 1, 1.5, or 2");
 		}
 	}
 
@@ -499,6 +452,10 @@ int main(int argc, char* argv[]) {
 	bool renderMode = true;
 	bool arenaHostMode = false;
 	bool forceKickoffOnly = false;
+	bool autoPhase = true;
+	bool disableWandb = false;
+	std::string wandbProject = "Carnage-Lite-Training";
+	std::string wandbRunName = "Carnage-Lite-Training";
 	std::optional<bool> precisionAmpOverride;
 	std::optional<float> entropyScaleOverride;
 	std::optional<float> policyTempOverride;
@@ -516,7 +473,7 @@ int main(int argc, char* argv[]) {
 			const std::string arg = argv[i];
 			if (arg == "--device") deviceStr = nextArg(i, "--device");
 			else if (arg == "--mode") requestedMode = nextArg(i, "--mode");
-			else if (arg == "--phase") phase = std::stoi(nextArg(i, "--phase"));
+			else if (arg == "--phase") phase = Carnage::Training::ParsePhaseArg(nextArg(i, "--phase"));
 			else if (arg == "--games") numGames = std::stoi(nextArg(i, "--games"));
 			else if (arg == "--save-dir") saveDir = nextArg(i, "--save-dir");
 			else if (arg == "--replays") replayArg = nextArg(i, "--replays");
@@ -529,6 +486,11 @@ int main(int argc, char* argv[]) {
 			else if (arg == "--policy-temp") policyTempOverride = std::stof(nextArg(i, "--policy-temp"));
 			else if (arg == "--no-render") renderMode = false;
 			else if (arg == "--kickoff-only") forceKickoffOnly = true;
+			else if (arg == "--auto-phase") autoPhase = true;
+			else if (arg == "--no-auto-phase") autoPhase = false;
+			else if (arg == "--no-wandb") disableWandb = true;
+			else if (arg == "--wandb-project") wandbProject = nextArg(i, "--wandb-project");
+			else if (arg == "--wandb-run") wandbRunName = nextArg(i, "--wandb-run");
 			else if (arg == "--arena-host") arenaHostMode = true;
 			else if (arg == "--tiered-elo") tieredConfig.enabled = true;
 			else if (arg == "--self-play-elo") tieredConfig.enabled = false;
@@ -563,7 +525,7 @@ int main(int argc, char* argv[]) {
 	}
 
 	if (!Carnage::Training::IsEnabledPhase(phase) || numGames <= 0 || rewardMetricsInterval <= 0) {
-		RG_LOG("--phase must be between 1 and 5, --games and --reward-metrics-interval must be positive");
+		RG_LOG("--phase must be 1, 1.5, or 2; --games and --reward-metrics-interval must be positive");
 		return EXIT_FAILURE;
 	}
 	if (deviceStr != "cpu" && deviceStr != "cuda" && deviceStr != "auto") {
@@ -591,7 +553,8 @@ int main(int argc, char* argv[]) {
 		RG_LOG("2v2 is disabled in this P1/P2 training build");
 		return EXIT_FAILURE;
 	}
-	runtime.phase = phase;
+	const int initialPhase = Carnage::Training::EffectivePhaseAt(phase, latestCheckpoint, autoPhase);
+	runtime.phase = initialPhase;
 	try {
 		runtime.modeStartTimesteps = runtime.mode == Carnage::Training::GameMode::TwoVTwo
 			? ResolveTwoVTwoStartStep(saveDir, latestCheckpoint, modeStartTimesteps, requestedMode == "auto")
@@ -607,11 +570,12 @@ int main(int argc, char* argv[]) {
 	const int playersPerTeam = runtime.mode == Carnage::Training::GameMode::TwoVTwo ? 2 : 1;
 
 	std::shared_ptr<const ReplayDataset> replayDataset;
-	if (phase >= 2 && replayArg != "none" && replayArg != "off") {
+	if (replayArg != "none" && replayArg != "off") {
 		try {
 			const auto resolvedReplayPath = ResolveReplayDatasetPath(replayArg);
 			if (resolvedReplayPath.empty()) {
-				RG_LOG("No replay dataset found; Phase " << phase << " will use procedural state setting.");
+				RG_LOG("No replay dataset found; Phase " << Carnage::Training::PhaseDisplayName(initialPhase)
+					<< " will use procedural fallback state setting.");
 			} else {
 				auto loaded = std::make_shared<ReplayDataset>();
 				RG_LOG("Loading SSL replay dataset: " << resolvedReplayPath.string());
@@ -632,16 +596,13 @@ int main(int argc, char* argv[]) {
 		}
 	}
 
-	RG_LOG("Carnage-Lite (13.2M)");
-	RG_LOG("Mode: " << ModeName(runtime.mode) << " | phase: " << phase
+	RG_LOG("Carnage-Lite");
+	RG_LOG("Mode: " << ModeName(runtime.mode) << " | phase: "
+		<< Carnage::Training::PhaseDisplayName(initialPhase)
+		<< (autoPhase && (phase == 1 || phase == Carnage::Training::kPhase1_5Id)
+			? " (auto: P1@0..100M -> P1.5@100M..10B -> P2@10B..30B)"
+			: "")
 		<< " | checkpoint step: " << latestCheckpoint);
-	if (forceKickoffOnly) {
-		RG_LOG("State setter: 100% StateSetter.Kickoff.Only");
-	} else if (phase == 2) {
-		RG_LOG("State setter: " << (replayDataset && !replayDataset->Empty()
-			? "50% SSL replays / 25% StateSetter.Kickoff.Only / 25% Random"
-			: "75% Random / 25% StateSetter.Kickoff.Only"));
-	}
 
 #ifdef _WIN32
 	_putenv_s("ROCKETGPU_COLLISION_MESH_DIR", meshesPath.c_str());
@@ -650,124 +611,170 @@ int main(int argc, char* argv[]) {
 #endif
 	RocketSim::Init(meshesPath);
 
-	auto envCreateFunc = [phase, playersPerTeam, replayDataset, forceKickoffOnly](int) -> EnvCreateResult {
-		EnvCreateResult result = {};
-		result.arena = Arena::Create(GameMode::SOCCAR);
-		for (int i = 0; i < playersPerTeam; i++) {
-			result.arena->AddCar(Team::BLUE);
-			result.arena->AddCar(Team::ORANGE);
+	const uint64_t runMaxTimesteps = Carnage::Training::BoundedRunTimesteps(maxTotalTimesteps);
+	uint64_t iterationsRan = 0;
+
+	while (runtime.countedTimesteps < runMaxTimesteps) {
+		const int activePhase = Carnage::Training::EffectivePhaseAt(phase, runtime.countedTimesteps, autoPhase);
+		runtime.phase = activePhase;
+		const uint64_t stageMaxTimesteps = Carnage::Training::PhaseRunLimitTimesteps(
+			activePhase, runMaxTimesteps, autoPhase
+		);
+
+		if (forceKickoffOnly) {
+			RG_LOG("State setter: 100% StateSetter.Kickoff.Only");
+		} else if (activePhase == 1) {
+			RG_LOG("State setter: " << (replayDataset && !replayDataset->Empty()
+				? "100% SSL replays"
+				: "100% Random"));
+		} else if (activePhase == 2 || activePhase == Carnage::Training::kPhase1_5Id) {
+			RG_LOG("State setter: " << (replayDataset && !replayDataset->Empty()
+				? "25% SSL replays / 25% StateSetter.Kickoff.Only / 25% KaiyotechFlipReset / 25% AirDribble"
+				: "25% Random / 25% StateSetter.Kickoff.Only / 25% KaiyotechFlipReset / 25% AirDribble"));
 		}
-		auto kickoffOnlyCtx = (phase == 2 || forceKickoffOnly)
-			? std::make_shared<RLGC::KickoffOnlyContext>()
-			: nullptr;
-		result.actionParser = new CarnageAction();
-		result.obsBuilder = new DefaultObsPadded(2);
-		result.stateSetter = MakeStateSetter(phase, replayDataset, kickoffOnlyCtx, forceKickoffOnly);
-		result.terminalConditions = {
-			new NoTouchCondition(10),
-			new GoalScoreCondition()
+
+		auto envCreateFunc = [activePhase, playersPerTeam, replayDataset, forceKickoffOnly](int) -> EnvCreateResult {
+			EnvCreateResult result = {};
+			result.arena = Arena::Create(GameMode::SOCCAR);
+			for (int i = 0; i < playersPerTeam; i++) {
+				result.arena->AddCar(Team::BLUE);
+				result.arena->AddCar(Team::ORANGE);
+			}
+			auto kickoffOnlyCtx = (activePhase == Carnage::Training::kPhase1_5Id || activePhase == 2 || forceKickoffOnly)
+				? std::make_shared<RLGC::KickoffOnlyContext>()
+				: nullptr;
+			result.actionParser = new CarnageAction();
+			result.obsBuilder = new DefaultObsPadded(3);
+			result.stateSetter = MakeStateSetter(activePhase, replayDataset, kickoffOnlyCtx, forceKickoffOnly);
+			result.terminalConditions = {
+				new NoTouchCondition(10),
+				new GoalScoreCondition()
+			};
+			if (kickoffOnlyCtx)
+				result.terminalConditions.push_back(new KickoffOnlyTerminalCondition(kickoffOnlyCtx));
+			result.rewards = MakeRewards(activePhase, kickoffOnlyCtx);
+			return result;
 		};
-		if (kickoffOnlyCtx)
-			result.terminalConditions.push_back(new KickoffOnlyTerminalCondition(kickoffOnlyCtx));
-		result.rewards = MakeRewards(phase, kickoffOnlyCtx);
-		return result;
-	};
 
-	LearnerConfig config = {};
-	config.deviceType = deviceStr == "cpu" ? LearnerDeviceType::CPU
-		: deviceStr == "cuda" ? LearnerDeviceType::GPU_CUDA : LearnerDeviceType::AUTO;
-	config.renderMode = renderMode;
-	config.tickSkip = 8;
-	config.actionDelay = config.tickSkip - 1;
-	config.numGames = numGames;
-	config.checkpointFolder = saveDir;
-	config.checkpointsToKeep = 10;
-	config.tsPerSave = Carnage::Training::kCheckpointTimesteps;
-	config.tsPerVersion = Carnage::Training::kCheckpointTimesteps;
-	config.maxOldVersions = 32;
-	config.maxTotalTimesteps = static_cast<int64_t>(
-		Carnage::Training::BoundedRunTimesteps(maxTotalTimesteps));
-	config.maxIterations = maxIterations;
-	config.randomSeed = 123;
-	config.standardizeReturns = true;
-	config.addRewardsToMetrics = true;
-	config.sendMetrics = false;
-	config.savePolicyVersions = true;
-	config.skillTracker.enabled = true;
-	config.skillTracker.numArenas = 16;
-	config.skillTracker.simTime = 45;
-	config.skillTracker.maxSimTime = 240;
-	config.skillTracker.ratingInc = 5;
-	config.skillTracker.initialRating = 0;
-	config.skillTracker.deterministic = true;
-	config.skillTracker.updateOnNewVersion = true;
-	if (tieredConfig.enabled) {
-		tieredConfig.meshesPath = meshesPath;
-		config.skillTracker.initialRating = 450.f;
-		config.skillTracker.externalEvaluator = [tieredConfig](const GGL::ExternalSkillEvalRequest& req) {
-			return Carnage::Eval::RunTieredExternalEval(tieredConfig, req);
-		};
-	}
-
-	const auto phaseSettings = GetPhaseSettings(phase);
-	config.ppo.tsPerItr = phaseSettings.timestepsPerIteration;
-	config.ppo.batchSize = phaseSettings.timestepsPerIteration;
-	config.ppo.miniBatchSize = phaseSettings.miniBatchSize;
-	config.ppo.epochs = 2;
-	config.ppo.entropyScale = entropyScaleOverride.value_or(phase == 2 ? 0.036f : 0.02f);
-	config.ppo.maskEntropy = phase == 2;
-	runtime.hasPolicyTempOverride = policyTempOverride.has_value();
-	config.ppo.policyTemperature = policyTempOverride.value_or(
-		phase == 2
-			? Carnage::Training::Phase2PolicyTemperature(latestCheckpoint)
-			: 1.0f
-	);
-	config.ppo.clipRange = 0.2f;
-	config.ppo.gaeGamma = phaseSettings.gamma;
-	config.ppo.gaeLambda = 0.95f;
-	config.ppo.policyLR = policyLROverride > 0 ? policyLROverride : phaseSettings.policyLR;
-	config.ppo.criticLR = (phase == 2 && policyLROverride <= 0)
-		? Carnage::Training::Phase2CriticLR(latestCheckpoint)
-		: config.ppo.policyLR;
-	runtime.hasPolicyLROverride = (policyLROverride > 0);
-	config.ppo.sharedHead = {};
-	config.ppo.useHalfPrecision = precisionAmpOverride.value_or(deviceStr != "cpu");
-	config.ppo.policy.layerSizes = { 2048, 2048, 1024 };
-	config.ppo.critic.layerSizes = { 2048, 2048, 1024 };
-	config.ppo.policy.addLayerNorm = true;
-	config.ppo.critic.addLayerNorm = true;
-	config.ppo.policy.activationType = ModelActivationType::RELU;
-	config.ppo.critic.activationType = ModelActivationType::RELU;
-	config.ppo.policy.optimType = ModelOptimType::ADAM;
-	config.ppo.critic.optimType = ModelOptimType::ADAM;
-
-	Learner learner(envCreateFunc, config);
-	InitArenaMetricCache(&learner);
-	learner.SetFusedStepHooks(RecordArenaStepHook, FusedStepCallback);
-	runtime.countedTimesteps = learner.totalTimesteps;
-	if (phase == 2) {
-		if (!runtime.hasPolicyTempOverride)
-			learner.SetPolicyTemperature(Carnage::Training::Phase2PolicyTemperature(runtime.countedTimesteps));
-		if (!runtime.hasPolicyLROverride) {
-			learner.SetLearningRates(
-				config.ppo.policyLR,
-				Carnage::Training::Phase2CriticLR(runtime.countedTimesteps)
-			);
+		LearnerConfig config = {};
+		config.deviceType = deviceStr == "cpu" ? LearnerDeviceType::CPU
+			: deviceStr == "cuda" ? LearnerDeviceType::GPU_CUDA : LearnerDeviceType::AUTO;
+		config.renderMode = renderMode;
+		config.tickSkip = 8;
+		config.actionDelay = config.tickSkip - 1;
+		config.numGames = numGames;
+		config.checkpointFolder = saveDir;
+		config.checkpointsToKeep = 10;
+		config.tsPerSave = Carnage::Training::kCheckpointTimesteps;
+		config.tsPerVersion = Carnage::Training::kCheckpointTimesteps;
+		config.maxOldVersions = 32;
+		config.maxTotalTimesteps = static_cast<int64_t>(stageMaxTimesteps);
+		config.maxIterations = maxIterations > 0
+			? std::max<int64_t>(1, maxIterations - static_cast<int64_t>(iterationsRan))
+			: 0;
+		config.randomSeed = 123;
+		config.standardizeReturns = true;
+		config.addRewardsToMetrics = true;
+		config.sendMetrics = !disableWandb;
+		config.metricsProjectName = wandbProject;
+		config.metricsGroupName = "carnage-lite";
+		config.metricsRunName = wandbRunName;
+		config.savePolicyVersions = true;
+		config.skillTracker.enabled = true;
+		config.skillTracker.numArenas = 16;
+		config.skillTracker.simTime = 45;
+		config.skillTracker.maxSimTime = 240;
+		config.skillTracker.ratingInc = 5;
+		config.skillTracker.initialRating = 0;
+		config.skillTracker.deterministic = true;
+		config.skillTracker.updateOnNewVersion = true;
+		if (tieredConfig.enabled) {
+			tieredConfig.meshesPath = meshesPath;
+			config.skillTracker.initialRating = 450.f;
+			config.skillTracker.externalEvaluator = [tieredConfig](const GGL::ExternalSkillEvalRequest& req) {
+				return Carnage::Eval::RunTieredExternalEval(tieredConfig, req);
+			};
 		}
-	}
-	const uint64_t parameterCount = learner.GetModelParameterCount();
-	RG_LOG("Observation size: " << learner.obsSize << " | action count: " << learner.numActions);
-	RG_LOG("Policy + critic parameters: " << parameterCount
-		<< " | entropyScale: " << learner.config.ppo.entropyScale
-		<< " | policyTemp: " << learner.config.ppo.policyTemperature);
-	RG_LOG("Checkpoint ELO: every 5,000,000 timesteps; "
-		<< (tieredConfig.enabled
-			? "Tiered RLBot v5 progression (Silver -> SSL)."
-			: "self-play ELO separated by game mode."));
-	RG_LOG("Reward episode details: " << runtime.rewardMetricsPath.string());
 
-	learner.Start();
-	runtime.countedTimesteps = learner.totalTimesteps;
-	FlushRewardInterval(runtime.countedTimesteps);
+		const auto phaseSettings = GetPhaseSettings(activePhase);
+		config.ppo.tsPerItr = phaseSettings.timestepsPerIteration;
+		config.ppo.batchSize = phaseSettings.timestepsPerIteration;
+		config.ppo.miniBatchSize = phaseSettings.miniBatchSize;
+		config.ppo.epochs = 2;
+		config.ppo.entropyScale = entropyScaleOverride.value_or(0.025f);
+		config.ppo.maskEntropy = (activePhase == 2 || activePhase == Carnage::Training::kPhase1_5Id);
+		runtime.hasPolicyTempOverride = policyTempOverride.has_value();
+		config.ppo.policyTemperature = policyTempOverride.value_or(
+			activePhase == 2
+				? Carnage::Training::Phase2PolicyTemperature(runtime.countedTimesteps)
+				: (activePhase == Carnage::Training::kPhase1_5Id ? 1.05f : 1.0f)
+		);
+		config.ppo.clipRange = 0.2f;
+		config.ppo.gaeGamma = phaseSettings.gamma;
+		config.ppo.gaeLambda = 0.95f;
+		config.ppo.policyLR = policyLROverride > 0 ? policyLROverride : phaseSettings.policyLR;
+		config.ppo.criticLR = policyLROverride > 0 ? policyLROverride : phaseSettings.criticLR;
+		runtime.hasPolicyLROverride = (policyLROverride > 0);
+		config.ppo.sharedHead = {};
+		config.ppo.useHalfPrecision = precisionAmpOverride.value_or(deviceStr != "cpu");
+		config.ppo.policy.layerSizes = { 2048, 2048, 1024 };
+		config.ppo.critic.layerSizes = { 2048, 2048, 1024 };
+		config.ppo.policy.addLayerNorm = true;
+		config.ppo.critic.addLayerNorm = true;
+		config.ppo.policy.activationType = ModelActivationType::RELU;
+		config.ppo.critic.activationType = ModelActivationType::RELU;
+		config.ppo.policy.optimType = ModelOptimType::ADAM;
+		config.ppo.critic.optimType = ModelOptimType::ADAM;
+
+		Learner learner(envCreateFunc, config);
+		InitArenaMetricCache(&learner);
+		learner.SetFusedStepHooks(RecordArenaStepHook, FusedStepCallback);
+		runtime.countedTimesteps = learner.totalTimesteps;
+		const uint64_t startIterations = learner.totalIterations;
+		if (activePhase == 2) {
+			if (!runtime.hasPolicyTempOverride)
+				learner.SetPolicyTemperature(Carnage::Training::Phase2PolicyTemperature(runtime.countedTimesteps));
+			if (!runtime.hasPolicyLROverride)
+				learner.SetLearningRates(config.ppo.policyLR, config.ppo.criticLR);
+		}
+		const uint64_t parameterCount = learner.GetModelParameterCount();
+		RG_LOG("Phase " << Carnage::Training::PhaseDisplayName(activePhase)
+			<< " | Observation size: " << learner.obsSize
+			<< " | action count: " << learner.numActions);
+		RG_LOG("Policy + critic parameters: " << parameterCount
+			<< " | entropyScale: " << learner.config.ppo.entropyScale
+			<< " | policyTemp: " << learner.config.ppo.policyTemperature
+			<< " | wandb: " << (config.sendMetrics && !config.renderMode ? config.metricsProjectName : "off"));
+		RG_LOG("Checkpoint ELO: every 5,000,000 timesteps; "
+			<< (tieredConfig.enabled
+				? "Tiered RLBot v5 progression (Silver -> SSL)."
+				: "self-play ELO separated by game mode."));
+		RG_LOG("Reward episode details: " << runtime.rewardMetricsPath.string());
+
+		learner.Start();
+		runtime.countedTimesteps = learner.totalTimesteps;
+		iterationsRan += (learner.totalIterations - startIterations);
+		FlushRewardInterval(runtime.countedTimesteps);
+		runtime.rewardMetrics = {};
+
+		const bool reachedMaxIterations = (maxIterations > 0 && iterationsRan >= static_cast<uint64_t>(maxIterations));
+		const bool canContinue = autoPhase && !reachedMaxIterations && runtime.countedTimesteps < runMaxTimesteps;
+		const bool shouldTransitionToPhase1_5 =
+			canContinue
+			&& activePhase == 1
+			&& runtime.countedTimesteps >= Carnage::Training::kPhase1Timesteps;
+		const bool shouldTransitionToPhase2 =
+			canContinue
+			&& activePhase == Carnage::Training::kPhase1_5Id
+			&& runtime.countedTimesteps >= Carnage::Training::kPhase1_5Timesteps;
+
+		if (!shouldTransitionToPhase1_5 && !shouldTransitionToPhase2)
+			break;
+
+		RG_LOG("Phase " << Carnage::Training::PhaseDisplayName(activePhase)
+			<< " reached " << runtime.countedTimesteps
+			<< " timesteps; automatically transitioning to Phase "
+			<< (shouldTransitionToPhase1_5 ? "1.5" : "2") << "...");
+	}
 	return EXIT_SUCCESS;
 }

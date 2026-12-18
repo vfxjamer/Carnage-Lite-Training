@@ -11,12 +11,32 @@ namespace Carnage::Training {
 
 	inline constexpr std::uint64_t kOneVOneTimesteps = 100'000'000'000ULL;
 	inline constexpr std::uint64_t kTwoVTwoTimesteps = 20'000'000'000ULL;
+	inline constexpr int kPhase1_5Id = 15;
+	inline constexpr std::uint64_t kPhase1Timesteps = 100'000'000ULL;
+	inline constexpr std::uint64_t kPhase1_5Timesteps = 10'000'000'000ULL;
 	inline constexpr std::uint64_t kCurrentRunTimesteps = 30'000'000'000ULL;
 	inline constexpr std::uint64_t kCheckpointTimesteps = 5'000'000ULL;
 	inline constexpr std::uint64_t kRewardMetricsIntervalTimesteps = 5'000'000ULL;
 
 	constexpr bool IsEnabledPhase(int phase) {
-		return phase >= 1 && phase <= 5;
+		return phase == 1 || phase == kPhase1_5Id || phase == 2;
+	}
+
+	constexpr int ParsePhaseArg(std::string_view arg) {
+		if (arg == "1.5" || arg == "15")
+			return kPhase1_5Id;
+		if (arg == "1") return 1;
+		if (arg == "2") return 2;
+		return 0;
+	}
+
+	constexpr const char* PhaseDisplayName(int phase) {
+		switch (phase) {
+		case 1: return "1";
+		case kPhase1_5Id: return "1.5";
+		case 2: return "2";
+		default: return "unknown";
+		}
 	}
 
 	constexpr std::uint64_t BoundedRunTimesteps(std::int64_t requestedTimesteps) {
@@ -24,6 +44,38 @@ namespace Carnage::Training {
 			|| static_cast<std::uint64_t>(requestedTimesteps) > kCurrentRunTimesteps)
 			return kCurrentRunTimesteps;
 		return static_cast<std::uint64_t>(requestedTimesteps);
+	}
+
+	/// Returns the active training phase for totalTimesteps when autoPhase is enabled (1 -> 1.5 at 100M -> 2 at 10B).
+	constexpr int EffectivePhaseAt(int requestedPhase, std::uint64_t totalTimesteps, bool autoPhase) {
+		if (!autoPhase)
+			return requestedPhase;
+		if (requestedPhase == 1) {
+			if (totalTimesteps < kPhase1Timesteps)
+				return 1;
+			if (totalTimesteps < kPhase1_5Timesteps)
+				return kPhase1_5Id;
+			return 2;
+		}
+		if (requestedPhase == kPhase1_5Id) {
+			return totalTimesteps < kPhase1_5Timesteps ? kPhase1_5Id : 2;
+		}
+		return requestedPhase;
+	}
+
+	/// Caps Phase 1 at 100M and Phase 1.5 at 10B when autoPhase will advance afterward.
+	constexpr std::uint64_t PhaseRunLimitTimesteps(
+		int activePhase,
+		std::uint64_t runMaxTimesteps,
+		bool autoPhase
+	) {
+		if (!autoPhase)
+			return runMaxTimesteps;
+		if (activePhase == 1 && runMaxTimesteps > kPhase1Timesteps)
+			return kPhase1Timesteps;
+		if (activePhase == kPhase1_5Id && runMaxTimesteps > kPhase1_5Timesteps)
+			return kPhase1_5Timesteps;
+		return runMaxTimesteps;
 	}
 
 	struct EarlyPhaseRewardWeights {

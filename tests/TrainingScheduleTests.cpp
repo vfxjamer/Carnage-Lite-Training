@@ -13,11 +13,18 @@ int main() {
 	using namespace Carnage::Training;
 
 	CHECK(IsEnabledPhase(1));
+	CHECK(IsEnabledPhase(kPhase1_5Id));
 	CHECK(IsEnabledPhase(2));
-	CHECK(IsEnabledPhase(3));
-	CHECK(IsEnabledPhase(5));
+	CHECK(!IsEnabledPhase(3));
+	CHECK(!IsEnabledPhase(5));
 	CHECK(!IsEnabledPhase(0));
 	CHECK(!IsEnabledPhase(6));
+	CHECK(ParsePhaseArg("1") == 1);
+	CHECK(ParsePhaseArg("1.5") == kPhase1_5Id);
+	CHECK(ParsePhaseArg("15") == kPhase1_5Id);
+	CHECK(ParsePhaseArg("2") == 2);
+	CHECK(ParsePhaseArg("3") == 0);
+	CHECK(ParsePhaseArg("9") == 0);
 	CHECK(BoundedRunTimesteps(0) == kCurrentRunTimesteps);
 	CHECK(BoundedRunTimesteps(500'000'000) == 500'000'000ULL);
 	CHECK(BoundedRunTimesteps(2'000'000'000) == 2'000'000'000ULL);
@@ -27,15 +34,31 @@ int main() {
 	CHECK(phaseOneRewards.goalWeight == 0.f);
 	CHECK(phaseOneRewards.airTouch == 0.f);
 	const auto phaseTwoRewards = GetEarlyPhaseRewardWeights(2);
-	CHECK(phaseTwoRewards.touchBall == 1.f);
+	CHECK(phaseTwoRewards.touchBall == 2.f);
 	CHECK(phaseTwoRewards.speedTowardBall == 0.f);
 	CHECK(phaseTwoRewards.faceBall == 0.f);
-	CHECK(phaseTwoRewards.inAir == 0.001f);
+	CHECK(phaseTwoRewards.inAir == 0.f);
 	CHECK(phaseTwoRewards.ballVelocityTowardGoal == 0.f);
-	CHECK(phaseTwoRewards.goalWeight == 40.f);
+	CHECK(phaseTwoRewards.goalWeight == 130.f);
 	CHECK(phaseTwoRewards.concedeScale == -0.8f);
-	CHECK(phaseTwoRewards.goalWeight * phaseTwoRewards.concedeScale == -32.f);
-	CHECK(phaseTwoRewards.airTouch == 20.f);
+	CHECK(phaseTwoRewards.airTouch == 10.f);
+
+	CHECK(kPhase1Timesteps == 100'000'000ULL);
+	CHECK(kPhase1_5Timesteps == 10'000'000'000ULL);
+	CHECK(EffectivePhaseAt(1, 0, true) == 1);
+	CHECK(EffectivePhaseAt(1, kPhase1Timesteps - 1, true) == 1);
+	CHECK(EffectivePhaseAt(1, kPhase1Timesteps, true) == kPhase1_5Id);
+	CHECK(EffectivePhaseAt(1, kPhase1_5Timesteps - 1, true) == kPhase1_5Id);
+	CHECK(EffectivePhaseAt(1, kPhase1_5Timesteps, true) == 2);
+	CHECK(EffectivePhaseAt(kPhase1_5Id, kPhase1_5Timesteps - 1, true) == kPhase1_5Id);
+	CHECK(EffectivePhaseAt(kPhase1_5Id, kPhase1_5Timesteps, true) == 2);
+	CHECK(EffectivePhaseAt(1, kPhase1Timesteps, false) == 1);
+	CHECK(EffectivePhaseAt(2, 0, true) == 2);
+	CHECK(PhaseRunLimitTimesteps(1, kCurrentRunTimesteps, true) == kPhase1Timesteps);
+	CHECK(PhaseRunLimitTimesteps(kPhase1_5Id, kCurrentRunTimesteps, true) == kPhase1_5Timesteps);
+	CHECK(PhaseRunLimitTimesteps(1, 50'000'000ULL, true) == 50'000'000ULL);
+	CHECK(PhaseRunLimitTimesteps(1, kCurrentRunTimesteps, false) == kCurrentRunTimesteps);
+	CHECK(PhaseRunLimitTimesteps(2, kCurrentRunTimesteps, true) == kCurrentRunTimesteps);
 
 	CHECK(ModeAt(0) == GameMode::OneVOne);
 	CHECK(ModeAt(kOneVOneTimesteps - 1) == GameMode::OneVOne);

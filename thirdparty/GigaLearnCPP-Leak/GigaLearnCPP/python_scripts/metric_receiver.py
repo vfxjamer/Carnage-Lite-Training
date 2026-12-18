@@ -33,6 +33,11 @@ def init(py_exec_path, project, group, name, id = None):
 		)
 	
 	print("Calling wandb.init()...")
+	if wandb_run is not None:
+		if id and getattr(wandb_run, "id", None) == id:
+			return wandb_run.id
+		wandb_run.finish()
+		wandb_run = None
 	if not (id is None) and len(id) > 0:
 		wandb_run = wandb.init(project = project, group = group, name = name, id = id, resume = "allow")
 	else:

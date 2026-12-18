@@ -373,6 +373,156 @@ namespace RLGC {
 	};
 
 	/**
+	 * Ports Kaiyotech's Opti flip-reset wall-dribble setups (WallDribble speed variants
+	 * 1375..1900 uu/s): spawns attacker on the side wall climbing behind/under the ball
+	 * with a defender in net and remaining 2s/3s/asymmetric cars positioned safely.
+	 */
+	class KaiyotechWallFlipResetState : public StateSetter {
+		float maxRandZ;
+		float speedMin;
+		float speedMax;
+
+	public:
+		explicit KaiyotechWallFlipResetState(
+			float maxRandZ = 380.f,
+			float speedMin = 1375.f,
+			float speedMax = 1900.f
+		) : maxRandZ(maxRandZ), speedMin(speedMin), speedMax(speedMax) {}
+
+		void ResetArena(Arena* arena) override {
+			arena->ResetToRandomKickoff();
+
+			const Team attackTeam = RocketSim::Math::RandFloat() < 0.5f ? Team::BLUE : Team::ORANGE;
+			const float dir = attackTeam == Team::BLUE ? 1.f : -1.f;
+			const float xChoice = RocketSim::Math::RandFloat() < 0.5f ? -1.f : 1.f;
+
+			const float carX = xChoice * (CommonValues::SIDE_WALL_X - 17.f);
+			const float carY = RocketSim::Math::RandFloat(-CommonValues::BACK_WALL_Y + 1300.f, CommonValues::BACK_WALL_Y - 1300.f);
+			const float carZ = RocketSim::Math::RandFloat(100.f, maxRandZ);
+			const float speed = RocketSim::Math::RandFloat(speedMin, speedMax);
+
+			BallState ball = {};
+			ball.pos = Vec(
+				(carX < 0.f) ? (carX - 17.f + CommonValues::BALL_RADIUS) : (carX + 17.f - CommonValues::BALL_RADIUS),
+				carY + dir * RocketSim::Math::RandFloat(20.f, 60.f),
+				carZ + RocketSim::Math::RandFloat(150.f, 200.f)
+			);
+			ball.vel = Vec(
+				0.f,
+				dir * 200.f,
+				RocketSim::Math::RandFloat(speedMin - 175.f, speedMax - 125.f)
+			);
+			ball.angVel = Vec(0.f, 0.f, 0.f);
+			arena->ball->SetState(ball);
+
+			int teamSlots[2] = { 0, 0 };
+			for (Car* car : arena->_cars) {
+				const int teamIdx = car->team == Team::BLUE ? 0 : 1;
+				const int slot = teamSlots[teamIdx]++;
+
+				if (car->team == attackTeam && slot == 0) {
+					CarState state = {};
+					state.pos = Vec(carX, carY, carZ);
+					const Vec forwardDir = Vec(0.f, dir * 200.f * xChoice, speed);
+					const Vec upHint = Vec(-xChoice, 0.f, 0.f);
+					state.rotMat = StateSetterDetail::LookAtSafe(forwardDir, upHint);
+					state.vel = Vec(0.f, dir * 200.f * xChoice, speed);
+					state.boost = RocketSim::Math::RandFloat(30.f, 100.f);
+					state.isOnGround = true;
+					for (bool& contact : state.wheelsWithContact)
+						contact = true;
+					state.isSupersonic = state.vel.Length() >= CommonValues::SUPERSONIC_THRESHOLD;
+					car->SetState(state);
+				} else if (car->team != attackTeam && slot == 0) {
+					car->SetState(StateSetterDetail::MakeGroundCarToward(
+						Vec(RocketSim::Math::RandFloat(-1600.f, 1600.f), dir * RocketSim::Math::RandFloat(3800.f, 4900.f), 17.f),
+						ball.pos,
+						0.f,
+						33.f
+					));
+				} else {
+					const float spreadX = std::clamp(
+						(slot % 2 == 1 ? -1.f : 1.f) * RocketSim::Math::RandFloat(250.f, 1500.f),
+						-3500.f,
+						3500.f
+					);
+					const float spreadY = RocketSim::Math::RandFloat(-1984.f, 1984.f);
+					car->SetState(StateSetterDetail::MakeGroundCarToward(
+						Vec(spreadX, spreadY, 17.f),
+						ball.pos,
+						RocketSim::Math::RandFloat(0.f, 450.f),
+						33.f
+					));
+				}
+			}
+		}
+	};
+
+	/**
+	 * Ports Kaiyotech's Opti GroundAirDribble setup: spawns attacker rolling toward an
+	 * oncoming ball for a ground-to-air pop with a defender guarding net.
+	 */
+	class KaiyotechGroundAirDribbleState : public StateSetter {
+	public:
+		void ResetArena(Arena* arena) override {
+			arena->ResetToRandomKickoff();
+
+			const Team attackTeam = RocketSim::Math::RandFloat() < 0.5f ? Team::BLUE : Team::ORANGE;
+			const float dir = attackTeam == Team::BLUE ? 1.f : -1.f;
+			const float xChoice = RocketSim::Math::RandFloat() < 0.5f ? -1.f : 1.f;
+
+			const float carX = xChoice * RocketSim::Math::RandFloat(0.f, 3000.f);
+			const float carY = RocketSim::Math::RandFloat(-2000.f, 2000.f);
+
+			BallState ball = {};
+			ball.pos = Vec(carX, carY + dir * RocketSim::Math::RandFloat(300.f, 700.f), CommonValues::BALL_RADIUS);
+			ball.vel = Vec(-80.f * xChoice, -800.f * dir, 0.f);
+			ball.angVel = Vec(0.f, 0.f, 0.f);
+			arena->ball->SetState(ball);
+
+			int teamSlots[2] = { 0, 0 };
+			for (Car* car : arena->_cars) {
+				const int teamIdx = car->team == Team::BLUE ? 0 : 1;
+				const int slot = teamSlots[teamIdx]++;
+
+				if (car->team == attackTeam && slot == 0) {
+					const float yawDeg = dir * 90.f + xChoice * dir * RocketSim::Math::RandFloat(5.f, 15.f);
+					const float yawRad = yawDeg * (3.14159265f / 180.f);
+					CarState state = {};
+					state.pos = Vec(carX, carY, 17.f);
+					state.rotMat = Angle(yawRad, 0.f, 0.f).ToRotMat();
+					state.vel = Vec(250.f * xChoice, 900.f * dir, 0.f);
+					state.boost = 100.f;
+					state.isOnGround = true;
+					for (bool& contact : state.wheelsWithContact)
+						contact = true;
+					car->SetState(state);
+				} else if (car->team != attackTeam && slot == 0) {
+					car->SetState(StateSetterDetail::MakeGroundCarToward(
+						Vec(carX, dir * RocketSim::Math::RandFloat(3800.f, 4900.f), 17.f),
+						ball.pos,
+						0.f,
+						33.f
+					));
+				} else {
+					const float spreadX = std::clamp(
+						(slot % 2 == 1 ? -1.f : 1.f) * RocketSim::Math::RandFloat(250.f, 1500.f),
+						-3500.f,
+						3500.f
+					);
+					const float spreadY = RocketSim::Math::RandFloat(-1984.f, 1984.f);
+					car->SetState(StateSetterDetail::MakeGroundCarToward(
+						Vec(spreadX, spreadY, 17.f),
+						ball.pos,
+						RocketSim::Math::RandFloat(0.f, 450.f),
+						33.f
+					));
+				}
+			}
+		}
+	};
+
+	/**
 	 * StateSetter.Kickoff.Only: spawns standard kickoff and arms KickoffOnlyContext.
 	 */
 	class KickoffOnlyState : public StateSetter {
