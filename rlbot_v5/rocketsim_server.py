@@ -138,8 +138,12 @@ def parse_state_line(line: str) -> ArenaWireState:
     )
 
 
+def _frame_packet(payload: bytes) -> bytes:
+    return struct.pack("!H", len(payload)) + payload
+
+
 def _send_framed(sock: socket.socket, payload: bytes) -> None:
-    sock.sendall(struct.pack("!H", len(payload)) + payload)
+    sock.sendall(_frame_packet(payload))
 
 
 def _recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -171,18 +175,48 @@ def build_field_info() -> Any:
     return FieldInfo(boost_pads=boost_pads, goals=goals)
 
 
-def build_ball_prediction(state: ArenaWireState, num_slices: int = 720) -> Any:
-    """Predict 12 seconds of Soccar ball physics at 60 Hz for RLBot v5 bots."""
-    from rlbot_flatbuffers import BallPrediction, Physics, PredictionSlice, Rotator, Vector3
+_STATIC_FLAT_CACHE: dict[str, Any] = {}
 
+
+def _flat_static() -> dict[str, Any]:
+    if not _STATIC_FLAT_CACHE:
+        from rlbot_flatbuffers import (
+            BoxShape,
+            CorePacket,
+            MatchPhase,
+            Rotator,
+            ScoreInfo,
+            SphereShape,
+            Vector2,
+            Vector3,
+        )
+        _STATIC_FLAT_CACHE["zero_rot"] = Rotator(0.0, 0.0, 0.0)
+        _STATIC_FLAT_CACHE["zero_vec2"] = Vector2(0.0, 0.0)
+        _STATIC_FLAT_CACHE["hitbox"] = BoxShape(length=118.007, width=84.199, height=36.159)
+        _STATIC_FLAT_CACHE["hitbox_offset"] = Vector3(13.87566, 0.0, 20.75499)
+        _STATIC_FLAT_CACHE["empty_score"] = ScoreInfo()
+        _STATIC_FLAT_CACHE["ball_shape"] = SphereShape(diameter=182.5)
+        _STATIC_FLAT_CACHE["active_phase"] = MatchPhase.Active
+        _STATIC_FLAT_CACHE["field_info_frame"] = _frame_packet(CorePacket(message=build_field_info()).pack())
+    return _STATIC_FLAT_CACHE
+
+
+def build_ball_prediction(state: ArenaWireState, num_slices: int = 360) -> Any:
+    """Predict 6 seconds of Soccar ball physics at 60 Hz for RLBot v5 bots."""
+    from rlbot_flatbuffers import BallPrediction, Physics, PredictionSlice, Vector3
+
+    static = _flat_static()
+    zero_rot = static["zero_rot"]
     dt = 1.0 / 60.0
     r = 91.25
     x, y, z = state.ball_pos
     vx, vy, vz = state.ball_vel
     ax, ay, az = state.ball_ang
+    ang_vel = Vector3(ax, ay, az)
     t = state.seconds_elapsed + (1.0 / 120.0)
     drag = max(0.0, 1.0 - 0.0305 * dt)
     slices: list[PredictionSlice] = []
+    append = slices.append
     for _ in range(num_slices):
         vz -= 650.0 * dt
         vx *= drag
@@ -210,14 +244,14 @@ def build_ball_prediction(state: ArenaWireState, num_slices: int = 720) -> Any:
         elif z > 2044.0 - r:
             z = 2044.0 - r
             vz = -abs(vz) * 0.6
-        slices.append(
+        append(
             PredictionSlice(
                 game_seconds=t,
                 physics=Physics(
                     location=Vector3(x, y, z),
-                    rotation=Rotator(0.0, 0.0, 0.0),
+                    rotation=zero_rot,
                     velocity=Vector3(vx, vy, vz),
-                    angular_velocity=Vector3(ax, ay, az),
+                    angular_velocity=ang_vel,
                 ),
             )
         )
@@ -229,19 +263,23 @@ def wire_to_game_packet(state: ArenaWireState, names: tuple[str, str], opp_last_
         AirState,
         BallInfo,
         BoostPadState,
-        BoxShape,
         GamePacket,
         MatchInfo,
-        MatchPhase,
         Physics,
         PlayerInfo,
         Rotator,
-        ScoreInfo,
-        SphereShape,
         TeamInfo,
-        Vector2,
         Vector3,
     )
+
+    static = _flat_static()
+    hitbox = static["hitbox"]
+    hitbox_offset = static["hitbox_offset"]
+    empty_score = static["empty_score"]
+    zero_vec2 = static["zero_vec2"]
+    zero_rot = static["zero_rot"]
+    ball_shape = static["ball_shape"]
+    active_phase = static["active_phase"]
 
     players: list[PlayerInfo] = []
     for idx, car in enumerate(state.cars):
@@ -253,9 +291,9 @@ def wire_to_game_packet(state: ArenaWireState, names: tuple[str, str], opp_last_
                     velocity=Vector3(*car.vel),
                     angular_velocity=Vector3(*car.ang_vel),
                 ),
-                score_info=ScoreInfo(),
-                hitbox=BoxShape(length=118.007, width=84.199, height=36.159),
-                hitbox_offset=Vector3(13.87566, 0.0, 20.75499),
+                score_info=empty_score,
+                hitbox=hitbox,
+                hitbox_offset=hitbox_offset,
                 air_state=AirState(car.air_state),
                 dodge_timeout=car.dodge_timeout,
                 demolished_timeout=car.demolished_timeout,
@@ -270,7 +308,7 @@ def wire_to_game_packet(state: ArenaWireState, names: tuple[str, str], opp_last_
                 has_jumped=car.has_jumped,
                 has_double_jumped=car.has_double_jumped,
                 has_dodged=car.has_dodged,
-                dodge_dir=Vector2(0.0, 0.0),
+                dodge_dir=zero_vec2,
             )
         )
 
@@ -281,11 +319,11 @@ def wire_to_game_packet(state: ArenaWireState, names: tuple[str, str], opp_last_
             BallInfo(
                 physics=Physics(
                     location=Vector3(*state.ball_pos),
-                    rotation=Rotator(0.0, 0.0, 0.0),
+                    rotation=zero_rot,
                     velocity=Vector3(*state.ball_vel),
                     angular_velocity=Vector3(*state.ball_ang),
                 ),
-                shape=SphereShape(diameter=182.5),
+                shape=ball_shape,
                 charge_level=-1,
                 target_speed=0.0,
             )
@@ -295,7 +333,7 @@ def wire_to_game_packet(state: ArenaWireState, names: tuple[str, str], opp_last_
             game_time_remaining=max(0.0, 300.0 - state.seconds_elapsed),
             is_overtime=False,
             is_unlimited_time=False,
-            match_phase=MatchPhase.Active,
+            match_phase=active_phase,
             world_gravity_z=-650.0,
             game_speed=1.0,
             last_spectated=0,
@@ -557,6 +595,10 @@ class ArenaHostClient:
                         raise TimeoutError(f"Timed out waiting for opponent '{opp_name}' to connect")
                     srv.settimeout(min(0.5, remaining))
             conn.settimeout(connect_timeout)
+            try:
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
 
             # Read initial ConnectionSettings packet from opponent.
             conn_pkt = InterfacePacket.unpack(_recv_framed(conn))
@@ -583,7 +625,7 @@ class ArenaHostClient:
             )
 
             _send_framed(conn, CorePacket(message=match_cfg).pack())
-            _send_framed(conn, CorePacket(message=build_field_info()).pack())
+            conn.sendall(_flat_static()["field_info_frame"])
             _send_framed(
                 conn,
                 CorePacket(
@@ -608,6 +650,8 @@ class ArenaHostClient:
 
             names = ("Carnage-Lite", opp_name) if carnage_team == 0 else (opp_name, "Carnage-Lite")
             sent_initial_prediction = False
+            last_pred_frame = -100
+            last_pred_vel: tuple[float, float, float] | None = None
 
             while True:
                 raw = self.proc.stdout.readline()
@@ -628,13 +672,25 @@ class ArenaHostClient:
                     continue
 
                 wire = parse_state_line(line)
+                outbound_chunks: list[bytes] = []
                 if wants_ball_predictions:
-                    _send_framed(conn, CorePacket(message=build_ball_prediction(wire)).pack())
-                    if not sent_initial_prediction:
-                        time.sleep(0.02)
-                        sent_initial_prediction = True
+                    vx, vy, vz = wire.ball_vel
+                    vel_jump = (
+                        last_pred_vel is None
+                        or (abs(vx - last_pred_vel[0]) + abs(vy - last_pred_vel[1]) + abs(vz - last_pred_vel[2])) > 20.0
+                    )
+                    if not sent_initial_prediction or vel_jump or (wire.frame_num - last_pred_frame) >= 12:
+                        outbound_chunks.append(_frame_packet(CorePacket(message=build_ball_prediction(wire)).pack()))
+                        last_pred_frame = wire.frame_num
+                        last_pred_vel = wire.ball_vel
+                        if not sent_initial_prediction:
+                            conn.sendall(b"".join(outbound_chunks))
+                            outbound_chunks.clear()
+                            time.sleep(0.02)
+                            sent_initial_prediction = True
                 game_pkt = wire_to_game_packet(wire, names, last_sent_ctrl)
-                _send_framed(conn, CorePacket(message=game_pkt).pack())
+                outbound_chunks.append(_frame_packet(CorePacket(message=game_pkt).pack()))
+                conn.sendall(b"".join(outbound_chunks))
 
                 # Drain opponent response until PlayerInput arrives for this tick.
                 while True:

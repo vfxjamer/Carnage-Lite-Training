@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import csv
 import json
+import os
 import sys
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Sequence
@@ -51,6 +54,7 @@ def run_progressive_gauntlet(
     games_per_opponent: int = 2,
     advance_win_rate: float = 0.50,
     initial_elo: float = 450.0,
+    play_tier_fn: Callable[[str, Sequence[BotOpponent], int], list[MatchRecord]] | None = None,
 ) -> dict[str, object]:
     """
     Evaluate Carnage progressively from the lowest tier upward:
@@ -65,24 +69,28 @@ def run_progressive_gauntlet(
     for tier_name, bots in tier_groups:
         frontier_tier = tier_name
         tier_records: list[MatchRecord] = []
-        for opp in bots:
-            for game_idx in range(games_per_opponent):
-                carnage_team = game_idx % 2
-                score = play_game_fn(opp, carnage_team)
-                if score is None:
-                    break
-                carnage_goals, opp_goals = score
-                rec = MatchRecord(
-                    opponent_key=opp.key,
-                    opponent_name=opp.name,
-                    tier=tier_name,
-                    anchor_elo=opp.anchor_elo,
-                    carnage_team=carnage_team,
-                    carnage_goals=carnage_goals,
-                    opponent_goals=opp_goals,
-                )
-                tier_records.append(rec)
-                all_records.append(rec)
+        if play_tier_fn is not None:
+            tier_records = play_tier_fn(tier_name, bots, games_per_opponent)
+            all_records.extend(tier_records)
+        else:
+            for opp in bots:
+                for game_idx in range(games_per_opponent):
+                    carnage_team = game_idx % 2
+                    score = play_game_fn(opp, carnage_team)
+                    if score is None:
+                        break
+                    carnage_goals, opp_goals = score
+                    rec = MatchRecord(
+                        opponent_key=opp.key,
+                        opponent_name=opp.name,
+                        tier=tier_name,
+                        anchor_elo=opp.anchor_elo,
+                        carnage_team=carnage_team,
+                        carnage_goals=carnage_goals,
+                        opponent_goals=opp_goals,
+                    )
+                    tier_records.append(rec)
+                    all_records.append(rec)
 
         if not tier_records:
             tier_outcomes.append(
@@ -190,13 +198,50 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--roster", type=Path, default=DEFAULT_ROSTER_PATH)
     parser.add_argument("--out-json", type=Path, required=True)
     parser.add_argument("--results-dir", type=Path, default=DEFAULT_RESULTS_DIR)
-    parser.add_argument("--games-per-opponent", type=int, default=2)
-    parser.add_argument("--match-seconds", type=float, default=120.0)
+    parser.add_argument("--games-per-opponent", type=int, default=5)
+    parser.add_argument("--match-seconds", type=float, default=300.0)
+    parser.add_argument("--parallel-workers", type=int, default=0, help="Concurrent match workers (0 = auto CPU count)")
     parser.add_argument("--advance-win-rate", type=float, default=0.50)
     parser.add_argument("--timesteps", type=int, default=0)
     parser.add_argument("--include-non-1v1-tagged", action="store_true")
     parser.add_argument("--no-csv", action="store_true", help="Skip appending tiered_elo_history.csv (log via W&B instead)")
     return parser
+
+
+_WORKER_HOST = None
+
+
+def _close_worker_host() -> None:
+    global _WORKER_HOST
+    if _WORKER_HOST is not None:
+        try:
+            _WORKER_HOST.close()
+        except Exception:
+            pass
+        _WORKER_HOST = None
+
+
+def _init_worker_host(arena_bin_str: str, meshes_str: str, policy_str: str) -> None:
+    global _WORKER_HOST
+    from rlbot_v5.rocketsim_server import ArenaHostClient
+
+    _WORKER_HOST = ArenaHostClient(Path(arena_bin_str), Path(meshes_str), Path(policy_str))
+    atexit.register(_close_worker_host)
+
+
+def _worker_play_match(task: tuple[BotOpponent, str, int, float]) -> tuple[BotOpponent, int, tuple[int, int] | None]:
+    opp, bot_toml_str, carnage_team, match_seconds = task
+    assert _WORKER_HOST is not None
+    try:
+        score = _WORKER_HOST.play_match_with_rlbot_v5(
+            Path(bot_toml_str),
+            carnage_team=carnage_team,
+            match_seconds=match_seconds,
+        )
+        return opp, carnage_team, score
+    except Exception as exc:
+        print(f"[TieredELO] Skipping failed opponent {opp.name} ({opp.tier}): {exc}", file=sys.stderr)
+        return opp, carnage_team, None
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -240,27 +285,70 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.out_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         return 0
 
-    host = ArenaHostClient(args.arena_bin, args.meshes, args.policy)
-    try:
-        def _play_safe(opp: BotOpponent, team: int) -> tuple[int, int] | None:
-            try:
-                return host.play_match_with_rlbot_v5(
-                    resolved_paths[opp.key],
-                    carnage_team=team,
-                    match_seconds=args.match_seconds,
-                )
-            except Exception as exc:
-                print(f"[TieredELO] Skipping failed opponent {opp.name} ({opp.tier}): {exc}", file=sys.stderr)
-                return None
+    max_tier_games = max(len(bots) * args.games_per_opponent for _, bots in tier_groups)
+    auto_workers = max(1, min(max_tier_games, os.cpu_count() or 2))
+    workers = auto_workers if args.parallel_workers <= 0 else min(max_tier_games, args.parallel_workers)
 
-        eval_result = run_progressive_gauntlet(
-            tier_groups=tier_groups,
-            play_game_fn=_play_safe,
-            games_per_opponent=args.games_per_opponent,
-            advance_win_rate=args.advance_win_rate,
-        )
-    finally:
-        host.close()
+    if workers <= 1:
+        host = ArenaHostClient(args.arena_bin, args.meshes, args.policy)
+        try:
+            def _play_safe(opp: BotOpponent, team: int) -> tuple[int, int] | None:
+                try:
+                    return host.play_match_with_rlbot_v5(
+                        resolved_paths[opp.key],
+                        carnage_team=team,
+                        match_seconds=args.match_seconds,
+                    )
+                except Exception as exc:
+                    print(f"[TieredELO] Skipping failed opponent {opp.name} ({opp.tier}): {exc}", file=sys.stderr)
+                    return None
+
+            eval_result = run_progressive_gauntlet(
+                tier_groups=tier_groups,
+                play_game_fn=_play_safe,
+                games_per_opponent=args.games_per_opponent,
+                advance_win_rate=args.advance_win_rate,
+            )
+        finally:
+            host.close()
+    else:
+        with ProcessPoolExecutor(
+            max_workers=workers,
+            initializer=_init_worker_host,
+            initargs=(str(args.arena_bin), str(args.meshes), str(args.policy)),
+        ) as executor:
+            def _play_tier_parallel(tier_name: str, bots: Sequence[BotOpponent], games_per_opp: int) -> list[MatchRecord]:
+                tasks: list[tuple[BotOpponent, str, int, float]] = [
+                    (opp, str(resolved_paths[opp.key]), game_idx % 2, args.match_seconds)
+                    for opp in bots
+                    for game_idx in range(games_per_opp)
+                ]
+                futures = [executor.submit(_worker_play_match, task) for task in tasks]
+                records: list[MatchRecord] = []
+                for fut in as_completed(futures):
+                    opp, carnage_team, score = fut.result()
+                    if score is None:
+                        continue
+                    records.append(
+                        MatchRecord(
+                            opponent_key=opp.key,
+                            opponent_name=opp.name,
+                            tier=tier_name,
+                            anchor_elo=opp.anchor_elo,
+                            carnage_team=carnage_team,
+                            carnage_goals=score[0],
+                            opponent_goals=score[1],
+                        )
+                    )
+                return records
+
+            eval_result = run_progressive_gauntlet(
+                tier_groups=tier_groups,
+                play_game_fn=lambda _opp, _team: None,
+                games_per_opponent=args.games_per_opponent,
+                advance_win_rate=args.advance_win_rate,
+                play_tier_fn=_play_tier_parallel,
+            )
 
     if not args.no_csv:
         append_tiered_history(args.results_dir, args.timesteps, eval_result)

@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <filesystem>
 #include <iomanip>
@@ -44,25 +46,23 @@ namespace Carnage::Eval {
 			return 4;     // AirState::InAir
 		}
 
-		inline void WriteCarFields(std::ostringstream& out, const RLGC::Player& p) {
+		inline int WriteCarFields(char* dst, size_t cap, const RLGC::Player& p) {
 			const RocketSim::Angle ypr = RocketSim::Angle::FromRotMat(p.rotMat);
 			const int airState = ComputeAirState(p);
 			const float dodgeTimeout = (!p.isOnGround && p.hasJumped && !p.hasDoubleJumped && !p.hasFlipped)
 				? std::max(0.f, 1.25f - p.airTimeSinceJump)
 				: -1.f;
 			const float demoTimeout = p.isDemoed ? std::max(0.f, p.demoRespawnTimer) : -1.f;
-			out << ' ' << p.pos.x << ' ' << p.pos.y << ' ' << p.pos.z
-				<< ' ' << ypr.yaw << ' ' << ypr.pitch << ' ' << ypr.roll
-				<< ' ' << p.vel.x << ' ' << p.vel.y << ' ' << p.vel.z
-				<< ' ' << p.angVel.x << ' ' << p.angVel.y << ' ' << p.angVel.z
-				<< ' ' << p.boost
-				<< ' ' << airState
-				<< ' ' << dodgeTimeout
-				<< ' ' << demoTimeout
-				<< ' ' << (p.hasJumped ? 1 : 0)
-				<< ' ' << (p.hasDoubleJumped ? 1 : 0)
-				<< ' ' << (p.hasFlipped ? 1 : 0)
-				<< ' ' << (p.isSupersonic ? 1 : 0);
+			return std::snprintf(
+				dst, cap,
+				" %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f %d %.5f %.5f %d %d %d %d",
+				p.pos.x, p.pos.y, p.pos.z,
+				ypr.yaw, ypr.pitch, ypr.roll,
+				p.vel.x, p.vel.y, p.vel.z,
+				p.angVel.x, p.angVel.y, p.angVel.z,
+				p.boost, airState, dodgeTimeout, demoTimeout,
+				p.hasJumped ? 1 : 0, p.hasDoubleJumped ? 1 : 0, p.hasFlipped ? 1 : 0, p.isSupersonic ? 1 : 0
+			);
 		}
 	}
 
@@ -73,8 +73,12 @@ namespace Carnage::Eval {
 	inline int RunArenaHostLoop(const std::string& meshesPath, const GGL::PartialModelConfig& policyConfig) {
 #ifdef _WIN32
 		_putenv_s("ROCKETGPU_COLLISION_MESH_DIR", meshesPath.c_str());
+		_putenv_s("OMP_NUM_THREADS", "1");
+		_putenv_s("MKL_NUM_THREADS", "1");
 #else
 		setenv("ROCKETGPU_COLLISION_MESH_DIR", meshesPath.c_str(), 1);
+		setenv("OMP_NUM_THREADS", "1", 1);
+		setenv("MKL_NUM_THREADS", "1", 1);
 #endif
 		RocketSim::Init(meshesPath);
 
@@ -82,6 +86,9 @@ namespace Carnage::Eval {
 		auto actionParser = std::make_unique<RLGC::CarnageAction>();
 		std::unique_ptr<GGL::InferUnit> inferUnit;
 		std::string loadedPolicyDir;
+
+		std::ios::sync_with_stdio(false);
+		std::cin.tie(nullptr);
 
 		std::cout << std::fixed << std::setprecision(5);
 		std::cout << "READY\n" << std::flush;
@@ -146,6 +153,10 @@ namespace Carnage::Eval {
 			bool updateCarnageAction = true;
 			bool aborted = false;
 
+			std::string ctrlLine;
+			ctrlLine.reserve(256);
+			char pktBuf[4096];
+
 			const float dt = RLGC::CommonValues::TICK_TIME;
 			while (simSeconds < maxSimSeconds) {
 				gs.UpdateFromArena(arena, stepActions, hasPrevGs ? &prevGs : nullptr);
@@ -164,40 +175,56 @@ namespace Carnage::Eval {
 					gs.UpdateFromArena(arena, stepActions, nullptr);
 				}
 
-				// Emit state for RLBot v5 FlatBuffers bridge.
-				std::ostringstream pkt;
-				pkt << std::fixed << std::setprecision(5);
-				pkt << "S " << frameNum << ' ' << simSeconds << ' ' << blueGoals << ' ' << orangeGoals
-					<< ' ' << gs.ball.pos.x << ' ' << gs.ball.pos.y << ' ' << gs.ball.pos.z
-					<< ' ' << gs.ball.vel.x << ' ' << gs.ball.vel.y << ' ' << gs.ball.vel.z
-					<< ' ' << gs.ball.angVel.x << ' ' << gs.ball.angVel.y << ' ' << gs.ball.angVel.z
-					<< '|';
-				for (int i = 0; i < RLGC::CommonValues::BOOST_LOCATIONS_AMOUNT; i++) {
-					if (i > 0) pkt << ' ';
-					pkt << (gs.boostPads[i] ? 1 : 0) << ' ' << gs.boostPadTimers[i];
+				// Emit state for RLBot v5 FlatBuffers bridge without per-tick ostringstream allocs.
+				int off = std::snprintf(
+					pktBuf, sizeof(pktBuf),
+					"S %llu %.5f %d %d %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f|",
+					static_cast<unsigned long long>(frameNum),
+					simSeconds, blueGoals, orangeGoals,
+					gs.ball.pos.x, gs.ball.pos.y, gs.ball.pos.z,
+					gs.ball.vel.x, gs.ball.vel.y, gs.ball.vel.z,
+					gs.ball.angVel.x, gs.ball.angVel.y, gs.ball.angVel.z
+				);
+				for (int i = 0; i < RLGC::CommonValues::BOOST_LOCATIONS_AMOUNT && off > 0 && static_cast<size_t>(off) < sizeof(pktBuf); i++) {
+					off += std::snprintf(
+						pktBuf + off, sizeof(pktBuf) - static_cast<size_t>(off),
+						i > 0 ? " %d %.5f" : "%d %.5f",
+						gs.boostPads[i] ? 1 : 0, gs.boostPadTimers[i]
+					);
 				}
-				pkt << '|';
-				detail::WriteCarFields(pkt, gs.players[0]);
-				pkt << '|';
-				detail::WriteCarFields(pkt, gs.players[1]);
-				pkt << '\n';
-				std::cout << pkt.str() << std::flush;
+				if (off > 0 && static_cast<size_t>(off) < sizeof(pktBuf))
+					pktBuf[off++] = '|';
+				if (off > 0 && static_cast<size_t>(off) < sizeof(pktBuf))
+					off += detail::WriteCarFields(pktBuf + off, sizeof(pktBuf) - static_cast<size_t>(off), gs.players[0]);
+				if (off > 0 && static_cast<size_t>(off) < sizeof(pktBuf))
+					pktBuf[off++] = '|';
+				if (off > 0 && static_cast<size_t>(off) < sizeof(pktBuf))
+					off += detail::WriteCarFields(pktBuf + off, sizeof(pktBuf) - static_cast<size_t>(off), gs.players[1]);
+				if (off > 0 && static_cast<size_t>(off) + 1 < sizeof(pktBuf)) {
+					pktBuf[off++] = '\n';
+					std::cout.write(pktBuf, off);
+					std::cout.flush();
+				}
 
-				std::string ctrlLine;
 				if (!std::getline(std::cin, ctrlLine)) {
 					aborted = true;
 					break;
 				}
-				std::istringstream ciss(ctrlLine);
-				std::string ccmd;
-				ciss >> ccmd;
-				if (ccmd == "STOP" || ccmd == "QUIT") {
-					aborted = (ccmd == "QUIT");
+				if (ctrlLine.rfind("STOP", 0) == 0 || ctrlLine.rfind("QUIT", 0) == 0) {
+					aborted = (ctrlLine[0] == 'Q');
 					break;
 				}
-				if (ccmd == "C") {
-					int j = 0, b = 0, h = 0;
-					ciss >> oppAction.throttle >> oppAction.steer >> oppAction.pitch >> oppAction.yaw >> oppAction.roll >> j >> b >> h;
+				if (ctrlLine.size() >= 2 && ctrlLine[0] == 'C' && ctrlLine[1] == ' ') {
+					const char* p = ctrlLine.c_str() + 2;
+					char* end = nullptr;
+					oppAction.throttle = std::strtof(p, &end); p = end;
+					oppAction.steer = std::strtof(p, &end); p = end;
+					oppAction.pitch = std::strtof(p, &end); p = end;
+					oppAction.yaw = std::strtof(p, &end); p = end;
+					oppAction.roll = std::strtof(p, &end); p = end;
+					const long j = std::strtol(p, &end, 10); p = end;
+					const long b = std::strtol(p, &end, 10); p = end;
+					const long h = std::strtol(p, &end, 10);
 					oppAction.jump = (j != 0);
 					oppAction.boost = (b != 0);
 					oppAction.handbrake = (h != 0);

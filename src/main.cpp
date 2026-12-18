@@ -731,11 +731,11 @@ int main(int argc, char* argv[]) {
 		config.writeCsvMetrics = resolvedWriteCsv;
 		config.savePolicyVersions = true;
 		config.skillTracker.enabled = true;
-		config.skillTracker.numArenas = 16;
-		config.skillTracker.simTime = 45;
-		config.skillTracker.maxSimTime = 240;
-		config.skillTracker.ratingInc = 5;
-		config.skillTracker.initialRating = 0;
+		config.skillTracker.numArenas = 5;
+		config.skillTracker.simTime = 300.f;
+		config.skillTracker.maxSimTime = 300.f;
+		config.skillTracker.ratingInc = 16.f;
+		config.skillTracker.initialRating = 450.f;
 		config.skillTracker.deterministic = true;
 		config.skillTracker.updateOnNewVersion = true;
 		tieredConfig.writeCsv = resolvedWriteCsv;
@@ -799,7 +799,7 @@ int main(int argc, char* argv[]) {
 		RG_LOG("Checkpoint ELO: every 25,000,000 timesteps; "
 			<< (tieredConfig.enabled
 				? "Tiered RLBot v5 progression (Silver -> SSL)."
-				: "self-play ELO separated by game mode."));
+				: "fast GPU 1v1 self-play ELO (5x 300s matches)."));
 		RG_LOG("Reward metrics sink: " << (runtime.writeCsvMetrics ? runtime.rewardMetricsPath.string() : "W&B only (CSV disabled)"));
 
 		learner.Start();

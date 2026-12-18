@@ -79,6 +79,7 @@ namespace GGL {
 			float prevSimTime;
 
 			int iterationsSinceRan = 0;
+			int evalParity = 0;
 
 			SkillRating curRatings = {};
 			std::string lastRankName;

@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <utility>
 #include <vector>
@@ -494,6 +495,91 @@ namespace {
 		TEST_CHECK(!at::autocast::is_autocast_enabled(at::kCPU));
 		return 0;
 	}
+
+	int TestSelfPlay1v1SkillEval() {
+		if (RocketSim::GetStage() != RocketSimStage::INITIALIZED)
+			RocketSim::Init("collision_meshes", true);
+
+		TempDirGuard tempGuard(std::filesystem::temp_directory_path() / "carnage_selfplay_elo_test");
+		const auto& tempDir = tempGuard.path;
+
+		auto envCreateFunc = [](int) -> RLGC::EnvCreateResult {
+			RLGC::EnvCreateResult result = {};
+			result.arena = Arena::Create(GameMode::SOCCAR);
+			result.arena->AddCar(Team::BLUE);
+			result.arena->AddCar(Team::ORANGE);
+			result.actionParser = new RLGC::CarnageAction();
+			result.obsBuilder = new RLGC::DefaultObsPadded(2);
+			result.stateSetter = new RLGC::KickoffState();
+			result.terminalConditions = {
+				new RLGC::NoTouchCondition(10),
+				new RLGC::GoalScoreCondition()
+			};
+			result.rewards = {
+				{ new RLGC::TouchBallReward(), 1.0f }
+			};
+			return result;
+		};
+
+		GGL::LearnerConfig cfg = {};
+		cfg.deviceType = GGL::LearnerDeviceType::CPU;
+		cfg.renderMode = false;
+		cfg.tickSkip = 8;
+		cfg.actionDelay = 7;
+		cfg.numGames = 2;
+		cfg.checkpointFolder = tempDir;
+		cfg.checkpointsToKeep = 2;
+		cfg.tsPerSave = 100000;
+		cfg.tsPerVersion = 1;
+		cfg.maxOldVersions = 4;
+		cfg.maxIterations = 2;
+		cfg.randomSeed = 99;
+		cfg.standardizeReturns = true;
+		cfg.addRewardsToMetrics = false;
+		cfg.sendMetrics = false;
+		cfg.savePolicyVersions = true;
+		cfg.skillTracker.enabled = true;
+		cfg.skillTracker.numArenas = 5;
+		cfg.skillTracker.simTime = 1.0f;
+		cfg.skillTracker.maxSimTime = 1.0f;
+		cfg.skillTracker.updateInterval = 1;
+		cfg.skillTracker.initialRating = 450.f;
+		cfg.skillTracker.ratingInc = 16.f;
+		cfg.ppo.tsPerItr = 64;
+		cfg.ppo.batchSize = 64;
+		cfg.ppo.miniBatchSize = 64;
+		cfg.ppo.epochs = 1;
+		cfg.ppo.policyLR = 1.5e-4f;
+		cfg.ppo.criticLR = 2.0e-4f;
+		cfg.ppo.sharedHead = {};
+		cfg.ppo.policy.layerSizes = { 64, 64 };
+		cfg.ppo.critic.layerSizes = { 64, 64 };
+		cfg.ppo.policy.addLayerNorm = true;
+		cfg.ppo.critic.addLayerNorm = true;
+		cfg.ppo.policy.activationType = GGL::ModelActivationType::RELU;
+		cfg.ppo.critic.activationType = GGL::ModelActivationType::RELU;
+		cfg.ppo.policy.optimType = GGL::ModelOptimType::ADAM;
+		cfg.ppo.critic.optimType = GGL::ModelOptimType::ADAM;
+
+		{
+			GGL::Learner learner(envCreateFunc, cfg);
+			learner.Start();
+			TEST_CHECK(learner.totalIterations == 2);
+		}
+
+		const auto eloCsv = tempDir / "elo_history.csv";
+		TEST_CHECK(std::filesystem::exists(eloCsv));
+		std::ifstream fin(eloCsv);
+		TEST_CHECK(fin.good());
+		int lineCount = 0;
+		std::string line;
+		while (std::getline(fin, line)) {
+			if (!line.empty())
+				lineCount++;
+		}
+		TEST_CHECK(lineCount >= 2);
+		return 0;
+	}
 }
 
 int main() {
@@ -506,6 +592,8 @@ int main() {
 	if (TestSignalStopAndSequentialLearners() != 0)
 		return 1;
 	if (TestHalfPrecisionCpuFallbackSafety() != 0)
+		return 1;
+	if (TestSelfPlay1v1SkillEval() != 0)
 		return 1;
 	std::cout << "CarnageGigaLearnCpuTests: ALL PASSED\n";
 	return 0;

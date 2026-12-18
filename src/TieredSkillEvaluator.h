@@ -22,14 +22,14 @@
 
 namespace Carnage::Eval {
 	struct TieredSkillConfig {
-		bool enabled = true;
+		bool enabled = false;
 		std::filesystem::path executablePath;
 		std::filesystem::path meshesPath = "collision_meshes";
 		std::filesystem::path botpackDir;
 		std::filesystem::path scriptPath;
 		std::string pythonExe;
-		int gamesPerBot = 2;
-		float matchSeconds = 120.f;
+		int gamesPerBot = 5;
+		float matchSeconds = 300.f;
 		float advanceWinRate = 0.50f;
 		bool includeNon1v1Tagged = true;
 		bool writeCsv = false;

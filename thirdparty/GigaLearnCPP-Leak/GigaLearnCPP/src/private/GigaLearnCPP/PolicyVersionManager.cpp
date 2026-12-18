@@ -1,6 +1,7 @@
 #include "PolicyVersionManager.h"
 #include <nlohmann/json.hpp>
 
+#include <GigaLearnCPP/Util/Timer.h>
 #include <GigaLearnCPP/Util/Utils.h>
 #include "TrainingSchedule.h"
 
@@ -11,8 +12,87 @@
 #include <private/GigaLearnCPP/Util/WelfordStat.h>
 #include <private/GigaLearnCPP/Util/CPUKernels.h>
 
+#include <cmath>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <unordered_map>
+
+#ifdef RG_CUDA_SUPPORT
+namespace {
+	struct SkillEvalCudaState {
+		std::unique_ptr<GGL::Model> oldPolicyClone;
+		std::unique_ptr<GGL::Model> oldSharedClone;
+		std::unique_ptr<c10::cuda::CUDAStream> evalStream;
+		std::unique_ptr<at::cuda::CUDAGraph> evalGraph;
+		at::cuda::MempoolId_t evalMempool{ 0, 0 };
+		bool graphCaptured = false;
+
+		const void* newPolicyDataPtr = nullptr;
+		const void* newSharedDataPtr = nullptr;
+		c10::DeviceIndex deviceIdx = -1;
+		int obsSize = 0;
+		int numActions = 0;
+		int numPlayers = 0;
+		int numNew = 0;
+		int numOld = 0;
+		bool useHalfPrec = false;
+		bool standardizeObs = false;
+		bool deterministic = false;
+
+		float appliedInvTemp = 0.0f;
+		torch::Tensor gpuInvTemp;
+		torch::Tensor gpuMean;
+		torch::Tensor gpuInvStd;
+
+		torch::Tensor staticObs;
+		torch::Tensor staticMasks;
+		torch::Tensor staticNewIdx;
+		torch::Tensor staticOldIdx;
+		torch::Tensor staticUniformNew;
+		torch::Tensor staticUniformOld;
+		torch::Tensor staticCombinedActions;
+
+		torch::Tensor cpuPinnedObs;
+		torch::Tensor cpuPinnedMasks;
+		torch::Tensor cpuPinnedActions;
+
+		void ResetGraph() {
+			if (evalGraph) {
+				evalGraph->reset();
+				evalGraph.reset();
+			}
+			graphCaptured = false;
+		}
+	};
+
+	std::mutex& GetSkillEvalCudaMutex() {
+		static std::mutex mtx;
+		return mtx;
+	}
+
+	std::unordered_map<const GGL::PolicyVersionManager*, std::unique_ptr<SkillEvalCudaState>>& GetSkillEvalCudaMap() {
+		static std::unordered_map<const GGL::PolicyVersionManager*, std::unique_ptr<SkillEvalCudaState>> map;
+		return map;
+	}
+
+	SkillEvalCudaState& GetOrCreateSkillEvalCudaState(const GGL::PolicyVersionManager* mgr) {
+		std::lock_guard<std::mutex> lock(GetSkillEvalCudaMutex());
+		auto& ptr = GetSkillEvalCudaMap()[mgr];
+		if (!ptr)
+			ptr = std::make_unique<SkillEvalCudaState>();
+		return *ptr;
+	}
+
+	void DestroySkillEvalCudaState(const GGL::PolicyVersionManager* mgr) {
+		std::lock_guard<std::mutex> lock(GetSkillEvalCudaMutex());
+		GetSkillEvalCudaMap().erase(mgr);
+	}
+}
+#endif
 
 using namespace nlohmann;
 
@@ -95,6 +175,9 @@ GGL::PolicyVersionManager::PolicyVersionManager(
 }
 
 GGL::PolicyVersionManager::~PolicyVersionManager() {
+#ifdef RG_CUDA_SUPPORT
+	DestroySkillEvalCudaState(this);
+#endif
 	for (auto& version : versions)
 		version.models.Free();
 	versions.clear();
@@ -286,165 +369,465 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 
 	if (!skill.envSet || versions.empty())
 		return;
-	
-	auto fnUpdateRatings = [this](SkillRating& winner, SkillRating& loser, RLGC::GameState& state) {
-		float& winnerRating = winner.GetRating(state, skill.config.initialRating);
-		float& loserRating = loser.GetRating(state, skill.config.initialRating);
-		
-		// Update according to ELO math
-		float expDelta = (loserRating - winnerRating) / 400;
-		float expected = 1 / (powf(10, expDelta) + 1);
 
-		winnerRating += skill.config.ratingInc * (1 - expected);
-		loserRating += skill.config.ratingInc * (expected - 1);
-	};
+	const size_t numArenas = skill.envSet->arenas.size();
+	if (numArenas == 0)
+		return;
 
-	
-	Team newTeam;
-	int oldVersionIndex;
-	float totalSimTime;
-	if (skill.doContinuation) {
-		RG_ASSERT(skill.prevOldVersionIndex < versions.size());
-		oldVersionIndex = skill.prevOldVersionIndex;
-		newTeam = skill.prevNewTeam;
-		totalSimTime = skill.prevSimTime;
-	} else {
-		oldVersionIndex = Math::RandInt(0, versions.size());
-		newTeam = (Team)Math::RandInt(0, 2);
-		totalSimTime = 0;
-
-		std::fill(skill.envSet->state.terminals.begin(), skill.envSet->state.terminals.end(), RLGC::TerminalType::TRUNCATED);
-		skill.envSet->Reset();
-	}
-	skill.doContinuation = false;
-
+	const int oldVersionIndex = (versions.size() > 1)
+		? Math::RandInt(0, (int)versions.size() - 1)
+		: 0;
 	auto& oldVersion = versions[oldVersionIndex];
 
-	// Find which players are on which teams
-	std::vector<int>
-		newPlayers = {}, 
-		oldPlayers = {};
-	for (int i = 0; i < skill.envSet->arenas.size(); i++) {
+	skill.doContinuation = false;
+	skill.curGoals = 0;
+	std::fill(skill.envSet->state.terminals.begin(), skill.envSet->state.terminals.end(), RLGC::TerminalType::TRUNCATED);
+	skill.envSet->Reset();
+
+	std::vector<Team> arenaNewTeam(numArenas);
+	for (size_t i = 0; i < numArenas; i++)
+		arenaNewTeam[i] = (Team)((i + (size_t)skill.evalParity) & 1);
+
+	std::vector<int64_t> newPlayers, oldPlayers;
+	newPlayers.reserve(skill.envSet->state.numPlayers);
+	oldPlayers.reserve(skill.envSet->state.numPlayers);
+	for (size_t i = 0; i < numArenas; i++) {
 		auto& state = skill.envSet->state.gameStates[i];
-		for (int j = 0; j < state.players.size(); j++) {
-			int playerIdx = skill.envSet->state.arenaPlayerStartIdx[i] + j;
-			bool isNew = (state.players[j].team == newTeam);
+		for (size_t j = 0; j < state.players.size(); j++) {
+			int64_t playerIdx = skill.envSet->state.arenaPlayerStartIdx[i] + (int64_t)j;
+			bool isNew = (state.players[j].team == arenaNewTeam[i]);
 			(isNew ? newPlayers : oldPlayers).push_back(playerIdx);
 		}
 	}
 
-	torch::Tensor
-		tNewPlayers = torch::tensor(newPlayers),
-		tOldPlayers = torch::tensor(oldPlayers);
-
-	int newGoals = 0, oldGoals = 0;
-
-	RG_LOG("Running skill matches (simTime=" << skill.config.simTime << ")...");
-
-	SkillRating prevCurRatings = skill.curRatings;
+	const int obsSize = skill.envSet->obsSize;
+	const int numActions = skill.envSet->numActions;
+	const int numPlayers = skill.envSet->state.numPlayers;
+	const int numNew = (int)newPlayers.size();
+	const int numOld = (int)oldPlayers.size();
+	const bool standardizeObs = (obsStat && obsStat->width == obsSize);
 
 	std::vector<float> meanF32, invStdF32;
-	if (obsStat && obsStat->width > 0) {
-		meanF32.resize(obsStat->width);
-		invStdF32.resize(obsStat->width);
+	if (standardizeObs) {
+		meanF32.resize(obsSize);
+		invStdF32.resize(obsSize);
 		obsStat->GetClampedMeanAndInvStd(maxObsMeanRange, minObsSTD, meanF32.data(), invStdF32.data());
 	}
-	std::vector<int> combinedActions(skill.envSet->state.numPlayers, -1);
 
-	float stepTime = skill.envSet->config.tickSkip * RLGC::CommonValues::TICK_TIME;
-	for (float t = 0; 
-		t < skill.config.simTime && totalSimTime < skill.config.maxSimTime && skill.curGoals < skill.envSet->arenas.size();
-		t += stepTime, totalSimTime += stepTime) {
+	const float stepTime = skill.envSet->config.tickSkip * RLGC::CommonValues::TICK_TIME;
+	const float evalSimTime = RS_MIN(skill.config.simTime, skill.config.maxSimTime);
+	const int totalSteps = std::max(1, (int)std::lround(evalSimTime / stepTime));
 
-		skill.envSet->Reset();
+	RG_LOG("Running skill matches (" << numArenas << "x " << (int)std::lround(evalSimTime) << "s vs v" << oldVersion.timesteps << ")...");
 
-		torch::Tensor tStates = DIMLIST2_TO_TENSOR<float>(skill.envSet->state.obs);
-		if (obsStat && obsStat->width == tStates.size(1)) {
-			CPUKernels::StandardizeObsAVX2(
-				tStates.data_ptr<float>(), tStates.const_data_ptr<float>(),
-				meanF32.data(), invStdF32.data(), (int)tStates.size(0), obsStat->width
-			);
-		}
-		torch::Tensor tActionMasks = DIMLIST2_TO_TENSOR<uint8_t>(skill.envSet->state.actionMasks);
+	Timer evalTimer;
+	std::vector<int> combinedActions(numPlayers, 0);
+	std::vector<int> matchNewGoals(numArenas, 0);
+	std::vector<int> matchOldGoals(numArenas, 0);
+	bool anyTerminal = false;
 
-		torch::Tensor tNewStates = tStates.index_select(0, tNewPlayers);
-		torch::Tensor tOldStates = tStates.index_select(0, tOldPlayers);
-
-		torch::Tensor tNewActionMasks = tActionMasks.index_select(0, tNewPlayers);
-		torch::Tensor tOldActionMasks = tActionMasks.index_select(0, tOldPlayers);
-
-		skill.envSet->StepFirstHalf(true);
-
-		torch::Tensor tNewActions, tOldActions;
-		torch::Tensor _tLogProbs;
-
-		PPOLearner::InferActionsFromModels(
-			ppo->models, tNewStates.to(ppo->device, true), tNewActionMasks.to(ppo->device, true), 
-			skill.config.deterministic, ppo->config.policyTemperature, ppo->config.useHalfPrecision, 
-			&tNewActions, &_tLogProbs);
-		PPOLearner::InferActionsFromModels(
-			oldVersion.models, tOldStates.to(ppo->device, true), tOldActionMasks.to(ppo->device, true), 
-			skill.config.deterministic, ppo->config.policyTemperature, ppo->config.useHalfPrecision,
-			&tOldActions, &_tLogProbs);
-
-		auto newActions = TENSOR_TO_VEC<int>(tNewActions);
-		auto oldActions = TENSOR_TO_VEC<int>(tOldActions);
-
-		for (int i = 0; i < newActions.size(); i++)
-			combinedActions[newPlayers[i]] = newActions[i];
-		for (int i = 0; i < oldActions.size(); i++)
-			combinedActions[oldPlayers[i]] = oldActions[i];
-
-		skill.envSet->Sync();
-		skill.envSet->StepSecondHalf(combinedActions, false);
-
-		for (int i = 0; i < skill.envSet->arenas.size(); i++) {
+	auto fnTallyStepGoals = [&]() {
+		anyTerminal = false;
+		for (size_t i = 0; i < numArenas; i++) {
 			auto& gs = skill.envSet->state.gameStates[i];
 			if (gs.goalScored) {
-				std::string modeName = SkillRating::GetModeName(gs);
-
-				if (RS_TEAM_FROM_Y(gs.ball.pos.y) != newTeam) {
-					fnUpdateRatings(skill.curRatings, oldVersion.ratings, gs);
-				} else {
-					fnUpdateRatings(oldVersion.ratings, skill.curRatings, gs);
-				}
-
-				skill.curGoals++;
+				if (RS_TEAM_FROM_Y(gs.ball.pos.y) != arenaNewTeam[i])
+					matchNewGoals[i]++;
+				else
+					matchOldGoals[i]++;
 			}
+			if (skill.envSet->state.terminals[i] != 0)
+				anyTerminal = true;
 		}
-
 		if (renderSender)
 			renderSender->Send(skill.envSet->state.gameStates[0]);
+	};
+
+#ifdef RG_CUDA_SUPPORT
+	if (ppo->device.is_cuda()) {
+		c10::cuda::CUDAGuard devGuard(ppo->device);
+
+		Model* newShared = ppo->models["shared_head"];
+		Model* newPolicy = ppo->models["policy"];
+		Model* oldSharedSrc = oldVersion.models["shared_head"];
+		Model* oldPolicySrc = oldVersion.models["policy"];
+		RG_ASSERT(newPolicy && oldPolicySrc);
+
+		const auto newPolParams = newPolicy->parameters();
+		const void* newPolPtr = newPolParams.empty() ? (const void*)newPolicy : newPolParams[0].data_ptr();
+		const void* newSharedPtr = nullptr;
+		if (newShared) {
+			const auto sParams = newShared->parameters();
+			newSharedPtr = sParams.empty() ? (const void*)newShared : sParams[0].data_ptr();
+		}
+
+		auto& cs = GetOrCreateSkillEvalCudaState(this);
+		const bool needRebuild = !cs.graphCaptured
+			|| cs.deviceIdx != ppo->device.index()
+			|| cs.obsSize != obsSize
+			|| cs.numActions != numActions
+			|| cs.numPlayers != numPlayers
+			|| cs.numNew != numNew
+			|| cs.numOld != numOld
+			|| cs.useHalfPrec != ppo->config.useHalfPrecision
+			|| cs.standardizeObs != standardizeObs
+			|| cs.deterministic != skill.config.deterministic
+			|| cs.newPolicyDataPtr != newPolPtr
+			|| cs.newSharedDataPtr != newSharedPtr;
+
+		const float invTemp = 1.0f / std::max(1e-4f, ppo->config.policyTemperature);
+
+		if (needRebuild) {
+			cs.ResetGraph();
+			cs.oldPolicyClone.reset(newPolicy->MakeClone(ppo->device));
+			cs.oldSharedClone.reset(newShared ? newShared->MakeClone(ppo->device) : nullptr);
+
+			if (!cs.evalStream)
+				cs.evalStream = std::make_unique<c10::cuda::CUDAStream>(c10::cuda::getStreamFromPool(false, ppo->device.index()));
+			cs.evalMempool = at::cuda::graph_pool_handle();
+
+			auto f32Gpu = torch::TensorOptions().dtype(torch::kFloat32).device(ppo->device);
+			auto u8Gpu  = torch::TensorOptions().dtype(torch::kUInt8).device(ppo->device);
+			auto i64Gpu = torch::TensorOptions().dtype(torch::kInt64).device(ppo->device);
+			auto i32Gpu = torch::TensorOptions().dtype(torch::kInt32).device(ppo->device);
+
+			cs.staticObs = torch::zeros({ numPlayers, obsSize }, f32Gpu);
+			cs.staticMasks = torch::ones({ numPlayers, numActions }, u8Gpu);
+			cs.staticNewIdx = torch::zeros({ std::max(1, numNew) }, i64Gpu);
+			cs.staticOldIdx = torch::zeros({ std::max(1, numOld) }, i64Gpu);
+			cs.staticUniformNew = torch::empty({ std::max(1, numNew), numActions }, f32Gpu);
+			cs.staticUniformOld = torch::empty({ std::max(1, numOld), numActions }, f32Gpu);
+			cs.staticCombinedActions = torch::zeros({ numPlayers }, i32Gpu);
+
+			cs.gpuInvTemp = torch::full({ 1 }, invTemp, f32Gpu);
+			cs.appliedInvTemp = invTemp;
+			cs.gpuMean = torch::zeros({ 1, obsSize }, f32Gpu);
+			cs.gpuInvStd = torch::ones({ 1, obsSize }, f32Gpu);
+
+			cs.cpuPinnedObs = torch::empty({ numPlayers, obsSize }, torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU).pinned_memory(true));
+			cs.cpuPinnedMasks = torch::empty({ numPlayers, numActions }, torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU).pinned_memory(true));
+			cs.cpuPinnedActions = torch::empty({ numPlayers }, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU).pinned_memory(true));
+
+			cs.newPolicyDataPtr = newPolPtr;
+			cs.newSharedDataPtr = newSharedPtr;
+			cs.deviceIdx = ppo->device.index();
+			cs.obsSize = obsSize;
+			cs.numActions = numActions;
+			cs.numPlayers = numPlayers;
+			cs.numNew = numNew;
+			cs.numOld = numOld;
+			cs.useHalfPrec = ppo->config.useHalfPrecision;
+			cs.standardizeObs = standardizeObs;
+			cs.deterministic = skill.config.deterministic;
+		}
+
+		// Copy opponent weights into persistent GPU clone (addresses stay fixed for CUDA Graph replay)
+		{
+			auto copyParamsInto = [](Model* src, Model* dst) {
+				auto srcP = src->parameters();
+				auto dstP = dst->parameters();
+				RG_ASSERT(srcP.size() == dstP.size());
+				for (size_t k = 0; k < srcP.size(); k++)
+					dstP[k].copy_(srcP[k], false);
+			};
+			copyParamsInto(oldPolicySrc, cs.oldPolicyClone.get());
+			if (oldSharedSrc && cs.oldSharedClone)
+				copyParamsInto(oldSharedSrc, cs.oldSharedClone.get());
+		}
+
+		if (numNew > 0)
+			cs.staticNewIdx.copy_(torch::tensor(at::ArrayRef<int64_t>(newPlayers), torch::kInt64).to(ppo->device));
+		if (numOld > 0)
+			cs.staticOldIdx.copy_(torch::tensor(at::ArrayRef<int64_t>(oldPlayers), torch::kInt64).to(ppo->device));
+
+		if (standardizeObs) {
+			cs.gpuMean.copy_(torch::from_blob(meanF32.data(), { 1, obsSize }, torch::kFloat32).to(ppo->device));
+			cs.gpuInvStd.copy_(torch::from_blob(invStdF32.data(), { 1, obsSize }, torch::kFloat32).to(ppo->device));
+		}
+
+		if (cs.appliedInvTemp != invTemp) {
+			cs.gpuInvTemp.fill_(invTemp);
+			cs.appliedInvTemp = invTemp;
+		}
+
+		cudaDeviceSynchronize();
+
+		if (!cs.graphCaptured) {
+			c10::cuda::CUDAStreamGuard evalGuard(*cs.evalStream);
+			c10::InferenceMode inferGuard(true);
+
+			if (!cs.deterministic) {
+				cs.staticUniformNew.uniform_(1e-6f, 1.0f - 1e-6f);
+				cs.staticUniformOld.uniform_(1e-6f, 1.0f - 1e-6f);
+			}
+
+			auto fnRunEvalGraph = [&]() {
+				torch::Tensor obsInput = cs.standardizeObs
+					? ((cs.staticObs - cs.gpuMean) * cs.gpuInvStd)
+					: cs.staticObs;
+
+				auto fnInferSide = [&](Model* shared, Model* pol, const torch::Tensor& idx, const torch::Tensor& uniformNoise) {
+					torch::Tensor sideObs = obsInput.index_select(0, idx);
+					torch::Tensor sideMasks = cs.staticMasks.index_select(0, idx);
+					if (shared)
+						sideObs = shared->Forward(sideObs, cs.useHalfPrec);
+					torch::Tensor logits = pol->Forward(sideObs, cs.useHalfPrec).to(torch::kFloat32);
+					torch::Tensor maskedLogits = (logits * cs.gpuInvTemp).masked_fill(sideMasks == 0, -1e9f);
+					if (cs.deterministic)
+						return maskedLogits.argmax(-1).to(torch::kInt32);
+					torch::Tensor gumbel = -torch::log(-torch::log(uniformNoise));
+					return (maskedLogits + gumbel).argmax(-1).to(torch::kInt32);
+				};
+
+				if (cs.numNew > 0) {
+					torch::Tensor newActI32 = fnInferSide(newShared, newPolicy, cs.staticNewIdx, cs.staticUniformNew);
+					cs.staticCombinedActions.index_copy_(0, cs.staticNewIdx, newActI32);
+				}
+				if (cs.numOld > 0) {
+					torch::Tensor oldActI32 = fnInferSide(cs.oldSharedClone.get(), cs.oldPolicyClone.get(), cs.staticOldIdx, cs.staticUniformOld);
+					cs.staticCombinedActions.index_copy_(0, cs.staticOldIdx, oldActI32);
+				}
+			};
+
+			fnRunEvalGraph();
+			cs.evalStream->synchronize();
+
+			cs.evalGraph = std::make_unique<at::cuda::CUDAGraph>();
+			cs.evalGraph->capture_begin(cs.evalMempool, cudaStreamCaptureModeThreadLocal);
+			fnRunEvalGraph();
+			cs.evalGraph->capture_end();
+			cs.evalStream->synchronize();
+			cs.graphCaptured = true;
+		}
+
+		for (int stepIdx = 0; stepIdx < totalSteps; stepIdx++) {
+			if (anyTerminal) {
+				skill.envSet->Reset();
+				anyTerminal = false;
+			}
+
+			std::memcpy(
+				cs.cpuPinnedObs.data_ptr<float>(),
+				skill.envSet->state.obs.data.data(),
+				(size_t)numPlayers * obsSize * sizeof(float)
+			);
+			std::memcpy(
+				cs.cpuPinnedMasks.data_ptr<uint8_t>(),
+				skill.envSet->state.actionMasks.data.data(),
+				(size_t)numPlayers * numActions
+			);
+
+			skill.envSet->StepFirstHalf(true);
+
+			{
+				c10::cuda::CUDAStreamGuard evalGuard(*cs.evalStream);
+				c10::InferenceMode inferGuard(true);
+
+				cs.staticObs.copy_(cs.cpuPinnedObs, true);
+				cs.staticMasks.copy_(cs.cpuPinnedMasks, true);
+				if (!cs.deterministic) {
+					if (numNew > 0)
+						cs.staticUniformNew.uniform_(1e-6f, 1.0f - 1e-6f);
+					if (numOld > 0)
+						cs.staticUniformOld.uniform_(1e-6f, 1.0f - 1e-6f);
+				}
+				cs.evalGraph->replay();
+				cs.cpuPinnedActions.copy_(cs.staticCombinedActions, true);
+				cs.evalStream->synchronize();
+			}
+
+			std::memcpy(
+				combinedActions.data(),
+				cs.cpuPinnedActions.const_data_ptr<int32_t>(),
+				(size_t)numPlayers * sizeof(int32_t)
+			);
+
+			skill.envSet->Sync();
+			skill.envSet->StepSecondHalf(combinedActions, false);
+			fnTallyStepGoals();
+		}
+	} else
+#endif
+	{
+		Model* newShared = ppo->models["shared_head"];
+		Model* newPolicy = ppo->models["policy"];
+		Model* oldShared = oldVersion.models["shared_head"];
+		Model* oldPolicy = oldVersion.models["policy"];
+		RG_ASSERT(newPolicy && oldPolicy);
+
+		const float invTemp = 1.0f / std::max(1e-4f, ppo->config.policyTemperature);
+		std::mt19937_64 cpuRng(std::random_device{}());
+
+		const CPUKernels::PackedMLP* newSharedMlp = newShared ? &newShared->GetOrBuildPackedMLP() : nullptr;
+		const CPUKernels::PackedMLP& newPolicyMlp = newPolicy->GetOrBuildPackedMLP();
+		const CPUKernels::PackedMLP* oldSharedMlp = oldShared ? &oldShared->GetOrBuildPackedMLP() : nullptr;
+		const CPUKernels::PackedMLP& oldPolicyMlp = oldPolicy->GetOrBuildPackedMLP();
+
+		const bool usePackedCpu = (!newSharedMlp || newSharedMlp->valid)
+			&& newPolicyMlp.valid
+			&& (!oldSharedMlp || oldSharedMlp->valid)
+			&& oldPolicyMlp.valid;
+
+		std::vector<float> normObs((size_t)numPlayers * obsSize);
+		std::vector<float> sideObs, sharedBuf, scratchA, scratchB, softmaxRow((size_t)numActions);
+		std::vector<uint8_t> sideMasks;
+		torch::Tensor tNewPlayers = torch::tensor(at::ArrayRef<int64_t>(newPlayers), torch::kInt64);
+		torch::Tensor tOldPlayers = torch::tensor(at::ArrayRef<int64_t>(oldPlayers), torch::kInt64);
+
+		auto fnInferSideCpu = [&](
+			const CPUKernels::PackedMLP* sharedMlp,
+			const CPUKernels::PackedMLP& policyMlp,
+			const std::vector<int64_t>& players,
+			const float* allObsPtr,
+			const uint8_t* allMasksPtr
+		) {
+			const int count = (int)players.size();
+			if (count <= 0)
+				return;
+			sideObs.resize((size_t)count * obsSize);
+			sideMasks.resize((size_t)count * numActions);
+			for (int r = 0; r < count; r++) {
+				int64_t srcIdx = players[r];
+				std::memcpy(sideObs.data() + (size_t)r * obsSize, allObsPtr + (size_t)srcIdx * obsSize, (size_t)obsSize * sizeof(float));
+				std::memcpy(sideMasks.data() + (size_t)r * numActions, allMasksPtr + (size_t)srcIdx * numActions, (size_t)numActions);
+			}
+
+			const float* headIn = sideObs.data();
+			int headDim = obsSize;
+			if (sharedMlp) {
+				int outD = 0;
+				const float* sOut = CPUKernels::EvalPackedMLP(*sharedMlp, headIn, count, headDim, scratchA, scratchB, outD);
+				sharedBuf.assign(sOut, sOut + (size_t)count * outD);
+				headIn = sharedBuf.data();
+				headDim = outD;
+			}
+
+			int outD = 0;
+			const float* logits = CPUKernels::EvalPackedMLP(policyMlp, headIn, count, headDim, scratchA, scratchB, outD);
+			for (int r = 0; r < count; r++) {
+				int64_t chosen = 0;
+				float lp = 0.0f;
+				CPUKernels::MaskedSoftmaxSampleRow(
+					logits + (size_t)r * numActions,
+					sideMasks.data() + (size_t)r * numActions,
+					numActions, invTemp, skill.config.deterministic,
+					softmaxRow.data(), chosen, lp,
+					skill.config.deterministic ? 0ULL : cpuRng()
+				);
+				combinedActions[players[r]] = (int)chosen;
+			}
+		};
+
+		for (int stepIdx = 0; stepIdx < totalSteps; stepIdx++) {
+			if (anyTerminal) {
+				skill.envSet->Reset();
+				anyTerminal = false;
+			}
+
+			const float* obsSrcPtr = skill.envSet->state.obs.data.data();
+			const float* readyObsPtr = obsSrcPtr;
+			if (standardizeObs) {
+				CPUKernels::StandardizeObsAVX2(
+					normObs.data(), obsSrcPtr, meanF32.data(), invStdF32.data(),
+					numPlayers, obsSize
+				);
+				readyObsPtr = normObs.data();
+			} else if (!usePackedCpu) {
+				std::memcpy(normObs.data(), obsSrcPtr, (size_t)numPlayers * obsSize * sizeof(float));
+				readyObsPtr = normObs.data();
+			}
+			const uint8_t* maskSrcPtr = skill.envSet->state.actionMasks.data.data();
+
+			skill.envSet->StepFirstHalf(true);
+
+			if (usePackedCpu) {
+				fnInferSideCpu(newSharedMlp, newPolicyMlp, newPlayers, readyObsPtr, maskSrcPtr);
+				fnInferSideCpu(oldSharedMlp, oldPolicyMlp, oldPlayers, readyObsPtr, maskSrcPtr);
+			} else {
+				torch::Tensor tStates = torch::from_blob((void*)readyObsPtr, { numPlayers, obsSize }, torch::kFloat32);
+				torch::Tensor tActionMasks = torch::from_blob((void*)maskSrcPtr, { numPlayers, numActions }, torch::kUInt8);
+				torch::Tensor tNewActions, tOldActions, _tLogProbs;
+				PPOLearner::InferActionsFromModels(
+					ppo->models, tStates.index_select(0, tNewPlayers).to(ppo->device, true), tActionMasks.index_select(0, tNewPlayers).to(ppo->device, true),
+					skill.config.deterministic, ppo->config.policyTemperature, ppo->config.useHalfPrecision,
+					&tNewActions, &_tLogProbs
+				);
+				PPOLearner::InferActionsFromModels(
+					oldVersion.models, tStates.index_select(0, tOldPlayers).to(ppo->device, true), tActionMasks.index_select(0, tOldPlayers).to(ppo->device, true),
+					skill.config.deterministic, ppo->config.policyTemperature, ppo->config.useHalfPrecision,
+					&tOldActions, &_tLogProbs
+				);
+				auto newActionsVec = TENSOR_TO_VEC<int>(tNewActions);
+				auto oldActionsVec = TENSOR_TO_VEC<int>(tOldActions);
+				for (int i = 0; i < (int)newActionsVec.size(); i++)
+					combinedActions[newPlayers[i]] = newActionsVec[i];
+				for (int i = 0; i < (int)oldActionsVec.size(); i++)
+					combinedActions[oldPlayers[i]] = oldActionsVec[i];
+			}
+
+			skill.envSet->Sync();
+			skill.envSet->StepSecondHalf(combinedActions, false);
+			fnTallyStepGoals();
+		}
 	}
 
-	for (auto& pair : skill.curRatings.data) {
-		float prevRating = prevCurRatings.GetRating(pair.first, skill.config.initialRating);
-		float delta = pair.second - prevRating;
+	const double evalSeconds = evalTimer.Elapsed();
+	const std::string modeName = SkillRating::GetModeName(skill.envSet->state.gameStates[0]);
+	const float prevRating = skill.curRatings.GetRating(modeName, skill.config.initialRating);
 
-		std::stringstream ratingLine;
-		ratingLine << " > " << pair.first << " = " << pair.second;
-		if (pair.first == "1v1")
-			ratingLine << " [" << RankFrom1v1Elo(pair.second) << "]";
-		if (delta != 0)
-			ratingLine << " (" << (delta >= 0 ? '+' : '-') << abs(delta) << ")";
+	int wins = 0, draws = 0, losses = 0;
+	int totalNewGoals = 0, totalOldGoals = 0;
+	for (size_t i = 0; i < numArenas; i++) {
+		totalNewGoals += matchNewGoals[i];
+		totalOldGoals += matchOldGoals[i];
 
-		RG_LOG(" > " << ratingLine.str());
+		float matchScore = 0.5f;
+		if (matchNewGoals[i] > matchOldGoals[i]) {
+			wins++;
+			matchScore = 1.0f;
+		} else if (matchNewGoals[i] < matchOldGoals[i]) {
+			losses++;
+			matchScore = 0.0f;
+		} else {
+			draws++;
+		}
 
-		report["Rating/" + pair.first] = pair.second;
-		report["Rating/" + pair.first + "_Delta"] = delta;
+		float& newR = skill.curRatings.GetRating(modeName, skill.config.initialRating);
+		float& oldR = oldVersion.ratings.GetRating(modeName, skill.config.initialRating);
+		float expDelta = (oldR - newR) / 400.0f;
+		float expected = 1.0f / (powf(10.0f, expDelta) + 1.0f);
+		newR += skill.config.ratingInc * (matchScore - expected);
+		oldR += skill.config.ratingInc * (expected - matchScore);
 	}
 
-	if (skill.curGoals < skill.envSet->arenas.size() && totalSimTime < skill.config.maxSimTime) {
-		// Not enough goals were scored, we will force a continuation where the same models keep playing from the end position
-		// This COULD switch versions, but it wouldn't be a big deal as it would just be the immediate next version
-		RG_LOG(" > Forcing continuation (" << skill.curGoals <<  "/" << skill.envSet->arenas.size() << ")");
-		skill.doContinuation = true;
-		skill.prevOldVersionIndex = oldVersionIndex;
-		skill.prevNewTeam = newTeam;
-		skill.prevSimTime = totalSimTime;
-	} else {
-		skill.curGoals = 0;
-	}
+	const float newRating = skill.curRatings.GetRating(modeName, skill.config.initialRating);
+	const float delta = newRating - prevRating;
+	const float winRate = (float)(wins + 0.5f * draws) / (float)numArenas;
+	const float goalDiff = (float)(totalNewGoals - totalOldGoals) / (float)numArenas;
+	if (modeName == "1v1")
+		skill.lastRankName = RankFrom1v1Elo(newRating);
+
+	std::stringstream ratingLine;
+	ratingLine << modeName << " = " << std::fixed << std::setprecision(1) << newRating;
+	if (modeName == "1v1")
+		ratingLine << " [" << RankFrom1v1Elo(newRating) << "]";
+	if (delta != 0.0f)
+		ratingLine << " (" << (delta >= 0.0f ? "+" : "") << std::setprecision(2) << delta << ")";
+	ratingLine << " | " << numArenas << " matches: "
+		<< wins << "W-" << draws << "D-" << losses << "L"
+		<< " (GF " << totalNewGoals << " - GA " << totalOldGoals << ")"
+		<< " in " << std::setprecision(2) << evalSeconds << "s";
+	RG_LOG(" >  > " << ratingLine.str());
+
+	report["Rating/" + modeName] = newRating;
+	report["Rating/" + modeName + "_Delta"] = delta;
+	report["Rating/" + modeName + "_WinRate"] = winRate;
+	report["Rating/" + modeName + "_GoalDiff"] = goalDiff;
+	report["Rating/" + modeName + "_GoalsFor"] = (float)totalNewGoals;
+	report["Rating/" + modeName + "_GoalsAgainst"] = (float)totalOldGoals;
+	report["Rating/" + modeName + "_EvalSeconds"] = (float)evalSeconds;
+
+	skill.evalParity ^= 1;
 }
 
 void GGL::PolicyVersionManager::AppendEloHistoryCsv(uint64_t totalTimesteps, const SkillRating& prevRatings) const {
