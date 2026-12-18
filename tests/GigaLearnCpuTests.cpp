@@ -572,12 +572,21 @@ namespace {
 		std::ifstream fin(eloCsv);
 		TEST_CHECK(fin.good());
 		int lineCount = 0;
+		bool sawCombinedElo = false;
+		bool saw1v1Elo = false;
 		std::string line;
 		while (std::getline(fin, line)) {
-			if (!line.empty())
+			if (!line.empty()) {
 				lineCount++;
+				if (line.find(",ELO,") != std::string::npos)
+					sawCombinedElo = true;
+				if (line.find(",1v1,") != std::string::npos)
+					saw1v1Elo = true;
+			}
 		}
-		TEST_CHECK(lineCount >= 2);
+		TEST_CHECK(lineCount >= 3);
+		TEST_CHECK(sawCombinedElo);
+		TEST_CHECK(saw1v1Elo);
 		return 0;
 	}
 }

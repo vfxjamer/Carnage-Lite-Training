@@ -123,13 +123,35 @@ namespace {
 			{ 1175.f, "Champion 3" },
 			{ 1230.f, "Grand Champion 1" },
 			{ 1290.f, "Grand Champion 2" },
-			{ 1342.f, "Grand Champion 3" },
+			{ 1340.f, "Grand Champion 3" },
 		};
 		for (const auto& entry : kThresholds) {
 			if (elo < entry.ceiling)
 				return entry.name;
 		}
 		return "Supersonic Legend";
+	}
+
+	constexpr float kCombinedEloMin = 0.0f;
+	constexpr float kCombinedEloMax = 3000.0f;
+	constexpr float kCombinedEloK = 32.0f;
+	constexpr float k1v1SslMmrScale = 1400.0f;
+
+	float ClampCombinedElo(float elo) {
+		return std::clamp(elo, kCombinedEloMin, kCombinedEloMax);
+	}
+
+	float GetOrInitCombinedElo(GGL::SkillRating& ratings) {
+		auto it = ratings.data.find("ELO");
+		if (it != ratings.data.end()) {
+			it->second = ClampCombinedElo(it->second);
+			return it->second;
+		}
+		float initial = kCombinedEloMin;
+		if (auto it1v1 = ratings.data.find("1v1"); it1v1 != ratings.data.end())
+			initial = ClampCombinedElo(it1v1->second * (kCombinedEloMax / k1v1SslMmrScale));
+		ratings.data["ELO"] = initial;
+		return initial;
 	}
 }
 
@@ -351,7 +373,11 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 			return;
 		}
 
+		const float prevCombinedElo = GetOrInitCombinedElo(skill.curRatings);
 		skill.curRatings.data["1v1"] = res.newRating;
+		const float newCombinedElo = ClampCombinedElo(res.newRating * (kCombinedEloMax / k1v1SslMmrScale));
+		skill.curRatings.data["ELO"] = newCombinedElo;
+		const float combinedDelta = newCombinedElo - prevCombinedElo;
 		const std::string rankLabel = !res.rankName.empty()
 			? res.rankName
 			: RankFrom1v1Elo(res.newRating);
@@ -359,7 +385,10 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 		const float delta = res.newRating - prevRating;
 		if (!res.summaryLine.empty())
 			RG_LOG(" > [TieredELO] " << res.summaryLine);
-		RG_LOG(" >  > 1v1 = " << res.newRating << " [" << rankLabel << "] (" << (delta >= 0.f ? "+" : "-") << std::abs(delta) << ")");
+		RG_LOG(" >  > ELO = " << newCombinedElo << "/3000 (" << (combinedDelta >= 0.f ? "+" : "-") << std::abs(combinedDelta)
+			<< ") | 1v1 = " << res.newRating << " [" << rankLabel << "] (" << (delta >= 0.f ? "+" : "-") << std::abs(delta) << ")");
+		report["Rating/ELO"] = newCombinedElo;
+		report["Rating/ELO_Delta"] = combinedDelta;
 		report["Rating/1v1"] = res.newRating;
 		report["Rating/1v1_Delta"] = delta;
 		for (const auto& metricPair : res.extraMetrics)
@@ -773,6 +802,8 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 
 	const double evalSeconds = evalTimer.Elapsed();
 	const std::string modeName = SkillRating::GetModeName(skill.envSet->state.gameStates[0]);
+	const float prevCombinedElo = GetOrInitCombinedElo(skill.curRatings);
+	GetOrInitCombinedElo(oldVersion.ratings);
 	const float prevRating = skill.curRatings.GetRating(modeName, skill.config.initialRating);
 
 	int wins = 0, draws = 0, losses = 0;
@@ -792,23 +823,39 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 			draws++;
 		}
 
-		float& newR = skill.curRatings.GetRating(modeName, skill.config.initialRating);
-		float& oldR = oldVersion.ratings.GetRating(modeName, skill.config.initialRating);
-		float expDelta = (oldR - newR) / 400.0f;
-		float expected = 1.0f / (powf(10.0f, expDelta) + 1.0f);
-		newR += skill.config.ratingInc * (matchScore - expected);
-		oldR += skill.config.ratingInc * (expected - matchScore);
+		{
+			float& newR = skill.curRatings.GetRating(modeName, skill.config.initialRating);
+			float& oldR = oldVersion.ratings.GetRating(modeName, skill.config.initialRating);
+			float expDelta = (oldR - newR) / 400.0f;
+			float expected = 1.0f / (powf(10.0f, expDelta) + 1.0f);
+			newR += skill.config.ratingInc * (matchScore - expected);
+			oldR += skill.config.ratingInc * (expected - matchScore);
+		}
+
+		{
+			float& newElo = skill.curRatings.data["ELO"];
+			float& oldElo = oldVersion.ratings.data["ELO"];
+			float expDelta = std::clamp((oldElo - newElo) / 400.0f, -10.0f, 10.0f);
+			float expected = 1.0f / (powf(10.0f, expDelta) + 1.0f);
+			newElo = ClampCombinedElo(newElo + kCombinedEloK * (matchScore - expected));
+			oldElo = ClampCombinedElo(oldElo + kCombinedEloK * (expected - matchScore));
+		}
 	}
 
 	const float newRating = skill.curRatings.GetRating(modeName, skill.config.initialRating);
 	const float delta = newRating - prevRating;
+	const float newCombinedElo = ClampCombinedElo(skill.curRatings.data["ELO"]);
+	const float combinedDelta = newCombinedElo - prevCombinedElo;
 	const float winRate = (float)(wins + 0.5f * draws) / (float)numArenas;
 	const float goalDiff = (float)(totalNewGoals - totalOldGoals) / (float)numArenas;
 	if (modeName == "1v1")
 		skill.lastRankName = RankFrom1v1Elo(newRating);
 
 	std::stringstream ratingLine;
-	ratingLine << modeName << " = " << std::fixed << std::setprecision(1) << newRating;
+	ratingLine << "ELO = " << std::fixed << std::setprecision(1) << newCombinedElo << "/3000";
+	if (combinedDelta != 0.0f)
+		ratingLine << " (" << (combinedDelta >= 0.0f ? "+" : "") << std::setprecision(2) << combinedDelta << ")";
+	ratingLine << " | " << modeName << " = " << std::setprecision(1) << newRating;
 	if (modeName == "1v1")
 		ratingLine << " [" << RankFrom1v1Elo(newRating) << "]";
 	if (delta != 0.0f)
@@ -819,6 +866,8 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 		<< " in " << std::setprecision(2) << evalSeconds << "s";
 	RG_LOG(" >  > " << ratingLine.str());
 
+	report["Rating/ELO"] = newCombinedElo;
+	report["Rating/ELO_Delta"] = combinedDelta;
 	report["Rating/" + modeName] = newRating;
 	report["Rating/" + modeName + "_Delta"] = delta;
 	report["Rating/" + modeName + "_WinRate"] = winRate;
@@ -850,7 +899,7 @@ void GGL::PolicyVersionManager::AppendEloHistoryCsv(uint64_t totalTimesteps, con
 			output << "total_timesteps,mode,rating,delta,rank\n";
 		output << std::fixed << std::setprecision(6);
 		for (const auto& [modeName, rating] : skill.curRatings.data) {
-			float prevRating = skill.config.initialRating;
+			float prevRating = (modeName == "ELO") ? kCombinedEloMin : skill.config.initialRating;
 			if (const auto it = prevRatings.data.find(modeName); it != prevRatings.data.end())
 				prevRating = it->second;
 			const float delta = rating - prevRating;
