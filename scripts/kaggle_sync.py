@@ -25,6 +25,7 @@ DEFAULT_STAGE_DIR = Path("/tmp/kaggle_dataset_stage")
 DEFAULT_MAX_KEEP = 10
 DEFAULT_POLL_SECONDS = 15
 STATE_FILES = (
+    "wandb_run_id.txt",
     "elo_history.csv",
     "reward_episode_metrics.csv",
     "mode_state.json",
@@ -257,7 +258,10 @@ def sync_once(
     runner: Optional[Callable[[list[str], Optional[dict[str, str]], bool], Tuple[int, str]]] = None,
 ) -> Tuple[bool, Tuple[str, int, int, int]]:
     sig = dataset_signature(checkpoints_dir)
-    if sig[0] == "none" and not (checkpoints_dir / "elo_history.csv").is_file():
+    if sig[0] == "none" and not (
+        (checkpoints_dir / "wandb_run_id.txt").is_file()
+        or (checkpoints_dir / "elo_history.csv").is_file()
+    ):
         return False, sig
     if not force and last_sig is not None and sig == last_sig:
         return False, sig

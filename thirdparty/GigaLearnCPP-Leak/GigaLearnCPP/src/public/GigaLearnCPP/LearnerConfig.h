@@ -65,6 +65,8 @@ namespace GGL {
 		std::string metricsProjectName = "gigalearncpp"; // Project name for the python metrics receiver
 		std::string metricsGroupName = "unnamed-runs"; // Group name for the python metrics receiver
 		std::string metricsRunName = "gigalearncpp-run"; // Run name for the python metrics receiver
+		std::string metricsRunID = ""; // Optional fixed W&B run ID to resume across restarts
+		bool writeCsvMetrics = false; // Opt-in CSV metric emission (disabled when W&B is active)
 
 		bool savePolicyVersions = false;
 		int64_t tsPerVersion = 25'000'000;

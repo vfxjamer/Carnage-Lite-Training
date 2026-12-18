@@ -186,6 +186,7 @@ GGL::Learner::Learner(EnvCreateFn envCreateFn, LearnerConfig config, StepCallbac
 			config.checkpointFolder / "policy_versions", config.maxOldVersions, config.tsPerVersion,
 			config.skillTracker, envSet->config, NULL, keepModelsOnDevice
 		);
+		versionMgr->writeEloCsv = config.writeCsvMetrics || !config.sendMetrics || config.renderMode;
 	} else {
 		versionMgr = NULL;
 	}
@@ -201,9 +202,32 @@ GGL::Learner::Learner(EnvCreateFn envCreateFn, LearnerConfig config, StepCallbac
 	}
 
 	if (config.sendMetrics && !config.renderMode) {
+		if (!config.metricsRunID.empty()) {
+			runID = config.metricsRunID;
+		} else if (runID.empty() && !config.checkpointFolder.empty()) {
+			const auto runIdPath = config.checkpointFolder / "wandb_run_id.txt";
+			std::ifstream runIdIn(runIdPath);
+			std::string persistedRunId;
+			if (runIdIn.good() && std::getline(runIdIn, persistedRunId)) {
+				while (!persistedRunId.empty() && (persistedRunId.back() == '\r' || persistedRunId.back() == '\n' || persistedRunId.back() == ' ' || persistedRunId.back() == '\t'))
+					persistedRunId.pop_back();
+				if (!persistedRunId.empty())
+					runID = persistedRunId;
+			}
+		}
 		if (!runID.empty())
 			RG_LOG("\tRun ID: " << runID);
 		metricSender = new MetricSender(config.metricsProjectName, config.metricsGroupName, config.metricsRunName, runID);
+		if (!metricSender->curRunID.empty()) {
+			runID = metricSender->curRunID;
+			if (!config.checkpointFolder.empty()) {
+				std::error_code ec;
+				std::filesystem::create_directories(config.checkpointFolder, ec);
+				std::ofstream runIdOut(config.checkpointFolder / "wandb_run_id.txt", std::ios::trunc);
+				if (runIdOut.good())
+					runIdOut << runID << '\n';
+			}
+		}
 	} else {
 		metricSender = NULL;
 	}

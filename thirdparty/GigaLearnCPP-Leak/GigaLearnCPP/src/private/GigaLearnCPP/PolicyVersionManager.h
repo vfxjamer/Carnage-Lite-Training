@@ -63,6 +63,7 @@ namespace GGL {
 		int maxVersions;
 		uint64_t tsPerVersion;
 		bool keepModelsOnDevice = true;
+		bool writeEloCsv = false;
 
 		//////////////////
 

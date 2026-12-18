@@ -278,6 +278,9 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 			RG_LOG(" > [TieredELO] " << res.summaryLine);
 		RG_LOG(" >  > 1v1 = " << res.newRating << " [" << rankLabel << "] (" << (delta >= 0.f ? "+" : "-") << std::abs(delta) << ")");
 		report["Rating/1v1"] = res.newRating;
+		report["Rating/1v1_Delta"] = delta;
+		for (const auto& metricPair : res.extraMetrics)
+			report[metricPair.first] = metricPair.second;
 		return;
 	}
 
@@ -428,6 +431,7 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 		RG_LOG(" > " << ratingLine.str());
 
 		report["Rating/" + pair.first] = pair.second;
+		report["Rating/" + pair.first + "_Delta"] = delta;
 	}
 
 	if (skill.curGoals < skill.envSet->arenas.size() && totalSimTime < skill.config.maxSimTime) {
@@ -504,7 +508,8 @@ void GGL::PolicyVersionManager::OnIteration(struct PPOLearner* ppo, Report& repo
 		if (shouldRunSkillMatches) {
 			const SkillRating prevRatings = skill.curRatings;
 			RunSkillMatches(ppo, report, obsStat, maxObsMeanRange, minObsSTD, static_cast<uint64_t>(totalTimesteps));
-			AppendEloHistoryCsv(static_cast<uint64_t>(totalTimesteps), prevRatings);
+			if (writeEloCsv)
+				AppendEloHistoryCsv(static_cast<uint64_t>(totalTimesteps), prevRatings);
 		}
 	}
 }

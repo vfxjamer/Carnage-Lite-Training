@@ -49,9 +49,11 @@ namespace {
 		std::string name;
 		std::string blueMeanPrefix;
 		std::string blueEpTotalPrefix;
+		std::string blueFirePrefix;
 		std::string blueSharePrefix;
 		std::string orangeMeanPrefix;
 		std::string orangeEpTotalPrefix;
+		std::string orangeFirePrefix;
 		std::string orangeSharePrefix;
 		EpisodeMetricReward* metric = nullptr;
 	};
@@ -72,6 +74,7 @@ namespace {
 		bool hasPolicyLROverride = false;
 		bool hasPolicyTempOverride = false;
 		std::filesystem::path rewardMetricsPath;
+		bool writeCsvMetrics = false;
 		uint64_t rewardMetricsInterval = Carnage::Training::kRewardMetricsIntervalTimesteps;
 		Carnage::Metrics::RewardIntervalAccumulator rewardMetrics;
 		std::vector<std::vector<ArenaCachedMetric>> arenaMetrics;
@@ -319,9 +322,11 @@ namespace {
 				const std::string orangePrefix = "Rewards/" + cached.name + "/Orange/";
 				cached.blueMeanPrefix = bluePrefix + "MeanPerPlayerStep";
 				cached.blueEpTotalPrefix = bluePrefix + "EpisodeTotalPerPlayer";
+				cached.blueFirePrefix = bluePrefix + "FirePercent";
 				cached.blueSharePrefix = bluePrefix + "ShareAbsoluteReward";
 				cached.orangeMeanPrefix = orangePrefix + "MeanPerPlayerStep";
 				cached.orangeEpTotalPrefix = orangePrefix + "EpisodeTotalPerPlayer";
+				cached.orangeFirePrefix = orangePrefix + "FirePercent";
 				cached.orangeSharePrefix = orangePrefix + "ShareAbsoluteReward";
 				cached.metric = metric;
 				dst.push_back(std::move(cached));
@@ -351,13 +356,15 @@ namespace {
 			return;
 
 		const auto snapshot = runtime.rewardMetrics;
-		if (!Carnage::Metrics::WriteRewardIntervalSummaryCsv(
+		if (runtime.writeCsvMetrics) {
+			Carnage::Metrics::WriteRewardIntervalSummaryCsv(
 				runtime.rewardMetricsPath,
 				boundaryTimesteps,
 				ModeName(runtime.mode),
 				runtime.phase,
-				runtime.rewardMetrics)) {
-			return;
+				runtime.rewardMetrics);
+		} else {
+			runtime.rewardMetrics.Reset();
 		}
 
 		RG_LOG("Reward metrics at " << boundaryTimesteps << " timesteps:");
@@ -398,6 +405,7 @@ namespace {
 						const bool isBlue = (teamIndex == 0);
 						report.AddAvg(isBlue ? metrics[k].blueMeanPrefix : metrics[k].orangeMeanPrefix, stats.MeanPerPlayerStep());
 						report.AddAvg(isBlue ? metrics[k].blueEpTotalPrefix : metrics[k].orangeEpTotalPrefix, stats.EpisodeTotalPerPlayer());
+						report.AddAvg(isBlue ? metrics[k].blueFirePrefix : metrics[k].orangeFirePrefix, stats.FirePercent());
 						report.AddAvg(isBlue ? metrics[k].blueSharePrefix : metrics[k].orangeSharePrefix, teamAbsoluteTotals[teamIndex] > 0
 							? stats.weightedAbsoluteTotal / teamAbsoluteTotals[teamIndex]
 							: 0);
@@ -454,8 +462,10 @@ int main(int argc, char* argv[]) {
 	bool forceKickoffOnly = false;
 	bool autoPhase = true;
 	bool disableWandb = false;
+	bool writeCsvMetrics = false;
 	std::string wandbProject = "Carnage-Lite-Training";
 	std::string wandbRunName = "Carnage-Lite-Training";
+	std::string wandbRunID;
 	std::optional<bool> precisionAmpOverride;
 	std::optional<float> entropyScaleOverride;
 	std::optional<float> policyTempOverride;
@@ -491,6 +501,8 @@ int main(int argc, char* argv[]) {
 			else if (arg == "--no-wandb") disableWandb = true;
 			else if (arg == "--wandb-project") wandbProject = nextArg(i, "--wandb-project");
 			else if (arg == "--wandb-run") wandbRunName = nextArg(i, "--wandb-run");
+			else if (arg == "--wandb-id") wandbRunID = nextArg(i, "--wandb-id");
+			else if (arg == "--csv-metrics") writeCsvMetrics = true;
 			else if (arg == "--arena-host") arenaHostMode = true;
 			else if (arg == "--tiered-elo") tieredConfig.enabled = true;
 			else if (arg == "--self-play-elo") tieredConfig.enabled = false;
@@ -566,6 +578,12 @@ int main(int argc, char* argv[]) {
 	runtime.countedTimesteps = latestCheckpoint;
 	runtime.rewardMetricsInterval = static_cast<uint64_t>(rewardMetricsInterval);
 	runtime.rewardMetricsPath = std::filesystem::path(saveDir) / "reward_episode_metrics.csv";
+	if (wandbRunID.empty()) {
+		if (const char* envRunId = std::getenv("WANDB_RUN_ID"))
+			wandbRunID = envRunId;
+	}
+	const bool resolvedWriteCsv = writeCsvMetrics || disableWandb || renderMode;
+	runtime.writeCsvMetrics = resolvedWriteCsv;
 
 	const int playersPerTeam = runtime.mode == Carnage::Training::GameMode::TwoVTwo ? 2 : 1;
 
@@ -679,6 +697,8 @@ int main(int argc, char* argv[]) {
 		config.metricsProjectName = wandbProject;
 		config.metricsGroupName = "carnage-lite";
 		config.metricsRunName = wandbRunName;
+		config.metricsRunID = wandbRunID;
+		config.writeCsvMetrics = resolvedWriteCsv;
 		config.savePolicyVersions = true;
 		config.skillTracker.enabled = true;
 		config.skillTracker.numArenas = 16;
@@ -688,6 +708,7 @@ int main(int argc, char* argv[]) {
 		config.skillTracker.initialRating = 0;
 		config.skillTracker.deterministic = true;
 		config.skillTracker.updateOnNewVersion = true;
+		tieredConfig.writeCsv = resolvedWriteCsv;
 		if (tieredConfig.enabled) {
 			tieredConfig.meshesPath = meshesPath;
 			config.skillTracker.initialRating = 450.f;
@@ -749,7 +770,7 @@ int main(int argc, char* argv[]) {
 			<< (tieredConfig.enabled
 				? "Tiered RLBot v5 progression (Silver -> SSL)."
 				: "self-play ELO separated by game mode."));
-		RG_LOG("Reward episode details: " << runtime.rewardMetricsPath.string());
+		RG_LOG("Reward metrics sink: " << (runtime.writeCsvMetrics ? runtime.rewardMetricsPath.string() : "W&B only (CSV disabled)"));
 
 		learner.Start();
 		runtime.countedTimesteps = learner.totalTimesteps;

@@ -73,7 +73,7 @@ class KaggleSyncTests(unittest.TestCase):
             pv.mkdir(parents=True)
             (pv / "POLICY.lt").write_text("pv", encoding="utf-8")
 
-            for fname in ("elo_history.csv", "reward_episode_metrics.csv", "mode_state.json"):
+            for fname in ("wandb_run_id.txt", "elo_history.csv", "reward_episode_metrics.csv", "mode_state.json"):
                 (ckpt_root / fname).write_text(fname, encoding="utf-8")
 
             latest_step, kept = kaggle_sync.stage_snapshot(
@@ -89,6 +89,7 @@ class KaggleSyncTests(unittest.TestCase):
             self.assertFalse((ckpt_root / "5000000").exists())
             self.assertFalse((ckpt_root / "10000000").exists())
             self.assertTrue((ckpt_root / "15000000").exists())
+            self.assertTrue((stage_dir / "wandb_run_id.txt").is_file())
             self.assertTrue((stage_dir / "elo_history.csv").is_file())
             self.assertTrue((stage_dir / "reward_episode_metrics.csv").is_file())
             self.assertTrue((stage_dir / "mode_state.json").is_file())

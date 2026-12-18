@@ -27,6 +27,13 @@ DEFAULT_ROSTER_PATH = Path(__file__).with_name("roster.toml")
 DEFAULT_RESULTS_DIR = Path(__file__).with_name("results")
 
 
+def tier_to_index(tier: str) -> int:
+    normalized = tier.strip().lower()
+    if normalized in TIER_ORDER:
+        return TIER_ORDER.index(normalized) + 1
+    return 0
+
+
 def group_opponents_by_tier(opponents: Sequence[BotOpponent]) -> list[tuple[str, list[BotOpponent]]]:
     grouped: dict[str, list[BotOpponent]] = {}
     for opp in opponents:
@@ -115,7 +122,9 @@ def run_progressive_gauntlet(
         "new_rating": rounded_elo,
         "rank": rank_name,
         "highest_tier_cleared": highest_cleared,
+        "highest_tier_index": tier_to_index(highest_cleared),
         "frontier_tier": frontier_tier,
+        "frontier_tier_index": tier_to_index(frontier_tier),
         "tier_outcomes": tier_outcomes,
         "records": all_records,
         "summary": summary_line,
@@ -167,6 +176,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--advance-win-rate", type=float, default=0.50)
     parser.add_argument("--timesteps", type=int, default=0)
     parser.add_argument("--include-non-1v1-tagged", action="store_true")
+    parser.add_argument("--no-csv", action="store_true", help="Skip appending tiered_elo_history.csv (log via W&B instead)")
     return parser
 
 
@@ -233,7 +243,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     finally:
         host.close()
 
-    append_tiered_history(args.results_dir, args.timesteps, eval_result)
+    if not args.no_csv:
+        append_tiered_history(args.results_dir, args.timesteps, eval_result)
     serializable = {k: v for k, v in eval_result.items() if k != "records"}
     if skipped:
         serializable["skipped_opponents"] = skipped

@@ -32,9 +32,19 @@ namespace Carnage::Eval {
 		float matchSeconds = 120.f;
 		float advanceWinRate = 0.50f;
 		bool includeNon1v1Tagged = true;
+		bool writeCsv = false;
 	};
 
 	namespace detail {
+		inline float TierNameToIndex(const std::string& tier) {
+			if (tier == "silver") return 1.f;
+			if (tier == "gold") return 2.f;
+			if (tier == "platinum") return 3.f;
+			if (tier == "diamond") return 4.f;
+			if (tier == "grand_champ") return 5.f;
+			if (tier == "ssl") return 6.f;
+			return 0.f;
+		}
 		inline std::string QuoteShellArg(const std::string& value) {
 #ifdef _WIN32
 			std::string out = "\"";
@@ -222,8 +232,10 @@ namespace Carnage::Eval {
 			<< " --match-seconds " << cfg.matchSeconds
 			<< " --advance-win-rate " << cfg.advanceWinRate
 			<< " --timesteps " << req.totalTimesteps;
-		if (!req.saveFolder.empty())
+		if (cfg.writeCsv && !req.saveFolder.empty())
 			cmd << " --results-dir " << detail::QuoteShellArg((req.saveFolder / "tiered_elo").string());
+		if (!cfg.writeCsv)
+			cmd << " --no-csv";
 		if (cfg.includeNon1v1Tagged)
 			cmd << " --include-non-1v1-tagged";
 
@@ -250,6 +262,21 @@ namespace Carnage::Eval {
 		result.highestTierCleared = j.value("highest_tier_cleared", std::string("none"));
 		result.frontierTier = j.value("frontier_tier", std::string("silver"));
 		result.summaryLine = j.value("summary", std::string{});
+		const float highestIdx = j.value("highest_tier_index", detail::TierNameToIndex(result.highestTierCleared));
+		const float frontierIdx = j.value("frontier_tier_index", detail::TierNameToIndex(result.frontierTier));
+		result.extraMetrics.emplace_back("Rating/1v1_HighestTier", highestIdx);
+		result.extraMetrics.emplace_back("Rating/1v1_FrontierTier", frontierIdx);
+		if (j.contains("tier_outcomes") && j["tier_outcomes"].is_array()) {
+			for (const auto& row : j["tier_outcomes"]) {
+				if (!row.is_object())
+					continue;
+				const std::string tier = row.value("tier", std::string{});
+				if (tier.empty())
+					continue;
+				result.extraMetrics.emplace_back("Rating/Tier_" + tier + "_WinRate", row.value("win_rate", 0.f));
+				result.extraMetrics.emplace_back("Rating/Tier_" + tier + "_Passed", row.value("passed", false) ? 1.f : 0.f);
+			}
+		}
 		return result;
 	}
 }

@@ -5,6 +5,8 @@
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace GGL {
 	struct ExternalSkillEvalRequest {
@@ -23,6 +25,7 @@ namespace GGL {
 		std::string highestTierCleared;
 		std::string frontierTier;
 		std::string summaryLine;
+		std::vector<std::pair<std::string, float>> extraMetrics;
 	};
 
 	struct SkillTrackerConfig {

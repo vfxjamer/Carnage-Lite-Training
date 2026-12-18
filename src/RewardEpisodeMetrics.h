@@ -31,6 +31,10 @@ namespace Carnage::Metrics {
 		double EpisodeTotalPerPlayer() const {
 			return playerCount ? weightedTotal / playerCount : 0;
 		}
+
+		double FirePercent() const {
+			return sampleCount ? 100.0 * firedCount / sampleCount : 0;
+		}
 	};
 
 	struct EpisodeRewardStats {
