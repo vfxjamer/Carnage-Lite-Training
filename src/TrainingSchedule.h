@@ -93,7 +93,7 @@ namespace Carnage::Training {
 		if (phase == 1)
 			return { 50.f, 5.f, 1.f, 0.15f, 0.f, 0.f, -0.8f, 0.f };
 		if (phase == kPhase1_5Id)
-			return { 2.f, 0.f, 0.f, 0.f, 3.f, 130.f, -0.8f, 10.0f };
+			return { 2.f, 1.f, 0.2f, 0.f, 3.f, 130.f, -0.8f, 10.0f };
 		if (phase == 2)
 			return { 2.f, 0.f, 0.f, 0.f, 0.f, 130.f, -0.8f, 10.0f };
 		return {};

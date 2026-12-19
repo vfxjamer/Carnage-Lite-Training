@@ -129,6 +129,10 @@ namespace {
 
 		if (phase == 2 || phase == Carnage::Training::kPhase1_5Id) {
 			add("TouchBall", new TouchBallTickDecayReward(), earlyWeights.touchBall);
+			if (earlyWeights.speedTowardBall > 0.f)
+				add("SpeedTowardBall", new SpeedTowardBallReward(), earlyWeights.speedTowardBall);
+			if (earlyWeights.faceBall > 0.f)
+				add("FaceBall", new FaceBallReward(), earlyWeights.faceBall);
 			if (earlyWeights.inAir > 0.f)
 				add("InAir", new AirReward(), earlyWeights.inAir);
 			if (earlyWeights.ballVelocityTowardGoal > 0.f)
