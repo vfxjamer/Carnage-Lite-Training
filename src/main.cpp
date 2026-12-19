@@ -111,8 +111,7 @@ namespace {
 		const std::shared_ptr<KickoffOnlyContext>& kickoffOnlyCtx
 	) {
 		std::vector<WeightedReward> result;
-		const int weightPhase = (phase == Carnage::Training::kPhase1_5Id) ? 2 : phase;
-		const auto earlyWeights = Carnage::Training::GetEarlyPhaseRewardWeights(weightPhase);
+		const auto earlyWeights = Carnage::Training::GetEarlyPhaseRewardWeights(phase);
 		auto add = [&](const char* name, Reward* reward, float weight, float opponentScale = 0.f) {
 			if (opponentScale > 0.f)
 				reward = new ZeroSumReward(reward, 0.f, opponentScale);
@@ -130,8 +129,14 @@ namespace {
 
 		if (phase == 2 || phase == Carnage::Training::kPhase1_5Id) {
 			add("TouchBall", new TouchBallTickDecayReward(), earlyWeights.touchBall);
+			if (earlyWeights.speedTowardBall > 0.f)
+				add("SpeedTowardBall", new SpeedTowardBallReward(), earlyWeights.speedTowardBall);
+			if (earlyWeights.faceBall > 0.f)
+				add("FaceBall", new FaceBallReward(), earlyWeights.faceBall);
 			if (earlyWeights.inAir > 0.f)
 				add("InAir", new AirReward(), earlyWeights.inAir);
+			if (earlyWeights.ballVelocityTowardGoal > 0.f)
+				add("BallVelocityTowardGoal", new VelocityBallToGoalReward(), earlyWeights.ballVelocityTowardGoal);
 			add("Energy", new EnergyReward(), 0.15f, 1.0f);
 			add("GoalAndConcede", new GoalReward(earlyWeights.concedeScale), earlyWeights.goalWeight);
 			add("KickoffOnlyGoal", new KickoffOnlyGoalReward(kickoffOnlyCtx, earlyWeights.concedeScale), earlyWeights.goalWeight);
