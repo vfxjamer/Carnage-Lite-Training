@@ -11,6 +11,7 @@
 #include <ATen/autocast_mode.h>
 #include <torch/torch.h>
 #include <private/GigaLearnCPP/Util/CPUKernels.h>
+#include <private/GigaLearnCPP/Util/WelfordStat.h>
 
 #include <algorithm>
 #include <atomic>
@@ -225,6 +226,44 @@ namespace {
 		for (float g : dLogits)
 			TEST_CHECK(g == 0.0f);
 
+		return 0;
+	}
+
+	int TestWelfordAndLogRatioGuards() {
+		// 1. WelfordStat ignores NaN/Inf samples and never returns 1e-6 on negative/NaN variance
+		GGL::WelfordStat ws;
+		const float samples[] = { 1.0f, 3.0f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity() };
+		ws.Increment(samples, 4);
+		TEST_CHECK(ws.count == 2);
+		TEST_CHECK(std::isfinite(ws.GetMean()));
+		TEST_CHECK(std::isfinite(ws.GetSTD()));
+		ws.runningVariance = -1.0;
+		TEST_CHECK(ws.GetSTD() == 1.0);
+		ws.runningVariance = std::numeric_limits<double>::quiet_NaN();
+		TEST_CHECK(ws.GetSTD() == 1.0);
+
+		nlohmann::json badJson = { { "mean", 0.0 }, { "var", -5.0 }, { "count", 10 } };
+		ws.ReadFromJSON(badJson);
+		TEST_CHECK(ws.count == 0);
+
+		// 2. ComputePolicyTileLossAndGrad clamps extreme logRatio (<= 20.0) so ratio never explodes to 1e11+
+		const int64_t B = 1, A = 4;
+		std::vector<float> logits(B * A, 0.0f);
+		std::vector<uint8_t> masks(B * A, 1);
+		std::vector<int64_t> acts = { 0 };
+		std::vector<float> oldLp = { -25.0f };
+		std::vector<float> adv = { -1.0f };
+		std::vector<float> dLogits(B * A, 0.0f);
+		double ent = 0.0, pol = 0.0, kl = 0.0, clip = 0.0;
+		GGL::CPUKernels::ComputePolicyTileLossAndGrad(
+			logits.data(), masks.data(), acts.data(), oldLp.data(), adv.data(),
+			B, A, 1.0f, 1.0f, 0.05f, 0.8f, 1.2f, 0.2f, true,
+			dLogits.data(), ent, pol, kl, clip
+		);
+		TEST_CHECK(std::isfinite(pol) && std::isfinite(kl));
+		TEST_CHECK(pol <= std::exp(20.0) + 1.0);
+		for (float g : dLogits)
+			TEST_CHECK(std::isfinite(g));
 		return 0;
 	}
 
@@ -608,6 +647,8 @@ int main() {
 	if (TestObsAndActionParity() != 0)
 		return 1;
 	if (TestCPUKernelsZeroMaskUniformity() != 0)
+		return 1;
+	if (TestWelfordAndLogRatioGuards() != 0)
 		return 1;
 	if (TestLearnerLifecycleAndCheckpointRoundTrip() != 0)
 		return 1;

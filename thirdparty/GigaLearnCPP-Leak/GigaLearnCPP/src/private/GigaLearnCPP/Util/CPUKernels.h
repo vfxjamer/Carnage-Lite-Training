@@ -1625,7 +1625,7 @@ namespace CPUKernels {
 			const float ent_i = zeroMaskedEnt ? 0.0f : (rawEntropy / denom);
 
 			const float lpAct = lpBuf[actIdx];
-			const float logRatio = lpAct - oldLpPtr[i];
+			const float logRatio = std::clamp(lpAct - oldLpPtr[i], -20.0f, 20.0f);
 			const float ratio = std::exp(logRatio);
 			const float adv = advPtr[i];
 			const float clippedRatio = (ratio < clipLow) ? clipLow : ((ratio > clipHigh) ? clipHigh : ratio);

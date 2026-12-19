@@ -708,15 +708,18 @@ void GGL::Learner::Start() {
 			float* truncObsPtr = pinnedTruncObs.data_ptr<float>();
 			int64_t* truncIdxPtr = pinnedTruncFlatIndices.data_ptr<int64_t>();
 
-			torch::Tensor pinnedObsMeanStd[2];
+			torch::Tensor pinnedObsMeanStd[2][2];
+			int obsNormBufIdx[2] = { 0, 0 };
 			std::vector<double> obsStdScratch;
 			if (obsStat) {
 				for (int g = 0; g < 2; g++) {
 					if (groupPlayers[g] <= 0)
 						continue;
-					pinnedObsMeanStd[g] = torch::empty({ 2, obsSize }, pinF32);
-					pinnedObsMeanStd[g][0].zero_();
-					pinnedObsMeanStd[g][1].fill_(1.0f);
+					for (int b = 0; b < 2; b++) {
+						pinnedObsMeanStd[g][b] = torch::empty({ 2, obsSize }, pinF32);
+						pinnedObsMeanStd[g][b][0].zero_();
+						pinnedObsMeanStd[g][b][1].fill_(1.0f);
+					}
 				}
 			}
 
@@ -763,13 +766,15 @@ void GGL::Learner::Start() {
 				}
 				const auto& mean = obsStat->GetMean();
 				obsStat->GetSTDInto(obsStdScratch);
-				float* mPtr = pinnedObsMeanStd[g].data_ptr<float>();
+				const int b = obsNormBufIdx[g];
+				obsNormBufIdx[g] ^= 1;
+				float* mPtr = pinnedObsMeanStd[g][b].data_ptr<float>();
 				float* sPtr = mPtr + obsSize;
 				for (int j = 0; j < obsSize; j++) {
 					mPtr[j] = (float)RS_CLAMP(mean[j], -config.maxObsMeanRange, config.maxObsMeanRange);
 					sPtr[j] = (float)RS_MAX(obsStdScratch[j], config.minObsSTD);
 				}
-				ppo->UpdateObsNormStatsAsync(g, pinnedObsMeanStd[g]);
+				ppo->UpdateObsNormStatsAsync(g, pinnedObsMeanStd[g][b]);
 			};
 
 			while (true) {

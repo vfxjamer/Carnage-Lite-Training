@@ -107,7 +107,7 @@ namespace {
 		int64_t M,
 		int64_t A,
 		const float* __restrict__ invTempPtr,
-		float entScale,
+		const float* __restrict__ entScalePtr,
 		float clipR,
 		float batchSizeRatio,
 		bool maskEntropy
@@ -123,6 +123,7 @@ namespace {
 		float warpPol = 0.0f;
 		float warpKL = 0.0f;
 		float warpClip = 0.0f;
+		const float entScale = *entScalePtr;
 
 		if (i < M) {
 			constexpr float ACTION_MIN_PROB = 1e-11f;
@@ -226,7 +227,7 @@ namespace {
 				: fullLogA;
 			const float ent_i = zeroMaskedEnt ? 0.0f : (rawEntropy / denom);
 
-			const float logRatio = lpAct - oldLp[i];
+			const float logRatio = fminf(fmaxf(lpAct - oldLp[i], -20.0f), 20.0f);
 			const float ratio = expf(logRatio);
 			const float aVal = adv[i];
 			const float clippedRatio = fminf(fmaxf(ratio, clipLow), clipHigh);
@@ -311,7 +312,7 @@ namespace {
 		int64_t M,
 		int64_t A,
 		const float* __restrict__ invTempPtr,
-		float entScale,
+		const float* __restrict__ entScalePtr,
 		float clipR,
 		float batchSizeRatio,
 		bool maskEntropy
@@ -323,6 +324,7 @@ namespace {
 		constexpr float ACTION_MIN_PROB = 1e-11f;
 		constexpr float ACTION_DISABLED_LOGIT = -1e10f;
 		const float invTemp = *invTempPtr;
+		const float entScale = *entScalePtr;
 		const float invM = 1.0f / static_cast<float>(M);
 		const float wOverM = batchSizeRatio * invM;
 		const float clipLow = 1.0f - clipR;
@@ -442,7 +444,7 @@ namespace {
 			: fullLogA;
 		const float ent_i = zeroMaskedEnt ? 0.0f : (rawEntropy / denom);
 
-		const float logRatio = lpAct - oldLp[i];
+		const float logRatio = fminf(fmaxf(lpAct - oldLp[i], -20.0f), 20.0f);
 		const float ratio = expf(logRatio);
 		const float aVal = adv[i];
 		const float clippedRatio = fminf(fmaxf(ratio, clipLow), clipHigh);
@@ -688,7 +690,7 @@ void GGL::CUDAKernels::LaunchFusedPPOPolicyHead(
 	int64_t M,
 	int64_t A,
 	const float* invTempPtr,
-	float entScale,
+	const float* entScalePtr,
 	float clipR,
 	float batchSizeRatio,
 	bool maskEntropy,
@@ -705,12 +707,12 @@ void GGL::CUDAKernels::LaunchFusedPPOPolicyHead(
 		if (A <= 128) {
 			FusedPPOPolicyHeadWarpKernel<4><<<blocks, kBlock, 0, stream>>>(
 				logits, masks, acts, oldLp, adv, dLogits, ppoLossOut, mbStatsOut,
-				M, A, invTempPtr, entScale, clipR, batchSizeRatio, maskEntropy
+				M, A, invTempPtr, entScalePtr, clipR, batchSizeRatio, maskEntropy
 			);
 		} else {
 			FusedPPOPolicyHeadWarpKernel<8><<<blocks, kBlock, 0, stream>>>(
 				logits, masks, acts, oldLp, adv, dLogits, ppoLossOut, mbStatsOut,
-				M, A, invTempPtr, entScale, clipR, batchSizeRatio, maskEntropy
+				M, A, invTempPtr, entScalePtr, clipR, batchSizeRatio, maskEntropy
 			);
 		}
 	} else {
@@ -718,7 +720,7 @@ void GGL::CUDAKernels::LaunchFusedPPOPolicyHead(
 		const int blocks = static_cast<int>(M);
 		FusedPPOPolicyHeadBlockFallbackKernel<<<blocks, kBlock, 0, stream>>>(
 			logits, masks, acts, oldLp, adv, dLogits, ppoLossOut, mbStatsOut,
-			M, A, invTempPtr, entScale, clipR, batchSizeRatio, maskEntropy
+			M, A, invTempPtr, entScalePtr, clipR, batchSizeRatio, maskEntropy
 		);
 	}
 	CheckKernelCuda(cudaGetLastError(), "FusedPPOPolicyHeadKernel");

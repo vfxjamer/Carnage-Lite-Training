@@ -39,7 +39,7 @@ namespace CUDAKernels {
 		int64_t M,
 		int64_t A,
 		const float* invTempPtr,
-		float entScale,
+		const float* entScalePtr,
 		float clipR,
 		float batchSizeRatio,
 		bool maskEntropy,

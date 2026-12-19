@@ -143,9 +143,9 @@ namespace Carnage::Training {
 		return static_cast<float>(kEntropyScaleStart + (kEntropyScaleEnd - kEntropyScaleStart) * progress);
 	}
 
-	inline constexpr std::uint64_t kPhase2CriticDropTimesteps = 8'000'000'000ULL;
-	inline constexpr float kPhase2PolicyLR = 1.5e-4f;
-	inline constexpr float kPhase2EarlyCriticLR = 2.0e-4f;
+	inline constexpr std::uint64_t kPhase2CriticDropTimesteps = 10'000'000'000ULL;
+	inline constexpr float kPhase2PolicyLR = 1.0e-4f;
+	inline constexpr float kPhase2EarlyCriticLR = 1.0e-4f;
 
 	/// Computes the Phase 2 policy temperature linearly ramped over [kPhase2TempRampStartTimesteps, kPhase2TempRampEndTimesteps].
 	constexpr float Phase2PolicyTemperature(std::uint64_t totalTimesteps) {

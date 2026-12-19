@@ -236,7 +236,7 @@ namespace {
 					const float ent_i = zeroMaskedEnt ? 0.0f : (rawEntropy / denom);
 
 					const float lpAct = lpBuf[actIdx];
-					const float logRatio = lpAct - oldLpPtr[i];
+					const float logRatio = std::clamp(lpAct - oldLpPtr[i], -20.0f, 20.0f);
 					const float ratio = std::exp(logRatio);
 					const float adv = advPtr[i];
 					const float clippedRatio = (ratio < clipLow) ? clipLow : ((ratio > clipHigh) ? clipHigh : ratio);
@@ -338,7 +338,7 @@ namespace {
 			torch::Tensor advantages,
 			torch::Tensor mbStatsOut,
 			torch::Tensor invTempTensor,
-			double entropyScale,
+			torch::Tensor entScaleTensor,
 			double clipRange,
 			double batchSizeRatio,
 			bool maskEntropy
@@ -361,7 +361,7 @@ namespace {
 				mbStatsOut.data_ptr<float>(),
 				M, A,
 				invTempTensor.const_data_ptr<float>(),
-				static_cast<float>(entropyScale),
+				entScaleTensor.const_data_ptr<float>(),
 				static_cast<float>(clipRange),
 				static_cast<float>(batchSizeRatio),
 				maskEntropy,
@@ -1302,6 +1302,8 @@ void GGL::PPOLearner::InitTrainGraphBuffers() {
 	mbPolicyStatsOut = torch::zeros({ 4 }, f32Opts);
 	appliedTrainInvTemp_ = 1.0f / config.policyTemperature;
 	trainGpuInvTemp_ = torch::full({ 1 }, appliedTrainInvTemp_, f32Opts);
+	appliedTrainEntropyScale_ = config.entropyScale;
+	trainGpuEntropyScale_ = torch::full({ 1 }, appliedTrainEntropyScale_, f32Opts);
 
 	constexpr float INIT_AMP_SCALE = 4096.0f;
 	ampGradScale_ = torch::full({}, INIT_AMP_SCALE, f32Opts);
@@ -1323,6 +1325,7 @@ void GGL::PPOLearner::RunPolicyCriticForwardBackwardOnBuffers(
 	const torch::Tensor& adv,
 	const torch::Tensor& tgt,
 	const torch::Tensor& invTempTensor,
+	const torch::Tensor& entScaleTensor,
 	const torch::Tensor& gradScaleTensor,
 	torch::Tensor& mbPolicyStats,
 	torch::Tensor& outAccEntropy,
@@ -1362,7 +1365,7 @@ void GGL::PPOLearner::RunPolicyCriticForwardBackwardOnBuffers(
 			ppoLoss = FusedCUDAPPOPolicyHead::apply(
 				logits, masks, acts, oldLp, adv, mbPolicyStats,
 				invTempTensor,
-				static_cast<double>(config.entropyScale),
+				entScaleTensor,
 				static_cast<double>(config.clipRange),
 				static_cast<double>(batchSizeRatio),
 				config.maskEntropy
@@ -1389,12 +1392,12 @@ void GGL::PPOLearner::RunPolicyCriticForwardBackwardOnBuffers(
 			auto logProbs = logProbsAll.gather(-1, acts.unsqueeze(-1)).view_as(oldLp);
 			auto entropy = ComputeEntropyFromLogProbs(probs, logProbsAll, validMasks, config.maskEntropy);
 
-			auto logRatio = logProbs - oldLp;
+			auto logRatio = torch::clamp(logProbs - oldLp, -20.0f, 20.0f);
 			auto ratio = torch::exp(logRatio);
 			auto clipped = torch::clamp(ratio, 1.0f - config.clipRange, 1.0f + config.clipRange);
 			auto policyLoss = -torch::min(ratio * adv, clipped * adv).mean();
 
-			ppoLoss = (policyLoss - entropy * config.entropyScale) * batchSizeRatio;
+			ppoLoss = (policyLoss - entropy * entScaleTensor.squeeze()) * batchSizeRatio;
 
 			{
 				RG_NO_GRAD;
@@ -1493,6 +1496,7 @@ void GGL::PPOLearner::RunMinibatchForwardBackwardBody(const ExperienceBuffer& ex
 		staticTrainObs, staticTrainActs, staticTrainMasks,
 		staticTrainOldLogProbs, staticTrainAdvantages, staticTrainTargetVals,
 		trainGpuInvTemp_,
+		trainGpuEntropyScale_,
 		ampGradScale_,
 		mbPolicyStatsOut,
 		accEntropy, accPolicyLoss, accCriticLoss, accGuidingLoss, accKL, accClipFrac,
@@ -1758,8 +1762,10 @@ void GGL::PPOLearner::InitPeerTrainStates(int64_t miniBatchSize, bool /*trainPol
 			pts.accGuidingLoss   = pts.statsAccVec.narrow(0, 4, 1);
 			pts.accClipFrac      = pts.statsAccVec.narrow(0, 5, 1);
 			pts.mbPolicyStatsOut = torch::zeros({ 4 }, f32P);
-			pts.appliedInvTemp   = 1.0f / config.policyTemperature;
-			pts.gpuInvTemp       = torch::full({ 1 }, pts.appliedInvTemp, f32P);
+			pts.appliedInvTemp      = 1.0f / config.policyTemperature;
+			pts.gpuInvTemp          = torch::full({ 1 }, pts.appliedInvTemp, f32P);
+			pts.appliedEntropyScale = config.entropyScale;
+			pts.gpuEntropyScale     = torch::full({ 1 }, pts.appliedEntropyScale, f32P);
 			pts.ampGradScale     = torch::full({}, 4096.0f, f32P);
 		}
 
@@ -1800,6 +1806,7 @@ void GGL::PPOLearner::CapturePeerTrainGraph(size_t peerIdx, int slotIdx, bool tr
 			peerModels[peerIdx], peerGuidePtr,
 			slot.obs, slot.acts, slot.masks, slot.oldLp, slot.adv, slot.tgt,
 			pts.gpuInvTemp,
+			pts.gpuEntropyScale,
 			pts.ampGradScale,
 			pts.mbPolicyStatsOut,
 			pts.accEntropy, pts.accPolicyLoss, pts.accCriticLoss, pts.accGuidingLoss, pts.accKL, pts.accClipFrac,
@@ -1823,6 +1830,7 @@ void GGL::PPOLearner::CapturePeerTrainGraph(size_t peerIdx, int slotIdx, bool tr
 		peerModels[peerIdx], peerGuidePtr,
 		slot.obs, slot.acts, slot.masks, slot.oldLp, slot.adv, slot.tgt,
 		pts.gpuInvTemp,
+		pts.gpuEntropyScale,
 		pts.ampGradScale,
 		pts.mbPolicyStatsOut,
 		pts.accEntropy, pts.accPolicyLoss, pts.accCriticLoss, pts.accGuidingLoss, pts.accKL, pts.accClipFrac,
@@ -2052,6 +2060,11 @@ void GGL::PPOLearner::Learn(ExperienceBuffer& experience, Report& report, bool i
 				trainGpuInvTemp_.fill_(desiredTrainInvTemp);
 				appliedTrainInvTemp_ = desiredTrainInvTemp;
 			}
+			const float desiredEntropyScale = config.entropyScale;
+			if (appliedTrainEntropyScale_ != desiredEntropyScale) {
+				trainGpuEntropyScale_.fill_(desiredEntropyScale);
+				appliedTrainEntropyScale_ = desiredEntropyScale;
+			}
 
 			if (!isFirstIteration) {
 				policyModel_->CopyParamsInto(policyBeforeBuf_);
@@ -2092,6 +2105,10 @@ void GGL::PPOLearner::Learn(ExperienceBuffer& experience, Report& report, bool i
 								if (pts.appliedInvTemp != desiredTrainInvTemp) {
 									pts.gpuInvTemp.fill_(desiredTrainInvTemp);
 									pts.appliedInvTemp = desiredTrainInvTemp;
+								}
+								if (pts.appliedEntropyScale != desiredEntropyScale) {
+									pts.gpuEntropyScale.fill_(desiredEntropyScale);
+									pts.appliedEntropyScale = desiredEntropyScale;
 								}
 								if (config.useHalfPrecision && pts.ampGradScale.defined() && ampGradScale_.defined())
 									pts.ampGradScale.copy_(ampGradScale_, /*non_blocking=*/true);
@@ -2552,7 +2569,7 @@ void GGL::PPOLearner::LearnCPU(ExperienceBuffer& experience, Report& report, boo
 				auto criticAfter = criticModel_->CopyParams();
 				report["Policy Loss"] = meanPolicyLoss;
 				report["Policy Relative Entropy Loss"] = (meanPolicyLoss != 0.0) ? ((meanEntropy * config.entropyScale) / meanPolicyLoss) : 0.0;
-				report["Critic Loss"] = (totalCritSq * invRows) * (double)batchSizeRatio;
+				report["Critic Loss"] = totalCritSq * invRows;
 				report["SB3 Clip Fraction"] = totalClip * invRows;
 				report["Policy Update Magnitude"] = (policyBefore - policyAfter).norm().item<float>();
 				report["Critic Update Magnitude"] = (criticBefore - criticAfter).norm().item<float>();
@@ -2635,7 +2652,7 @@ void GGL::PPOLearner::LearnCPU(ExperienceBuffer& experience, Report& report, boo
 						auto entropy = ComputeEntropyFromLogProbs(probs, logProbsAll, validMasks, config.maskEntropy);
 						sumEntropy += entropy.detach().item<float>();
 
-						auto logRatio = logProbs - oldProbs;
+						auto logRatio = torch::clamp(logProbs - oldProbs, -20.0f, 20.0f);
 						auto ratio = torch::exp(logRatio);
 						auto clipped = torch::clamp(ratio, 1.0f - config.clipRange, 1.0f + config.clipRange);
 						auto policyLoss = -torch::min(ratio * advantages, clipped * advantages).mean();
@@ -2664,8 +2681,9 @@ void GGL::PPOLearner::LearnCPU(ExperienceBuffer& experience, Report& report, boo
 				torch::Tensor criticLoss;
 				if (trainCritic) {
 					auto vals = criticModel_->Forward(criticIn, false).flatten().view_as(targetValues);
-					criticLoss = torch::mse_loss(vals, targetValues) * batchSizeRatio;
-					sumCriticLoss += criticLoss.detach().item<float>();
+					auto criticLossScalar = torch::mse_loss(vals, targetValues);
+					criticLoss = criticLossScalar * batchSizeRatio;
+					sumCriticLoss += criticLossScalar.detach().item<float>();
 				}
 
 				if (trainPolicy && trainCritic) {
@@ -2778,10 +2796,6 @@ void GGL::PPOLearner::SetEntropyScale(float scale) {
 	if (scale < 0.0f || std::abs(scale - config.entropyScale) < 5e-4f)
 		return;
 	config.entropyScale = scale;
-#ifdef RG_CUDA_SUPPORT
-	// entropyScale is captured as a scalar inside trainGraph / peer train graphs; recapture on step change.
-	InvalidateGraphs();
-#endif
 }
 
 void GGL::PPOLearner::SetLearningRates(float policyLR, float criticLR) {
