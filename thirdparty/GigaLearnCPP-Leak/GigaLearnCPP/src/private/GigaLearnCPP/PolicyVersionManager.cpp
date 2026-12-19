@@ -373,23 +373,17 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 			return;
 		}
 
-		const float prevCombinedElo = GetOrInitCombinedElo(skill.curRatings);
-		skill.curRatings.data["1v1"] = res.newRating;
-		const float newCombinedElo = ClampCombinedElo(res.newRating * (kCombinedEloMax / k1v1SslMmrScale));
-		skill.curRatings.data["ELO"] = newCombinedElo;
-		const float combinedDelta = newCombinedElo - prevCombinedElo;
+		const float clampedRating = std::max(0.0f, res.newRating);
+		skill.curRatings.data["1v1"] = clampedRating;
 		const std::string rankLabel = !res.rankName.empty()
 			? res.rankName
-			: RankFrom1v1Elo(res.newRating);
+			: RankFrom1v1Elo(clampedRating);
 		skill.lastRankName = rankLabel;
-		const float delta = res.newRating - prevRating;
+		const float delta = clampedRating - prevRating;
 		if (!res.summaryLine.empty())
 			RG_LOG(" > [TieredELO] " << res.summaryLine);
-		RG_LOG(" >  > ELO = " << newCombinedElo << "/3000 (" << (combinedDelta >= 0.f ? "+" : "-") << std::abs(combinedDelta)
-			<< ") | 1v1 = " << res.newRating << " [" << rankLabel << "] (" << (delta >= 0.f ? "+" : "-") << std::abs(delta) << ")");
-		report["Rating/ELO"] = newCombinedElo;
-		report["Rating/ELO_Delta"] = combinedDelta;
-		report["Rating/1v1"] = res.newRating;
+		RG_LOG(" >  > 1v1 = " << clampedRating << " [" << rankLabel << "] (" << (delta >= 0.f ? "+" : "-") << std::abs(delta) << ")");
+		report["Rating/1v1"] = clampedRating;
 		report["Rating/1v1_Delta"] = delta;
 		for (const auto& metricPair : res.extraMetrics)
 			report[metricPair.first] = metricPair.second;
@@ -928,7 +922,14 @@ void GGL::PolicyVersionManager::OnIteration(struct PPOLearner* ppo, Report& repo
 	if (skill.config.enabled) {
 		const bool hasExternal = static_cast<bool>(skill.config.externalEvaluator);
 		bool shouldRunSkillMatches = false;
-		if (skill.config.updateOnNewVersion) {
+		if (skill.config.evalTimestepInterval > 0) {
+			const bool crossedEval = Carnage::Training::CrossedCheckpoint(
+				static_cast<uint64_t>(prevTotalTimesteps),
+				static_cast<uint64_t>(totalTimesteps),
+				skill.config.evalTimestepInterval
+			);
+			shouldRunSkillMatches = crossedEval && (hasExternal || versions.size() > 1);
+		} else if (skill.config.updateOnNewVersion) {
 			shouldRunSkillMatches = savedNewVersion && (hasExternal || versions.size() > 1);
 		} else {
 			skill.iterationsSinceRan++;

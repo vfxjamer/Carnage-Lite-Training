@@ -64,6 +64,7 @@ int main() {
 	CHECK(ModeAt(kOneVOneTimesteps - 1) == GameMode::OneVOne);
 	CHECK(ModeAt(kOneVOneTimesteps) == GameMode::TwoVTwo);
 	CHECK(kCheckpointTimesteps == 25'000'000ULL);
+	CHECK(kEvalTimesteps == 75'000'000ULL);
 	CHECK(IsNumericCheckpointName("25000000"));
 	CHECK(!IsNumericCheckpointName("25000000.tmp"));
 	CHECK(!IsNumericCheckpointName(""));

@@ -198,7 +198,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--roster", type=Path, default=DEFAULT_ROSTER_PATH)
     parser.add_argument("--out-json", type=Path, required=True)
     parser.add_argument("--results-dir", type=Path, default=DEFAULT_RESULTS_DIR)
-    parser.add_argument("--games-per-opponent", type=int, default=5)
+    parser.add_argument("--games-per-opponent", type=int, default=50)
     parser.add_argument("--match-seconds", type=float, default=300.0)
     parser.add_argument("--parallel-workers", type=int, default=0, help="Concurrent match workers (0 = auto CPU count)")
     parser.add_argument("--advance-win-rate", type=float, default=0.50)

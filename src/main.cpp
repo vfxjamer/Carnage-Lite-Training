@@ -738,6 +738,7 @@ int main(int argc, char* argv[]) {
 		config.skillTracker.initialRating = 450.f;
 		config.skillTracker.deterministic = true;
 		config.skillTracker.updateOnNewVersion = true;
+		config.skillTracker.evalTimestepInterval = Carnage::Training::kEvalTimesteps;
 		tieredConfig.writeCsv = resolvedWriteCsv;
 		if (tieredConfig.enabled) {
 			tieredConfig.meshesPath = meshesPath;
@@ -796,9 +797,9 @@ int main(int argc, char* argv[]) {
 			<< " | entropyScale: " << learner.config.ppo.entropyScale
 			<< " | policyTemp: " << learner.config.ppo.policyTemperature
 			<< " | wandb: " << (config.sendMetrics && !config.renderMode ? config.metricsProjectName : "off"));
-		RG_LOG("Checkpoint ELO: every 25,000,000 timesteps; "
+		RG_LOG("Checkpoint ELO: every 75,000,000 timesteps; "
 			<< (tieredConfig.enabled
-				? "Tiered RLBot v5 progression (Silver -> SSL)."
+				? ("Tiered RLBot v5 progression (Silver -> SSL, " + std::to_string(tieredConfig.gamesPerBot) + " games/bot).")
 				: "fast GPU 1v1 self-play ELO (5x 300s matches)."));
 		RG_LOG("Reward metrics sink: " << (runtime.writeCsvMetrics ? runtime.rewardMetricsPath.string() : "W&B only (CSV disabled)"));
 

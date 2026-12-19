@@ -51,6 +51,9 @@ namespace GGL {
 		// If true, run skill matches whenever a new policy version is saved.
 		bool updateOnNewVersion = false;
 
+		// Optional timestep interval for running skill evaluation independently of checkpoint/version saves.
+		uint64_t evalTimestepInterval = 0;
+
 		// Rating increment scale per-goal
 		float ratingInc = 5; 
 

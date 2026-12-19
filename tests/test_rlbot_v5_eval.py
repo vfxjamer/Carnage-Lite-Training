@@ -174,6 +174,33 @@ class TestRLBotV5Eval(unittest.TestCase):
         self.assertAlmostEqual(float(summary["diamond"]["win_rate"]), 0.0)
         self.assertGreater(seq, 800.0)
 
+        # Edge monotonicity: 0W-1D-9L must never score below 0W-0D-10L, and ratings stay in [0, 3000].
+        all_losses = [MatchRecord("b", "Beast", "silver", 314.0, 0, 0, 1)] * 5 + [
+            MatchRecord("t", "Tensor", "silver", 238.0, 0, 0, 1)
+        ] * 5
+        one_draw = [MatchRecord("b", "Beast", "silver", 314.0, 0, 0, 1)] * 5 + [
+            MatchRecord("t", "Tensor", "silver", 238.0, 0, 0, 1)
+        ] * 4 + [MatchRecord("t", "Tensor", "silver", 238.0, 0, 0, 0)]
+        one_win = [MatchRecord("b", "Beast", "silver", 314.0, 0, 0, 1)] * 5 + [
+            MatchRecord("t", "Tensor", "silver", 238.0, 0, 0, 1)
+        ] * 4 + [MatchRecord("t", "Tensor", "silver", 238.0, 0, 1, 0)]
+        elo_0 = solve_anchor_mle_elo(all_losses)
+        elo_d = solve_anchor_mle_elo(one_draw)
+        elo_w = solve_anchor_mle_elo(one_win)
+        self.assertGreaterEqual(elo_0, 0.0)
+        self.assertLessEqual(elo_0, elo_d)
+        self.assertLessEqual(elo_d, elo_w)
+        self.assertLessEqual(elo_w, 3000.0)
+
+        from rlbot_v5.tiered_eval import build_parser
+        parsed = build_parser().parse_args([
+            "--arena-bin", "Carnage",
+            "--policy", "p",
+            "--botpack-dir", "b",
+            "--out-json", "o.json",
+        ])
+        self.assertEqual(parsed.games_per_opponent, 50)
+
     def test_policy_checkpoint_load_and_infer(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pt_path = Path(tmp) / "policy.pt"

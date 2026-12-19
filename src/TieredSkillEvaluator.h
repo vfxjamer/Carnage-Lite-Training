@@ -28,7 +28,7 @@ namespace Carnage::Eval {
 		std::filesystem::path botpackDir;
 		std::filesystem::path scriptPath;
 		std::string pythonExe;
-		int gamesPerBot = 5;
+		int gamesPerBot = 50;
 		float matchSeconds = 300.f;
 		float advanceWinRate = 0.50f;
 		bool includeNon1v1Tagged = true;

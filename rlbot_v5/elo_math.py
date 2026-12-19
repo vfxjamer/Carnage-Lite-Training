@@ -71,21 +71,22 @@ def solve_anchor_mle_elo(
 ) -> float:
     """
     Order-independent MLE Elo estimate against fixed opponent anchor ratings.
-    Returns initial_elo when there are no matches, and clamps extreme all-win /
-    all-loss runs cleanly to +/- 400 around the extreme played anchor.
+    Returns initial_elo when there are no matches, and clamps monotonically
+    to [0.0, 3000.0] (with upper edge capped at max_anchor + 600.0) so partial
+    scores never invert below all-loss or above all-win bounds.
     """
     records = list(matches)
     if not records:
         return float(initial_elo)
 
     wins = sum(r.outcome for r in records)
-    if wins == 0.0:
-        return min(r.anchor_elo for r in records) - 400.0
-    if wins == len(records):
-        return max(r.anchor_elo for r in records) + 400.0
+    low = 0.0
+    high = min(3000.0, max(r.anchor_elo for r in records) + 600.0)
+    if wins <= 0.0:
+        return low
+    if wins >= len(records):
+        return high
 
-    low = min(r.anchor_elo for r in records) - 600.0
-    high = max(r.anchor_elo for r in records) + 600.0
     for _ in range(max_iter):
         mid = 0.5 * (low + high)
         expected_total = sum(expected_win_prob(mid, r.anchor_elo) for r in records)
@@ -93,7 +94,7 @@ def solve_anchor_mle_elo(
             low = mid
         else:
             high = mid
-    return 0.5 * (low + high)
+    return max(0.0, min(3000.0, 0.5 * (low + high)))
 
 
 def load_roster(roster_path: Path) -> list[BotOpponent]:
