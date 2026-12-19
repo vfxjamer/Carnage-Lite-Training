@@ -127,6 +127,22 @@ namespace Carnage::Training {
 	inline constexpr float kPhase2TempStart = 1.05f;
 	inline constexpr float kPhase2TempEnd = 1.10f;
 
+	inline constexpr std::uint64_t kEntropyDecayStartTimesteps = 10'000'000'000ULL;
+	inline constexpr std::uint64_t kEntropyDecayEndTimesteps = 30'000'000'000ULL;
+	inline constexpr float kEntropyScaleStart = 0.050f;
+	inline constexpr float kEntropyScaleEnd = 0.020f;
+
+	/// Holds high exploration (0.050) through Phase 1.5, then linearly decays to 0.020 across [10B, 30B].
+	constexpr float ScheduledEntropyScale(std::uint64_t totalTimesteps) {
+		if (totalTimesteps <= kEntropyDecayStartTimesteps)
+			return kEntropyScaleStart;
+		if (totalTimesteps >= kEntropyDecayEndTimesteps)
+			return kEntropyScaleEnd;
+		const double progress = static_cast<double>(totalTimesteps - kEntropyDecayStartTimesteps)
+			/ static_cast<double>(kEntropyDecayEndTimesteps - kEntropyDecayStartTimesteps);
+		return static_cast<float>(kEntropyScaleStart + (kEntropyScaleEnd - kEntropyScaleStart) * progress);
+	}
+
 	inline constexpr std::uint64_t kPhase2CriticDropTimesteps = 8'000'000'000ULL;
 	inline constexpr float kPhase2PolicyLR = 1.5e-4f;
 	inline constexpr float kPhase2EarlyCriticLR = 2.0e-4f;

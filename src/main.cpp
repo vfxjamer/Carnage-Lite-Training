@@ -85,6 +85,7 @@ namespace {
 		int phase = 1;
 		bool hasPolicyLROverride = false;
 		bool hasPolicyTempOverride = false;
+		bool hasEntropyScaleOverride = false;
 		std::filesystem::path rewardMetricsPath;
 		bool writeCsvMetrics = false;
 		uint64_t rewardMetricsInterval = Carnage::Training::kRewardMetricsIntervalTimesteps;
@@ -445,6 +446,11 @@ namespace {
 		}
 
 		runtime.countedTimesteps += collectedTimesteps;
+		if (learner && !runtime.hasEntropyScaleOverride) {
+			learner->SetEntropyScale(
+				Carnage::Training::ScheduledEntropyScale(runtime.countedTimesteps)
+			);
+		}
 		if (runtime.phase == 2 && learner) {
 			if (!runtime.hasPolicyTempOverride) {
 				learner->SetPolicyTemperature(
@@ -759,7 +765,10 @@ int main(int argc, char* argv[]) {
 		config.ppo.batchSize = phaseSettings.timestepsPerIteration;
 		config.ppo.miniBatchSize = phaseSettings.miniBatchSize;
 		config.ppo.epochs = 2;
-		config.ppo.entropyScale = entropyScaleOverride.value_or(0.025f);
+		runtime.hasEntropyScaleOverride = entropyScaleOverride.has_value();
+		config.ppo.entropyScale = entropyScaleOverride.value_or(
+			Carnage::Training::ScheduledEntropyScale(runtime.countedTimesteps)
+		);
 		config.ppo.maskEntropy = (activePhase == 2 || activePhase == Carnage::Training::kPhase1_5Id);
 		runtime.hasPolicyTempOverride = policyTempOverride.has_value();
 		config.ppo.policyTemperature = policyTempOverride.value_or(

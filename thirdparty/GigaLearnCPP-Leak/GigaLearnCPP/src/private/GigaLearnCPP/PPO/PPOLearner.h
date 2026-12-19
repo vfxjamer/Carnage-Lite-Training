@@ -96,6 +96,7 @@ namespace GGL {
 		void SaveTo(std::filesystem::path folderPath);
 		void LoadFrom(std::filesystem::path folderPath);
 		void SetPolicyTemperature(float temp);
+		void SetEntropyScale(float scale);
 		void SetLearningRates(float policyLR, float criticLR);
 		ModelSet GetPolicyModels();
 

@@ -90,5 +90,12 @@ int main() {
 	CHECK(Phase2CriticLR(kPhase2CriticDropTimesteps - 1) == kPhase2EarlyCriticLR);
 	CHECK(Phase2CriticLR(kPhase2CriticDropTimesteps) == kPhase2PolicyLR);
 	CHECK(Phase2CriticLR(30'000'000'000ULL) == kPhase2PolicyLR);
+
+	CHECK(ScheduledEntropyScale(0) == kEntropyScaleStart);
+	CHECK(ScheduledEntropyScale(kEntropyDecayStartTimesteps) == kEntropyScaleStart);
+	CHECK(ScheduledEntropyScale(20'000'000'000ULL) > kEntropyScaleEnd);
+	CHECK(ScheduledEntropyScale(20'000'000'000ULL) < kEntropyScaleStart);
+	CHECK(ScheduledEntropyScale(kEntropyDecayEndTimesteps) == kEntropyScaleEnd);
+	CHECK(ScheduledEntropyScale(40'000'000'000ULL) == kEntropyScaleEnd);
 	return 0;
 }

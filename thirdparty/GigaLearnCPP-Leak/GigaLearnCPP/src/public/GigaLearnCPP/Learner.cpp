@@ -141,6 +141,7 @@ GGL::Learner::Learner(EnvCreateFn envCreateFn, LearnerConfig config, StepCallbac
 		envSetConfig.tickSkip = config.tickSkip;
 		envSetConfig.actionDelay = config.actionDelay;
 		envSetConfig.saveRewards = config.addRewardsToMetrics;
+		envSetConfig.saveAllPlayerRewards = config.renderMode;
 		envSet = new RLGC::EnvSet(envSetConfig);
 		obsSize = envSet->state.obs.size[1];
 		numActions = envSet->actionParsers[0]->GetActionAmount();
@@ -1622,6 +1623,12 @@ void GGL::Learner::StartRender() {
 
 				if (stepCallback)
 					stepCallback(this, envSet->state.gameStates, report);
+
+				renderSender->Send(
+					envSet->state.gameStates[0],
+					&envSet->state.renderRewardBreakdown,
+					&envSet->state.rewards
+				);
 			} else {
 				envSet->StepFirstHalf(true);
 				torch::Tensor tActions, tLogProbs;
@@ -1634,7 +1641,15 @@ void GGL::Learner::StartRender() {
 				if (stepCallback)
 					stepCallback(this, envSet->state.gameStates, report);
 
-				renderSender->Send(envSet->state.gameStates[0]);
+				renderSender->Send(
+					envSet->state.gameStates[0],
+					&envSet->state.renderRewardBreakdown,
+					&envSet->state.rewards
+				);
+			}
+
+			while (g_signalStopRequested == 0 && renderSender->WaitIfPaused()) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(20));
 			}
 
 			if (saveQueued->load(std::memory_order_acquire) || (g_signalStopRequested != 0)) {
@@ -1655,6 +1670,16 @@ void GGL::Learner::SetPolicyTemperature(float temp) {
 	config.ppo.policyTemperature = temp;
 	if (ppo)
 		ppo->SetPolicyTemperature(temp);
+}
+
+void GGL::Learner::SetEntropyScale(float scale) {
+	if (scale < 0.0f)
+		return;
+	if (std::abs(scale - config.ppo.entropyScale) < 5e-4f)
+		return;
+	config.ppo.entropyScale = scale;
+	if (ppo)
+		ppo->SetEntropyScale(scale);
 }
 
 void GGL::Learner::SetLearningRates(float policyLR, float criticLR) {

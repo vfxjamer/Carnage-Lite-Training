@@ -45,6 +45,7 @@ namespace GGL {
 		void Start();
 		uint64_t GetModelParameterCount() const;
 		void SetPolicyTemperature(float temp);
+		void SetEntropyScale(float scale);
 		void SetLearningRates(float policyLR, float criticLR);
 
 		void StartTransferLearn(const TransferLearnConfig& transferLearnConfig);

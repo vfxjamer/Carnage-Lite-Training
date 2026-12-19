@@ -2774,6 +2774,16 @@ void GGL::PPOLearner::SetPolicyTemperature(float temp) {
 	config.policyTemperature = temp;
 }
 
+void GGL::PPOLearner::SetEntropyScale(float scale) {
+	if (scale < 0.0f || std::abs(scale - config.entropyScale) < 5e-4f)
+		return;
+	config.entropyScale = scale;
+#ifdef RG_CUDA_SUPPORT
+	// entropyScale is captured as a scalar inside trainGraph / peer train graphs; recapture on step change.
+	InvalidateGraphs();
+#endif
+}
+
 void GGL::PPOLearner::SetLearningRates(float policyLR, float criticLR) {
 	config.policyLR = policyLR;
 	config.criticLR = criticLR;
