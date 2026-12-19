@@ -748,6 +748,7 @@ int main(int argc, char* argv[]) {
 		if (tieredConfig.enabled) {
 			tieredConfig.meshesPath = meshesPath;
 			config.skillTracker.initialRating = 450.f;
+			config.skillTracker.runSelfPlayWithExternal = true;
 			config.skillTracker.externalEvaluator = [tieredConfig](const GGL::ExternalSkillEvalRequest& req) {
 				return Carnage::Eval::RunTieredExternalEval(tieredConfig, req);
 			};
@@ -804,7 +805,7 @@ int main(int argc, char* argv[]) {
 			<< " | wandb: " << (config.sendMetrics && !config.renderMode ? config.metricsProjectName : "off"));
 		RG_LOG("Checkpoint ELO: every 75,000,000 timesteps; "
 			<< (tieredConfig.enabled
-				? ("Tiered RLBot v5 progression (Silver -> SSL, " + std::to_string(tieredConfig.gamesPerBot) + " games/bot).")
+				? ("parallel Tiered RLBot v5 (Silver -> SSL, " + std::to_string(tieredConfig.gamesPerBot) + " games/bot) + built-in GPU 1v1 self-play (5x 300s).")
 				: "fast GPU 1v1 self-play ELO (5x 300s matches)."));
 		RG_LOG("Reward metrics sink: " << (runtime.writeCsvMetrics ? runtime.rewardMetricsPath.string() : "W&B only (CSV disabled)"));
 

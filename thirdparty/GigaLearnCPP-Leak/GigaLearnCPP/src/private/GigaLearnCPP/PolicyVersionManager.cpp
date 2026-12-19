@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <memory>
 #include <mutex>
@@ -141,16 +142,16 @@ namespace {
 		return std::clamp(elo, kCombinedEloMin, kCombinedEloMax);
 	}
 
-	float GetOrInitCombinedElo(GGL::SkillRating& ratings) {
-		auto it = ratings.data.find("ELO");
+	float GetOrInitCombinedElo(GGL::SkillRating& ratings, const std::string& eloKey = "ELO", const std::string& modeKey = "1v1") {
+		auto it = ratings.data.find(eloKey);
 		if (it != ratings.data.end()) {
 			it->second = ClampCombinedElo(it->second);
 			return it->second;
 		}
 		float initial = kCombinedEloMin;
-		if (auto it1v1 = ratings.data.find("1v1"); it1v1 != ratings.data.end())
+		if (auto it1v1 = ratings.data.find(modeKey); it1v1 != ratings.data.end())
 			initial = ClampCombinedElo(it1v1->second * (kCombinedEloMax / k1v1SslMmrScale));
-		ratings.data["ELO"] = initial;
+		ratings.data[eloKey] = initial;
 		return initial;
 	}
 }
@@ -166,7 +167,7 @@ GGL::PolicyVersionManager::PolicyVersionManager(
 	if (!std::filesystem::exists(saveFolder))
 		std::filesystem::create_directories(saveFolder);
 
-	if (skill.config.enabled && !skill.config.externalEvaluator) {
+	if (skill.config.enabled && (!skill.config.externalEvaluator || skill.config.runSelfPlayWithExternal)) {
 		RLGC::EnvSetConfig skillEnvSetConfig = envSetConfig;
 		skillEnvSetConfig.numArenas = skill.config.numArenas;
 		skill.envSet = new RLGC::EnvSet(skillEnvSetConfig);
@@ -342,29 +343,55 @@ void GGL::PolicyVersionManager::SortVersions() {
 void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report, const BatchedWelfordStat* obsStat, double maxObsMeanRange, double minObsSTD, uint64_t totalTimesteps) {
 	RG_NO_GRAD;
 
-	if (skill.config.externalEvaluator) {
+	const bool hasExternal = static_cast<bool>(skill.config.externalEvaluator);
+	const bool canRunSelfPlay = (!hasExternal || skill.config.runSelfPlayWithExternal) && skill.envSet && !versions.empty() && !skill.envSet->arenas.empty();
+
+	std::future<ExternalSkillEvalResult> externalFuture;
+	bool externalLaunched = false;
+	float prevExternalRating = 0.0f;
+
+	if (hasExternal) {
 		const std::filesystem::path evalFolder = saveFolder / "skill_eval_current";
+		bool exportedOk = false;
 		try {
 			std::filesystem::create_directories(evalFolder);
 			auto models = ppo->GetPolicyModels();
 			models.Save(evalFolder, false);
+			exportedOk = true;
 		} catch (const std::exception& e) {
 			RG_LOG("Warning: Failed exporting current policy for external skill eval: " << e.what());
-			return;
 		}
 
-		const float prevRating = skill.curRatings.GetRating("1v1", skill.config.initialRating);
-		ExternalSkillEvalRequest req;
-		req.saveFolder = saveFolder.parent_path();
-		req.currentPolicyFolder = evalFolder;
-		req.totalTimesteps = totalTimesteps;
-		req.currentRating = prevRating;
+		if (exportedOk) {
+			prevExternalRating = skill.curRatings.GetRating("1v1", skill.config.initialRating);
+			ExternalSkillEvalRequest req;
+			req.saveFolder = saveFolder.parent_path();
+			req.currentPolicyFolder = evalFolder;
+			req.totalTimesteps = totalTimesteps;
+			req.currentRating = prevExternalRating;
 
+			auto evalFn = skill.config.externalEvaluator;
+			externalFuture = std::async(std::launch::async, [evalFn, req]() -> ExternalSkillEvalResult {
+				try {
+					return evalFn(req);
+				} catch (const std::exception& e) {
+					RG_LOG("Warning: External skill evaluator failed: " << e.what());
+					return ExternalSkillEvalResult{};
+				}
+			});
+			externalLaunched = true;
+		}
+	}
+
+	auto fnFinalizeExternal = [&]() {
+		if (!externalLaunched)
+			return;
+		externalLaunched = false;
 		ExternalSkillEvalResult res;
 		try {
-			res = skill.config.externalEvaluator(req);
+			res = externalFuture.get();
 		} catch (const std::exception& e) {
-			RG_LOG("Warning: External skill evaluator failed: " << e.what());
+			RG_LOG("Warning: External skill evaluator future failed: " << e.what());
 			return;
 		}
 
@@ -379,7 +406,7 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 			? res.rankName
 			: RankFrom1v1Elo(clampedRating);
 		skill.lastRankName = rankLabel;
-		const float delta = clampedRating - prevRating;
+		const float delta = clampedRating - prevExternalRating;
 		if (!res.summaryLine.empty())
 			RG_LOG(" > [TieredELO] " << res.summaryLine);
 		RG_LOG(" >  > 1v1 = " << clampedRating << " [" << rankLabel << "] (" << (delta >= 0.f ? "+" : "-") << std::abs(delta) << ")");
@@ -387,15 +414,14 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 		report["Rating/1v1_Delta"] = delta;
 		for (const auto& metricPair : res.extraMetrics)
 			report[metricPair.first] = metricPair.second;
+	};
+
+	if (!canRunSelfPlay) {
+		fnFinalizeExternal();
 		return;
 	}
 
-	if (!skill.envSet || versions.empty())
-		return;
-
 	const size_t numArenas = skill.envSet->arenas.size();
-	if (numArenas == 0)
-		return;
 
 	const int oldVersionIndex = (versions.size() > 1)
 		? Math::RandInt(0, (int)versions.size() - 1)
@@ -796,9 +822,11 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 
 	const double evalSeconds = evalTimer.Elapsed();
 	const std::string modeName = SkillRating::GetModeName(skill.envSet->state.gameStates[0]);
-	const float prevCombinedElo = GetOrInitCombinedElo(skill.curRatings);
-	GetOrInitCombinedElo(oldVersion.ratings);
-	const float prevRating = skill.curRatings.GetRating(modeName, skill.config.initialRating);
+	const std::string selfPlayModeKey = hasExternal ? ("SelfPlay_" + modeName) : modeName;
+	const std::string selfPlayEloKey = hasExternal ? "SelfPlay_ELO" : "ELO";
+	const float prevCombinedElo = GetOrInitCombinedElo(skill.curRatings, selfPlayEloKey, selfPlayModeKey);
+	GetOrInitCombinedElo(oldVersion.ratings, selfPlayEloKey, selfPlayModeKey);
+	const float prevRating = skill.curRatings.GetRating(selfPlayModeKey, skill.config.initialRating);
 
 	int wins = 0, draws = 0, losses = 0;
 	int totalNewGoals = 0, totalOldGoals = 0;
@@ -818,8 +846,8 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 		}
 
 		{
-			float& newR = skill.curRatings.GetRating(modeName, skill.config.initialRating);
-			float& oldR = oldVersion.ratings.GetRating(modeName, skill.config.initialRating);
+			float& newR = skill.curRatings.GetRating(selfPlayModeKey, skill.config.initialRating);
+			float& oldR = oldVersion.ratings.GetRating(selfPlayModeKey, skill.config.initialRating);
 			float expDelta = (oldR - newR) / 400.0f;
 			float expected = 1.0f / (powf(10.0f, expDelta) + 1.0f);
 			newR += skill.config.ratingInc * (matchScore - expected);
@@ -827,8 +855,8 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 		}
 
 		{
-			float& newElo = skill.curRatings.data["ELO"];
-			float& oldElo = oldVersion.ratings.data["ELO"];
+			float& newElo = skill.curRatings.data[selfPlayEloKey];
+			float& oldElo = oldVersion.ratings.data[selfPlayEloKey];
 			float expDelta = std::clamp((oldElo - newElo) / 400.0f, -10.0f, 10.0f);
 			float expected = 1.0f / (powf(10.0f, expDelta) + 1.0f);
 			newElo = ClampCombinedElo(newElo + kCombinedEloK * (matchScore - expected));
@@ -836,20 +864,20 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 		}
 	}
 
-	const float newRating = skill.curRatings.GetRating(modeName, skill.config.initialRating);
+	const float newRating = skill.curRatings.GetRating(selfPlayModeKey, skill.config.initialRating);
 	const float delta = newRating - prevRating;
-	const float newCombinedElo = ClampCombinedElo(skill.curRatings.data["ELO"]);
+	const float newCombinedElo = ClampCombinedElo(skill.curRatings.data[selfPlayEloKey]);
 	const float combinedDelta = newCombinedElo - prevCombinedElo;
 	const float winRate = (float)(wins + 0.5f * draws) / (float)numArenas;
 	const float goalDiff = (float)(totalNewGoals - totalOldGoals) / (float)numArenas;
-	if (modeName == "1v1")
+	if (!hasExternal && modeName == "1v1")
 		skill.lastRankName = RankFrom1v1Elo(newRating);
 
 	std::stringstream ratingLine;
-	ratingLine << "ELO = " << std::fixed << std::setprecision(1) << newCombinedElo << "/3000";
+	ratingLine << selfPlayEloKey << " = " << std::fixed << std::setprecision(1) << newCombinedElo << "/3000";
 	if (combinedDelta != 0.0f)
 		ratingLine << " (" << (combinedDelta >= 0.0f ? "+" : "") << std::setprecision(2) << combinedDelta << ")";
-	ratingLine << " | " << modeName << " = " << std::setprecision(1) << newRating;
+	ratingLine << " | " << selfPlayModeKey << " = " << std::setprecision(1) << newRating;
 	if (modeName == "1v1")
 		ratingLine << " [" << RankFrom1v1Elo(newRating) << "]";
 	if (delta != 0.0f)
@@ -860,17 +888,19 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 		<< " in " << std::setprecision(2) << evalSeconds << "s";
 	RG_LOG(" >  > " << ratingLine.str());
 
-	report["Rating/ELO"] = newCombinedElo;
-	report["Rating/ELO_Delta"] = combinedDelta;
-	report["Rating/" + modeName] = newRating;
-	report["Rating/" + modeName + "_Delta"] = delta;
-	report["Rating/" + modeName + "_WinRate"] = winRate;
-	report["Rating/" + modeName + "_GoalDiff"] = goalDiff;
-	report["Rating/" + modeName + "_GoalsFor"] = (float)totalNewGoals;
-	report["Rating/" + modeName + "_GoalsAgainst"] = (float)totalOldGoals;
-	report["Rating/" + modeName + "_EvalSeconds"] = (float)evalSeconds;
+	report["Rating/" + selfPlayEloKey] = newCombinedElo;
+	report["Rating/" + selfPlayEloKey + "_Delta"] = combinedDelta;
+	report["Rating/" + selfPlayModeKey] = newRating;
+	report["Rating/" + selfPlayModeKey + "_Delta"] = delta;
+	report["Rating/" + selfPlayModeKey + "_WinRate"] = winRate;
+	report["Rating/" + selfPlayModeKey + "_GoalDiff"] = goalDiff;
+	report["Rating/" + selfPlayModeKey + "_GoalsFor"] = (float)totalNewGoals;
+	report["Rating/" + selfPlayModeKey + "_GoalsAgainst"] = (float)totalOldGoals;
+	report["Rating/" + selfPlayModeKey + "_EvalSeconds"] = (float)evalSeconds;
 
 	skill.evalParity ^= 1;
+
+	fnFinalizeExternal();
 }
 
 void GGL::PolicyVersionManager::AppendEloHistoryCsv(uint64_t totalTimesteps, const SkillRating& prevRatings) const {
@@ -893,7 +923,7 @@ void GGL::PolicyVersionManager::AppendEloHistoryCsv(uint64_t totalTimesteps, con
 			output << "total_timesteps,mode,rating,delta,rank\n";
 		output << std::fixed << std::setprecision(6);
 		for (const auto& [modeName, rating] : skill.curRatings.data) {
-			float prevRating = (modeName == "ELO") ? kCombinedEloMin : skill.config.initialRating;
+			float prevRating = (modeName == "ELO" || modeName == "SelfPlay_ELO") ? kCombinedEloMin : skill.config.initialRating;
 			if (const auto it = prevRatings.data.find(modeName); it != prevRatings.data.end())
 				prevRating = it->second;
 			const float delta = rating - prevRating;

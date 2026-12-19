@@ -54,6 +54,9 @@ namespace GGL {
 		// Optional timestep interval for running skill evaluation independently of checkpoint/version saves.
 		uint64_t evalTimestepInterval = 0;
 
+		// If true and externalEvaluator is set, run built-in GigaLearnCPP self-play ELO in parallel with externalEvaluator.
+		bool runSelfPlayWithExternal = false;
+
 		// Rating increment scale per-goal
 		float ratingInc = 5; 
 

@@ -545,6 +545,15 @@ namespace {
 		cfg.skillTracker.updateInterval = 1;
 		cfg.skillTracker.initialRating = 450.f;
 		cfg.skillTracker.ratingInc = 16.f;
+		cfg.skillTracker.runSelfPlayWithExternal = true;
+		cfg.skillTracker.externalEvaluator = [](const GGL::ExternalSkillEvalRequest&) {
+			GGL::ExternalSkillEvalResult res;
+			res.handled = true;
+			res.newRating = 311.0f;
+			res.rankName = "Silver 2";
+			res.summaryLine = "mock parallel tiered eval";
+			return res;
+		};
 		cfg.ppo.tsPerItr = 64;
 		cfg.ppo.batchSize = 64;
 		cfg.ppo.miniBatchSize = 64;
@@ -573,20 +582,24 @@ namespace {
 		TEST_CHECK(fin.good());
 		int lineCount = 0;
 		bool sawCombinedElo = false;
-		bool saw1v1Elo = false;
+		bool sawSelfPlay1v1 = false;
+		bool sawTiered1v1 = false;
 		std::string line;
 		while (std::getline(fin, line)) {
 			if (!line.empty()) {
 				lineCount++;
-				if (line.find(",ELO,") != std::string::npos)
+				if (line.find(",SelfPlay_ELO,") != std::string::npos)
 					sawCombinedElo = true;
+				if (line.find(",SelfPlay_1v1,") != std::string::npos)
+					sawSelfPlay1v1 = true;
 				if (line.find(",1v1,") != std::string::npos)
-					saw1v1Elo = true;
+					sawTiered1v1 = true;
 			}
 		}
-		TEST_CHECK(lineCount >= 3);
+		TEST_CHECK(lineCount >= 4);
 		TEST_CHECK(sawCombinedElo);
-		TEST_CHECK(saw1v1Elo);
+		TEST_CHECK(sawSelfPlay1v1);
+		TEST_CHECK(sawTiered1v1);
 		return 0;
 	}
 }
