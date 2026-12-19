@@ -236,6 +236,9 @@ namespace CPUKernels {
 		const float* B = layer.bias.data();
 
 #if defined(__AVX2__)
+		// Stream W[k, j] sequentially across memory (k-outer, j-inner) so hardware prefetchers
+		// run at full DRAM bandwidth instead of jumping Mp*4 bytes per step.
+		// Output rows y[0..3][0..M-1] stay hot in L1/L2 cache.
 		int i = 0;
 		for (; i + 4 <= N; i += 4) {
 			const float* x0 = x + (size_t)(i + 0) * K;
@@ -247,50 +250,63 @@ namespace CPUKernels {
 			float* y2 = out + (size_t)(i + 2) * outStride;
 			float* y3 = out + (size_t)(i + 3) * outStride;
 
-			int j = 0;
-			for (; j + 16 <= Mp; j += 16) {
-				__m256 b0 = _mm256_loadu_ps(B + j);
-				__m256 b1 = _mm256_loadu_ps(B + j + 8);
-				__m256 c00 = b0, c01 = b1;
-				__m256 c10 = b0, c11 = b1;
-				__m256 c20 = b0, c21 = b1;
-				__m256 c30 = b0, c31 = b1;
+			std::memcpy(y0, B, (size_t)M * sizeof(float));
+			std::memcpy(y1, B, (size_t)M * sizeof(float));
+			std::memcpy(y2, B, (size_t)M * sizeof(float));
+			std::memcpy(y3, B, (size_t)M * sizeof(float));
 
-				const float* wRow = W + j;
-				for (int k = 0; k < K; k++, wRow += Mp) {
-					__m256 w0 = _mm256_loadu_ps(wRow);
-					__m256 w1 = _mm256_loadu_ps(wRow + 8);
-					__m256 vx0 = _mm256_set1_ps(x0[k]);
-					__m256 vx1 = _mm256_set1_ps(x1[k]);
-					__m256 vx2 = _mm256_set1_ps(x2[k]);
-					__m256 vx3 = _mm256_set1_ps(x3[k]);
+			for (int k = 0; k < K; k++) {
+				const float* wRow = W + (size_t)k * Mp;
+				const __m256 vx0 = _mm256_set1_ps(x0[k]);
+				const __m256 vx1 = _mm256_set1_ps(x1[k]);
+				const __m256 vx2 = _mm256_set1_ps(x2[k]);
+				const __m256 vx3 = _mm256_set1_ps(x3[k]);
 
-					c00 = _mm256_fmadd_ps(vx0, w0, c00);
-					c01 = _mm256_fmadd_ps(vx0, w1, c01);
-					c10 = _mm256_fmadd_ps(vx1, w0, c10);
-					c11 = _mm256_fmadd_ps(vx1, w1, c11);
-					c20 = _mm256_fmadd_ps(vx2, w0, c20);
-					c21 = _mm256_fmadd_ps(vx2, w1, c21);
-					c30 = _mm256_fmadd_ps(vx3, w0, c30);
-					c31 = _mm256_fmadd_ps(vx3, w1, c31);
+				int j = 0;
+				for (; j + 8 <= M; j += 8) {
+					const __m256 w = _mm256_loadu_ps(wRow + j);
+					_mm256_storeu_ps(y0 + j, _mm256_fmadd_ps(vx0, w, _mm256_loadu_ps(y0 + j)));
+					_mm256_storeu_ps(y1 + j, _mm256_fmadd_ps(vx1, w, _mm256_loadu_ps(y1 + j)));
+					_mm256_storeu_ps(y2 + j, _mm256_fmadd_ps(vx2, w, _mm256_loadu_ps(y2 + j)));
+					_mm256_storeu_ps(y3 + j, _mm256_fmadd_ps(vx3, w, _mm256_loadu_ps(y3 + j)));
 				}
+				for (; j < M; j++) {
+					const float w = wRow[j];
+					y0[j] += x0[k] * w;
+					y1[j] += x1[k] * w;
+					y2[j] += x2[k] * w;
+					y3[j] += x3[k] * w;
+				}
+			}
+		}
 
-				const int rem = M - j;
-				if (rem >= 16) {
-					_mm256_storeu_ps(y0 + j, c00); _mm256_storeu_ps(y0 + j + 8, c01);
-					_mm256_storeu_ps(y1 + j, c10); _mm256_storeu_ps(y1 + j + 8, c11);
-					_mm256_storeu_ps(y2 + j, c20); _mm256_storeu_ps(y2 + j + 8, c21);
-					_mm256_storeu_ps(y3 + j, c30); _mm256_storeu_ps(y3 + j + 8, c31);
-				} else {
-					alignas(32) float tmp[4][16];
-					_mm256_store_ps(tmp[0], c00); _mm256_store_ps(tmp[0] + 8, c01);
-					_mm256_store_ps(tmp[1], c10); _mm256_store_ps(tmp[1] + 8, c11);
-					_mm256_store_ps(tmp[2], c20); _mm256_store_ps(tmp[2] + 8, c21);
-					_mm256_store_ps(tmp[3], c30); _mm256_store_ps(tmp[3] + 8, c31);
-					std::memcpy(y0 + j, tmp[0], (size_t)rem * sizeof(float));
-					std::memcpy(y1 + j, tmp[1], (size_t)rem * sizeof(float));
-					std::memcpy(y2 + j, tmp[2], (size_t)rem * sizeof(float));
-					std::memcpy(y3 + j, tmp[3], (size_t)rem * sizeof(float));
+		for (; i + 2 <= N; i += 2) {
+			const float* x0 = x + (size_t)(i + 0) * K;
+			const float* x1 = x + (size_t)(i + 1) * K;
+			float* y0 = out + (size_t)(i + 0) * outStride;
+			float* y1 = out + (size_t)(i + 1) * outStride;
+
+			std::memcpy(y0, B, (size_t)M * sizeof(float));
+			std::memcpy(y1, B, (size_t)M * sizeof(float));
+
+			for (int k = 0; k < K; k++) {
+				const float* wRow = W + (size_t)k * Mp;
+				const float sx0 = x0[k];
+				const float sx1 = x1[k];
+				if (sx0 == 0.0f && sx1 == 0.0f) continue; // ReLU sparsity skips entire weight row!
+				const __m256 vx0 = _mm256_set1_ps(sx0);
+				const __m256 vx1 = _mm256_set1_ps(sx1);
+
+				int j = 0;
+				for (; j + 8 <= M; j += 8) {
+					const __m256 w = _mm256_loadu_ps(wRow + j);
+					_mm256_storeu_ps(y0 + j, _mm256_fmadd_ps(vx0, w, _mm256_loadu_ps(y0 + j)));
+					_mm256_storeu_ps(y1 + j, _mm256_fmadd_ps(vx1, w, _mm256_loadu_ps(y1 + j)));
+				}
+				for (; j < M; j++) {
+					const float w = wRow[j];
+					y0[j] += sx0 * w;
+					y1[j] += sx1 * w;
 				}
 			}
 		}
@@ -298,25 +314,21 @@ namespace CPUKernels {
 		for (; i < N; i++) {
 			const float* xi = x + (size_t)i * K;
 			float* yi = out + (size_t)i * outStride;
-			for (int j = 0; j + 16 <= Mp; j += 16) {
-				__m256 c0 = _mm256_loadu_ps(B + j);
-				__m256 c1 = _mm256_loadu_ps(B + j + 8);
-				const float* wRow = W + j;
-				for (int k = 0; k < K; k++, wRow += Mp) {
-					__m256 vx = _mm256_set1_ps(xi[k]);
-					c0 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wRow), c0);
-					c1 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wRow + 8), c1);
+			std::memcpy(yi, B, (size_t)M * sizeof(float));
+
+			for (int k = 0; k < K; k++) {
+				const float sx = xi[k];
+				if (sx == 0.0f) continue;
+				const float* wRow = W + (size_t)k * Mp;
+				const __m256 vx = _mm256_set1_ps(sx);
+
+				int j = 0;
+				for (; j + 8 <= M; j += 8) {
+					const __m256 w = _mm256_loadu_ps(wRow + j);
+					_mm256_storeu_ps(yi + j, _mm256_fmadd_ps(vx, w, _mm256_loadu_ps(yi + j)));
 				}
-				const int rem = M - j;
-				if (rem >= 16) {
-					_mm256_storeu_ps(yi + j, c0);
-					_mm256_storeu_ps(yi + j + 8, c1);
-				} else {
-					alignas(32) float tmp[16];
-					_mm256_store_ps(tmp, c0);
-					_mm256_store_ps(tmp + 8, c1);
-					std::memcpy(yi + j, tmp, (size_t)rem * sizeof(float));
-				}
+				for (; j < M; j++)
+					yi[j] += sx * wRow[j];
 			}
 		}
 #else

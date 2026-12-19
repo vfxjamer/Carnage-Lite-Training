@@ -9,9 +9,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstring>
 #include <random>
+#include <thread>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -1616,24 +1618,46 @@ void GGL::Learner::StartRender() {
 			torch::Tensor tActionMasks = DIMLIST2_TO_TENSOR<uint8_t>(envSet->state.actionMasks);
 
 			if (envSet->rgpuBackend == nullptr && !envSet->arenas.empty()) {
-				torch::Tensor tActions, tLogProbs;
-				ppo->InferActions(tStates.to(ppo->device, true), tActionMasks.to(ppo->device, true), &tActions, &tLogProbs);
-				auto curActions = TENSOR_TO_VEC<int>(tActions.cpu());
+				// Overlap CPU/GPU policy inference with the 7 held-action ticks (58.3ms window at 120Hz)
+				// so render mode runs at a smooth 1.0x real-time instead of stalling every 8th tick.
+				torch::Tensor obsSnap = tStates.clone().to(ppo->device, true);
+				torch::Tensor maskSnap = tActionMasks.clone().to(ppo->device, true);
+				std::vector<int> curActions;
+				std::exception_ptr inferErr;
+				std::thread inferThread([&]() {
+					try {
+						RG_NO_GRAD;
+						torch::Tensor tActions, tLogProbs;
+						ppo->InferActions(obsSnap, maskSnap, &tActions, &tLogProbs);
+						curActions = TENSOR_TO_VEC<int>(tActions.cpu());
+					} catch (...) {
+						inferErr = std::current_exception();
+					}
+				});
 
 				auto sendTick = [&](const RLGC::GameState& tickState) {
 					renderSender->Send(tickState);
 				};
 				envSet->StepFirstHalfForRender(0, renderState, sendTick);
+				inferThread.join();
+				if (inferErr)
+					std::rethrow_exception(inferErr);
 				envSet->StepSecondHalfForRender(0, curActions, renderState, sendTick);
 
 				if (stepCallback)
 					stepCallback(this, envSet->state.gameStates, report);
 
+				// Ticks 1..7 were already paced at 1/120s each during StepFirstHalfForRender,
+				// so tick 8 must pace for a single physics tick (1/120s), not tickSkip/120s (66.7ms).
+				auto& finalGs = envSet->state.gameStates[0];
+				const float savedDt = finalGs.deltaTime;
+				finalGs.deltaTime = 1.0f / 120.0f;
 				renderSender->Send(
-					envSet->state.gameStates[0],
+					finalGs,
 					&envSet->state.renderRewardBreakdown,
 					&envSet->state.rewards
 				);
+				finalGs.deltaTime = savedDt;
 			} else {
 				envSet->StepFirstHalf(true);
 				torch::Tensor tActions, tLogProbs;

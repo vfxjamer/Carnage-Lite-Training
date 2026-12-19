@@ -205,6 +205,9 @@ void RLGC::EnvSet::EvaluatePostStepArena(
 		allRewards.resize(numArenaPlayers);
 		output.resize(numArenaPlayers);
 		const int numRewards = (int)rewards[arenaIdx].size();
+		if (config.saveAllPlayerRewards && arenaIdx == 0) {
+			state.renderRewardBreakdown.resize(numRewards);
+		}
 		int sampledPlayerIndex = 0;
 		if (config.saveRewards && numArenaPlayers > 0) {
 			if (config.shuffleRewardSampling) {
@@ -233,6 +236,14 @@ void RLGC::EnvSet::EvaluatePostStepArena(
 			} else {
 				for (int i = 0; i < numArenaPlayers; i++)
 					allRewards[i] += output[i] * weightedReward.weight;
+			}
+
+			if (config.saveAllPlayerRewards && arenaIdx == 0) {
+				auto& item = state.renderRewardBreakdown[rewardIdx];
+				item.name = weightedReward.reward->GetName();
+				item.playerValues.resize(numArenaPlayers);
+				for (int i = 0; i < numArenaPlayers; i++)
+					item.playerValues[i] = output[i] * weightedReward.weight;
 			}
 
 			if (config.saveRewards && numArenaPlayers > 0) {
@@ -1546,7 +1557,7 @@ void RLGC::EnvSet::StepSecondHalfForRender(
 	const int remainingTicks = RS_MAX(0, config.tickSkip - config.actionDelay);
 	for (int tick = 0; tick < remainingTicks; tick++) {
 		arena->Step(1);
-		if (onTick) {
+		if (onTick && (tick + 1 < remainingTicks)) {
 			renderState.UpdateFromArena(arena, actions, NULL);
 			onTick(renderState);
 		}

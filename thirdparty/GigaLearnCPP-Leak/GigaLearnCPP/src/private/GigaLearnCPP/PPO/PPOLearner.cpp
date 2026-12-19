@@ -16,6 +16,7 @@
 #include <cstring>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <thread>
 #ifdef RG_CUDA_SUPPORT
 #include <cuda_runtime_api.h>
@@ -679,6 +680,64 @@ void GGL::PPOLearner::InferActionsFromModels(
 	torch::Tensor obs, torch::Tensor actionMasks,
 	bool deterministic, float temperature, bool halfPrec,
 	torch::Tensor* outActions, torch::Tensor* outLogProbs) {
+
+	// Fast zero-ATen-dispatch AVX2 PackedMLP path on CPU (used by render mode & CPU evals).
+	if (obs.is_cpu() && actionMasks.is_cpu() && obs.dim() == 2 && actionMasks.dim() == 2
+		&& obs.scalar_type() == torch::kFloat32 && actionMasks.scalar_type() == torch::kUInt8) {
+		Model* sMod = models["shared_head"];
+		Model* pMod = models["policy"];
+		if (pMod) {
+			const CPUKernels::PackedMLP* sMlp = sMod ? &sMod->GetOrBuildPackedMLP() : nullptr;
+			const CPUKernels::PackedMLP& pMlp = pMod->GetOrBuildPackedMLP();
+			if ((!sMlp || sMlp->valid) && pMlp.valid) {
+				torch::Tensor obsC = obs.contiguous();
+				torch::Tensor maskC = actionMasks.contiguous();
+				const int N = (int)obsC.size(0);
+				const int obsDim = (int)obsC.size(1);
+				const int64_t A = maskC.size(1);
+				const float invTemp = 1.0f / std::max(1e-4f, temperature);
+
+				static thread_local std::vector<float> tlA, tlB, tlShared, tlRow;
+				static thread_local std::mt19937_64 tlRng(std::random_device{}());
+				tlRow.resize((size_t)A);
+
+				const float* headIn = obsC.const_data_ptr<float>();
+				int headDim = obsDim;
+				if (sMlp) {
+					int sOutD = 0;
+					const float* sOut = CPUKernels::EvalPackedMLP(*sMlp, headIn, N, headDim, tlA, tlB, sOutD);
+					tlShared.assign(sOut, sOut + (size_t)N * sOutD);
+					headIn = tlShared.data();
+					headDim = sOutD;
+				}
+
+				int pOutD = 0;
+				const float* logitsPtr = CPUKernels::EvalPackedMLP(pMlp, headIn, N, headDim, tlA, tlB, pOutD);
+				if (pOutD == (int)A) {
+					torch::Tensor actOut = torch::empty({ N }, torch::kInt64);
+					torch::Tensor lpOut = outLogProbs ? torch::empty({ N }, torch::kFloat32) : torch::Tensor();
+					int64_t* aPtr = actOut.data_ptr<int64_t>();
+					float* lPtr = outLogProbs ? lpOut.data_ptr<float>() : nullptr;
+					const uint8_t* mPtr = maskC.const_data_ptr<uint8_t>();
+
+					for (int i = 0; i < N; i++) {
+						int64_t chosen = 0;
+						float lp = 0.0f;
+						CPUKernels::MaskedSoftmaxSampleRow(
+							logitsPtr + (size_t)i * A, mPtr + (size_t)i * A, A,
+							invTemp, deterministic, tlRow.data(), chosen, lp,
+							deterministic ? 0ULL : tlRng()
+						);
+						aPtr[i] = chosen;
+						if (lPtr) lPtr[i] = lp;
+					}
+					if (outActions) *outActions = actOut;
+					if (outLogProbs) *outLogProbs = lpOut;
+					return;
+				}
+			}
+		}
+	}
 
 	auto probs = InferPolicyProbsFromModels(models, obs, actionMasks, temperature, halfPrec);
 	auto validMasks = actionMasks.to(torch::kBool);
