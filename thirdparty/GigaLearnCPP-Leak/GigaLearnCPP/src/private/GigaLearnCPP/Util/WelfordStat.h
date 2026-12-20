@@ -18,10 +18,7 @@ namespace GGL {
 
 		void Increment(const float* samples, int64_t numSamples) {
 			for (int64_t i = 0; i < numSamples; i++) {
-				const double val = (double)samples[i];
-				if (!std::isfinite(val))
-					continue;
-				double delta = val - runningMean;
+				double delta = (double)samples[i] - runningMean;
 				double deltaN = delta / (double)(count + 1);
 
 				runningMean += deltaN;
@@ -31,29 +28,6 @@ namespace GGL {
 					runningVariance *= (double)(maxCount - 1) / (double)(count - 1);
 					count = maxCount;
 				}
-			}
-		}
-
-		// Exact Chan parallel Welford merge of an entire batch summary (count, mean, M2 = sum((x - mean)^2)).
-		void IncrementBatchStats(int64_t batchCount, double batchMean, double batchM2) {
-			if (batchCount <= 0 || !std::isfinite(batchMean) || !std::isfinite(batchM2) || batchM2 < 0.0)
-				return;
-			if (count == 0) {
-				runningMean = batchMean;
-				runningVariance = batchM2;
-				count = batchCount;
-			} else {
-				const double cA = (double)count;
-				const double cB = (double)batchCount;
-				const double cTot = cA + cB;
-				const double delta = batchMean - runningMean;
-				runningMean += delta * (cB / cTot);
-				runningVariance += batchM2 + delta * delta * (cA * cB / cTot);
-				count += batchCount;
-			}
-			if (maxCount > 1 && count > maxCount) {
-				runningVariance *= (double)(maxCount - 1) / (double)(count - 1);
-				count = maxCount;
 			}
 		}
 
@@ -68,14 +42,14 @@ namespace GGL {
 			return runningMean;
 		}
 
-		double GetSTD(double minStd = 1e-6) const {
+		double GetSTD() const {
 			if (count < 2)
 				return 1;
 
 			double curVar = runningVariance / (count - 1);
-			if (curVar <= 0.0 || !std::isfinite(curVar))
-				curVar = 1.0;
-			return std::max(minStd, sqrt(curVar));
+			if (curVar == 0)
+				curVar = 1;
+			return std::max(1e-6, sqrt(curVar));
 		}
 
 		nlohmann::json ToJSON() const {
@@ -87,16 +61,9 @@ namespace GGL {
 		}
 
 		void ReadFromJSON(const nlohmann::json& json) {
-			double m = json.value("mean", 0.0);
-			double v = json.value("var", 0.0);
-			int64_t c = json.value("count", int64_t{ 0 });
-			if (!std::isfinite(m) || !std::isfinite(v) || v < 0.0 || c < 0) {
-				Reset();
-				return;
-			}
-			runningMean = m;
-			runningVariance = v;
-			count = c;
+			runningMean = json["mean"];
+			runningVariance = json["var"];
+			count = json["count"];
 		}
 	};
 

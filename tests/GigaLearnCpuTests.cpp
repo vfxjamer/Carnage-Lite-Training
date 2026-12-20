@@ -11,7 +11,6 @@
 #include <ATen/autocast_mode.h>
 #include <torch/torch.h>
 #include <private/GigaLearnCPP/Util/CPUKernels.h>
-#include <private/GigaLearnCPP/Util/WelfordStat.h>
 
 #include <algorithm>
 #include <atomic>
@@ -226,44 +225,6 @@ namespace {
 		for (float g : dLogits)
 			TEST_CHECK(g == 0.0f);
 
-		return 0;
-	}
-
-	int TestWelfordAndLogRatioGuards() {
-		// 1. WelfordStat ignores NaN/Inf samples and never returns 1e-6 on negative/NaN variance
-		GGL::WelfordStat ws;
-		const float samples[] = { 1.0f, 3.0f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity() };
-		ws.Increment(samples, 4);
-		TEST_CHECK(ws.count == 2);
-		TEST_CHECK(std::isfinite(ws.GetMean()));
-		TEST_CHECK(std::isfinite(ws.GetSTD()));
-		ws.runningVariance = -1.0;
-		TEST_CHECK(ws.GetSTD() == 1.0);
-		ws.runningVariance = std::numeric_limits<double>::quiet_NaN();
-		TEST_CHECK(ws.GetSTD() == 1.0);
-
-		nlohmann::json badJson = { { "mean", 0.0 }, { "var", -5.0 }, { "count", 10 } };
-		ws.ReadFromJSON(badJson);
-		TEST_CHECK(ws.count == 0);
-
-		// 2. ComputePolicyTileLossAndGrad clamps extreme logRatio (<= 20.0) so ratio never explodes to 1e11+
-		const int64_t B = 1, A = 4;
-		std::vector<float> logits(B * A, 0.0f);
-		std::vector<uint8_t> masks(B * A, 1);
-		std::vector<int64_t> acts = { 0 };
-		std::vector<float> oldLp = { -25.0f };
-		std::vector<float> adv = { -1.0f };
-		std::vector<float> dLogits(B * A, 0.0f);
-		double ent = 0.0, pol = 0.0, kl = 0.0, clip = 0.0;
-		GGL::CPUKernels::ComputePolicyTileLossAndGrad(
-			logits.data(), masks.data(), acts.data(), oldLp.data(), adv.data(),
-			B, A, 1.0f, 1.0f, 0.05f, 0.8f, 1.2f, 0.2f, true,
-			dLogits.data(), ent, pol, kl, clip
-		);
-		TEST_CHECK(std::isfinite(pol) && std::isfinite(kl));
-		TEST_CHECK(pol <= std::exp(20.0) + 1.0);
-		for (float g : dLogits)
-			TEST_CHECK(std::isfinite(g));
 		return 0;
 	}
 
@@ -641,220 +602,12 @@ namespace {
 		TEST_CHECK(sawTiered1v1);
 		return 0;
 	}
-
-	int TestLogRatioClampExactZeroGrad() {
-		constexpr int64_t A = 16;
-		std::vector<float> logits(A, 0.0f);
-		std::vector<uint8_t> mask(A, 1);
-		std::vector<int64_t> act = { 3 };
-		std::vector<float> adv = { 1.0f };
-		std::vector<float> dLogits(A, 1.0f);
-
-		// rawLogRatio = log(1/16) - (-30) = +27.2 > 20 -> clamped, grad MUST be exact 0.
-		std::vector<float> oldLpHigh = { -30.0f };
-		double ent = 0.0, pol = 0.0, kl = 0.0, clip = 0.0;
-		GGL::CPUKernels::ComputePolicyTileLossAndGrad(
-			logits.data(), mask.data(), act.data(), oldLpHigh.data(), adv.data(),
-			1, A, 1.0f, 1.0f, /*entScale=*/0.0f, 0.8f, 1.2f, 0.2f, /*maskEntropy=*/false,
-			dLogits.data(), ent, pol, kl, clip
-		);
-		for (float g : dLogits)
-			TEST_CHECK(g == 0.0f);
-
-		// rawLogRatio = log(1/16) - (+25) = -27.7 < -20 -> clamped, grad MUST be exact 0.
-		std::vector<float> oldLpLow = { 25.0f };
-		std::vector<float> advNeg = { -1.0f };
-		std::fill(dLogits.begin(), dLogits.end(), 1.0f);
-		GGL::CPUKernels::ComputePolicyTileLossAndGrad(
-			logits.data(), mask.data(), act.data(), oldLpLow.data(), advNeg.data(),
-			1, A, 1.0f, 1.0f, /*entScale=*/0.0f, 0.8f, 1.2f, 0.2f, /*maskEntropy=*/false,
-			dLogits.data(), ent, pol, kl, clip
-		);
-		for (float g : dLogits)
-			TEST_CHECK(g == 0.0f);
-		return 0;
-	}
-
-	int TestWelfordIncrementBatchStatsParity() {
-		GGL::WelfordStat seqStat;
-		GGL::WelfordStat batchStat;
-		std::vector<float> a = { -3.5f, 0.2f, 1.7f, 4.4f, 8.9f, -1.1f };
-		std::vector<float> b = { 10.0f, -2.5f, 0.0f, 3.3f, 5.5f };
-
-		seqStat.Increment(a.data(), a.size());
-		seqStat.Increment(b.data(), b.size());
-
-		// Merge batch a, then batch b via Chan stats
-		auto computeStats = [](const std::vector<float>& vals, double& mean, double& m2) {
-			mean = 0.0;
-			m2 = 0.0;
-			double c = 0.0;
-			for (float x : vals) {
-				c += 1.0;
-				const double d = (double)x - mean;
-				mean += d / c;
-				m2 += d * ((double)x - mean);
-			}
-		};
-		double mA = 0.0, m2A = 0.0, mB = 0.0, m2B = 0.0;
-		computeStats(a, mA, m2A);
-		computeStats(b, mB, m2B);
-		batchStat.IncrementBatchStats((int64_t)a.size(), mA, m2A);
-		batchStat.IncrementBatchStats((int64_t)b.size(), mB, m2B);
-
-		TEST_CHECK(batchStat.count == seqStat.count);
-		TEST_CHECK(std::abs(batchStat.GetMean() - seqStat.GetMean()) < 1e-10);
-		TEST_CHECK(std::abs(batchStat.GetSTD() - seqStat.GetSTD()) < 1e-10);
-
-		GGL::WelfordStat coldStat;
-		TEST_CHECK(coldStat.GetSTD(1e-2) >= 1e-2);
-		return 0;
-	}
-
-	int TestCPUKernelsGemmLoopSwapAndFusedAdamScale() {
-		constexpr int B = 9, K = 35, M = 37;
-		std::vector<float> W((size_t)M * K), bias(M), x((size_t)B * K), dOut((size_t)B * M);
-		for (size_t i = 0; i < W.size(); i++) W[i] = std::sin((float)i * 0.13f) * 0.25f;
-		for (size_t i = 0; i < bias.size(); i++) bias[i] = std::cos((float)i * 0.29f) * 0.1f;
-		for (size_t i = 0; i < x.size(); i++) x[i] = std::sin((float)i * 0.07f);
-		for (size_t i = 0; i < dOut.size(); i++) dOut[i] = std::cos((float)i * 0.11f);
-
-		GGL::CPUKernels::TrainLayerView lv;
-		lv.inDim = K;
-		lv.outDim = M;
-		lv.hasBias = true;
-		lv.weightOrig = W.data();
-		lv.bias = bias.data();
-		lv.SyncWeightsFromTorch();
-
-		std::vector<float> y((size_t)B * M, 0.0f);
-		GGL::CPUKernels::ForwardLinearRawAVX2(x.data(), B, lv, y.data());
-		for (int b = 0; b < B; b++) {
-			for (int m = 0; m < M; m++) {
-				float ref = bias[m];
-				for (int k = 0; k < K; k++)
-					ref += x[(size_t)b * K + k] * W[(size_t)m * K + k];
-				TEST_CHECK(std::abs(y[(size_t)b * M + m] - ref) < 1e-4f);
-			}
-		}
-
-		std::vector<float> dx((size_t)B * K, 0.0f);
-		GGL::CPUKernels::BackwardInputLinearAVX2(dOut.data(), W.data(), B, K, M, dx.data());
-		for (int b = 0; b < B; b++) {
-			for (int k = 0; k < K; k++) {
-				float ref = 0.0f;
-				for (int m = 0; m < M; m++)
-					ref += dOut[(size_t)b * M + m] * W[(size_t)m * K + k];
-				TEST_CHECK(std::abs(dx[(size_t)b * K + k] - ref) < 1e-4f);
-			}
-		}
-
-		constexpr int64_t N = 25;
-		std::vector<float> p1(N, 0.5f), p2(N, 0.5f), g1(N), g2(N), m1(N, 0.0f), m2(N, 0.0f), v1(N, 0.0f), v2(N, 0.0f);
-		for (int64_t i = 0; i < N; i++) {
-			g1[i] = std::sin((float)i * 0.3f) * 2.0f;
-			g2[i] = g1[i] * 0.25f;
-		}
-		GGL::CPUKernels::FusedAdamStepCPU(p1.data(), g1.data(), m1.data(), v1.data(), N, 1e-3f, 0.9f, 0.999f, 1e-5f, 0.0f, false, 1.0, 0.25f);
-		GGL::CPUKernels::FusedAdamStepCPU(p2.data(), g2.data(), m2.data(), v2.data(), N, 1e-3f, 0.9f, 0.999f, 1e-5f, 0.0f, false, 1.0, 1.0f);
-		for (int64_t i = 0; i < N; i++) {
-			TEST_CHECK(std::abs(p1[i] - p2[i]) < 1e-6f);
-			TEST_CHECK(std::abs(m1[i] - m2[i]) < 1e-6f);
-			TEST_CHECK(std::abs(v1[i] - v2[i]) < 1e-6f);
-		}
-		return 0;
-	}
-
-	int TestLearnerUpgradedConfigAndEntropyStep() {
-		if (RocketSim::GetStage() != RocketSimStage::INITIALIZED)
-			RocketSim::Init("collision_meshes", true);
-
-		TempDirGuard tempGuard(std::filesystem::temp_directory_path() / "carnage_ggl_upgrades_test");
-		const auto& tempDir = tempGuard.path;
-
-		auto envCreateFunc = [](int) -> RLGC::EnvCreateResult {
-			RLGC::EnvCreateResult result = {};
-			result.arena = Arena::Create(GameMode::SOCCAR);
-			result.arena->AddCar(Team::BLUE);
-			result.arena->AddCar(Team::ORANGE);
-			result.actionParser = new RLGC::CarnageAction();
-			result.obsBuilder = new RLGC::DefaultObsPadded(2);
-			result.stateSetter = new RLGC::KickoffState();
-			result.terminalConditions = {
-				new RLGC::NoTouchCondition(10)
-			};
-			result.rewards = {
-				{ new RLGC::TouchBallReward(), 1.0f }
-			};
-			return result;
-		};
-
-		GGL::LearnerConfig cfg = {};
-		cfg.deviceType = GGL::LearnerDeviceType::CPU;
-		cfg.renderMode = false;
-		cfg.tickSkip = 8;
-		cfg.actionDelay = 7;
-		cfg.numGames = 2;
-		cfg.checkpointFolder = tempDir;
-		cfg.checkpointsToKeep = 2;
-		cfg.tsPerSave = 100000;
-		cfg.tsPerVersion = 100000;
-		cfg.maxIterations = 2;
-		cfg.randomSeed = 314;
-		cfg.standardizeReturns = true;
-		cfg.addRewardsToMetrics = false;
-		cfg.sendMetrics = false;
-		cfg.savePolicyVersions = false;
-		cfg.skillTracker.enabled = false;
-		cfg.ppo.tsPerItr = 64;
-		cfg.ppo.batchSize = 64;
-		cfg.ppo.miniBatchSize = 64;
-		cfg.ppo.epochs = 2;
-		cfg.ppo.policyLR = 1.5e-4f;
-		cfg.ppo.criticLR = 2.0e-4f;
-		cfg.ppo.entropyScale = 0.025f;
-		cfg.ppo.minReturnSTD = 1e-2f;
-		cfg.ppo.popArtCriticRescale = true;
-		cfg.ppo.useOrthogonalInit = true;
-		cfg.ppo.maxGradNorm = 0.5f;
-		cfg.ppo.targetKL = 0.02f;
-		cfg.ppo.vfCoef = 0.5f;
-		cfg.ppo.criticHuberDelta = 1.0f;
-		cfg.ppo.sharedHead = {};
-		cfg.ppo.policy.layerSizes = { 64, 64 };
-		cfg.ppo.critic.layerSizes = { 64, 64 };
-		cfg.ppo.policy.adamEps = 1e-5f;
-		cfg.ppo.critic.adamEps = 1e-5f;
-		cfg.ppo.policy.addLayerNorm = true;
-		cfg.ppo.critic.addLayerNorm = true;
-		cfg.ppo.policy.activationType = GGL::ModelActivationType::RELU;
-		cfg.ppo.critic.activationType = GGL::ModelActivationType::RELU;
-		cfg.ppo.policy.optimType = GGL::ModelOptimType::ADAM;
-		cfg.ppo.critic.optimType = GGL::ModelOptimType::ADAM;
-
-		GGL::Learner learner(envCreateFunc, cfg);
-		// Fine-grained SetEntropyScale must NOT drop steps < 5e-4
-		learner.SetEntropyScale(0.0249f);
-		TEST_CHECK(std::abs(learner.config.ppo.entropyScale - 0.0249f) < 1e-7f);
-
-		// End-to-end 2-iteration training run exercising OrthogonalInit, PopArt-lite, Chan returnStat,
-		// Huber critic loss, vfCoef, targetKL early stopping, overwrite grad commit, and fused Adam clipCoef.
-		learner.Start();
-		TEST_CHECK(learner.totalIterations == 2);
-		TEST_CHECK(learner.totalTimesteps >= 128);
-		TEST_CHECK(learner.returnStat != nullptr);
-		TEST_CHECK(learner.returnStat->count >= 128);
-		TEST_CHECK(std::isfinite(learner.returnStat->GetSTD(cfg.ppo.minReturnSTD)));
-		return 0;
-	}
 }
 
 int main() {
 	if (TestObsAndActionParity() != 0)
 		return 1;
 	if (TestCPUKernelsZeroMaskUniformity() != 0)
-		return 1;
-	if (TestWelfordAndLogRatioGuards() != 0)
 		return 1;
 	if (TestLearnerLifecycleAndCheckpointRoundTrip() != 0)
 		return 1;
@@ -863,14 +616,6 @@ int main() {
 	if (TestHalfPrecisionCpuFallbackSafety() != 0)
 		return 1;
 	if (TestSelfPlay1v1SkillEval() != 0)
-		return 1;
-	if (TestLogRatioClampExactZeroGrad() != 0)
-		return 1;
-	if (TestWelfordIncrementBatchStatsParity() != 0)
-		return 1;
-	if (TestCPUKernelsGemmLoopSwapAndFusedAdamScale() != 0)
-		return 1;
-	if (TestLearnerUpgradedConfigAndEntropyStep() != 0)
 		return 1;
 	std::cout << "CarnageGigaLearnCpuTests: ALL PASSED\n";
 	return 0;

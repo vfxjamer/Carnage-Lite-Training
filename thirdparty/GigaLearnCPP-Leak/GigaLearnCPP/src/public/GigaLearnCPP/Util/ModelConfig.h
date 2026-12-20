@@ -25,10 +25,6 @@ namespace GGL {
 		ModelOptimType optimType = ModelOptimType::ADAM;
 		bool addLayerNorm = true;
 		bool addOutputLayer = true;
-		float adamEps = 1e-5f;
-		float adamBeta1 = 0.9f;
-		float adamBeta2 = 0.999f;
-		float weightDecay = 0.0f;
 
 		bool IsValid() const {
 			return !layerSizes.empty();

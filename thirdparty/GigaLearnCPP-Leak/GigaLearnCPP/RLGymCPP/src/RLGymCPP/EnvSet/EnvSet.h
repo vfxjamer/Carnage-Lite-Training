@@ -8,9 +8,7 @@
 #include "../StateSetters/StateSetter.h"
 #include "../ThreadPool.h"
 #include <atomic>
-#include <string>
 #include <unordered_set>
-#include <vector>
 
 namespace RLGC {
 
@@ -32,16 +30,10 @@ namespace RLGC {
 		int tickSkip;
 		int actionDelay;
 		bool saveRewards;
-		bool saveAllPlayerRewards = false;
 		bool shuffleRewardSampling = true;
 	};
 
 	struct EnvState {
-		struct RenderRewardItem {
-			std::string name;
-			std::vector<float> playerValues;
-		};
-
 		int numPlayers = 0;
 		std::vector<GameState> gameStates;
 		std::vector<GameState> prevGameStates;
@@ -49,7 +41,6 @@ namespace RLGC {
 		DimList2<uint8_t> actionMasks;
 		std::vector<float> rewards;
 		std::vector<std::vector<float>> lastRewards;
-		std::vector<RenderRewardItem> renderRewardBreakdown;
 		std::vector<uint8_t> terminals;
 
 		std::vector<int> arenaPlayerStartIdx = {};

@@ -9,11 +9,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <csignal>
 #include <cstring>
 #include <random>
-#include <thread>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -710,18 +708,15 @@ void GGL::Learner::Start() {
 			float* truncObsPtr = pinnedTruncObs.data_ptr<float>();
 			int64_t* truncIdxPtr = pinnedTruncFlatIndices.data_ptr<int64_t>();
 
-			torch::Tensor pinnedObsMeanStd[2][2];
-			int obsNormBufIdx[2] = { 0, 0 };
+			torch::Tensor pinnedObsMeanStd[2];
 			std::vector<double> obsStdScratch;
 			if (obsStat) {
 				for (int g = 0; g < 2; g++) {
 					if (groupPlayers[g] <= 0)
 						continue;
-					for (int b = 0; b < 2; b++) {
-						pinnedObsMeanStd[g][b] = torch::empty({ 2, obsSize }, pinF32);
-						pinnedObsMeanStd[g][b][0].zero_();
-						pinnedObsMeanStd[g][b][1].fill_(1.0f);
-					}
+					pinnedObsMeanStd[g] = torch::empty({ 2, obsSize }, pinF32);
+					pinnedObsMeanStd[g][0].zero_();
+					pinnedObsMeanStd[g][1].fill_(1.0f);
 				}
 			}
 
@@ -768,28 +763,21 @@ void GGL::Learner::Start() {
 				}
 				const auto& mean = obsStat->GetMean();
 				obsStat->GetSTDInto(obsStdScratch);
-				const int b = obsNormBufIdx[g];
-				obsNormBufIdx[g] ^= 1;
-				float* mPtr = pinnedObsMeanStd[g][b].data_ptr<float>();
+				float* mPtr = pinnedObsMeanStd[g].data_ptr<float>();
 				float* sPtr = mPtr + obsSize;
 				for (int j = 0; j < obsSize; j++) {
 					mPtr[j] = (float)RS_CLAMP(mean[j], -config.maxObsMeanRange, config.maxObsMeanRange);
 					sPtr[j] = (float)RS_MAX(obsStdScratch[j], config.minObsSTD);
 				}
-				ppo->UpdateObsNormStatsAsync(g, pinnedObsMeanStd[g][b]);
+				ppo->UpdateObsNormStatsAsync(g, pinnedObsMeanStd[g]);
 			};
 
-			std::atomic<bool> warnTruncOverflow{ false };
 			while (true) {
 				// Overlap previous iter's final StepGroupFirstHalf with GAE + Learn; wait right before step 0 infer
 				envSet->Sync();
 
 				Report report = {};
 				bool isFirstIteration = (totalTimesteps == 0);
-				const float iterPolicyTemp = config.ppo.policyTemperature;
-				const float iterEntropyScale = config.ppo.entropyScale;
-				const float iterPolicyLR = config.ppo.policyLR;
-				const float iterCriticLR = config.ppo.criticLR;
 
 				GGL::PolicyVersion* oldVersion = nullptr;
 				int64_t activeSteps = stepsPerItr;
@@ -1025,31 +1013,13 @@ void GGL::Learner::Start() {
 				}
 
 				// Defer envSet->Sync() to top of next iteration so StepGroupFirstHalf overlaps GAE & Learn
-				const float postRolloutTemp = config.ppo.policyTemperature;
-				const float postRolloutEnt = config.ppo.entropyScale;
-				const float postRolloutPolLR = config.ppo.policyLR;
-				const float postRolloutCritLR = config.ppo.criticLR;
-				const bool deferredTemp = (postRolloutTemp != iterPolicyTemp);
-				const bool deferredEnt = (postRolloutEnt != iterEntropyScale);
-				const bool deferredLR = (postRolloutPolLR != iterPolicyLR || postRolloutCritLR != iterCriticLR);
-				if (deferredTemp) ppo->SetPolicyTemperature(iterPolicyTemp);
-				if (deferredEnt) ppo->SetEntropyScale(iterEntropyScale);
-
-				const int64_t rawTruncCount = atomicTruncCount.load(std::memory_order_relaxed);
-				if (rawTruncCount > maxTruncSlots && !warnTruncOverflow.exchange(true, std::memory_order_relaxed)) {
-					RG_LOG("WARNING: Truncation buffer overflow (" << rawTruncCount << " > " << maxTruncSlots << "); extra truncations dropped.");
-				}
-				const int64_t truncCount = std::min<int64_t>(rawTruncCount, maxTruncSlots);
+				const int64_t truncCount = std::min<int64_t>(atomicTruncCount.load(std::memory_order_relaxed), maxTruncSlots);
 				const int64_t stepsCollected = activeSteps * activePlayers;
 				float collectionTime = collectionTimer.Elapsed();
 				report["Infer Wait Time"] = inferWaitTime;
 				report["Env Step Time"] = cpuStepTime;
 
 				Timer consumptionTimer = {};
-				GAE::SummaryStats gaeStats;
-				const float minReturnStd = config.ppo.minReturnSTD;
-				const float preUpdateReturnStd = returnStat ? (float)returnStat->GetSTD(minReturnStd) : 0.0f;
-				const int64_t preUpdateReturnCount = returnStat ? returnStat->count : 0;
 				{
 					RG_NO_GRAD;
 					c10::cuda::CUDAStreamGuard trainGuard(ppo->GetTrainStream());
@@ -1104,6 +1074,7 @@ void GGL::Learner::Start() {
 					Timer gaeTimer = {};
 					float rewClipPortion = 0.0f;
 					float rawAdvAbsMean = 0.0f;
+					GAE::SummaryStats gaeStats;
 					GAE::ComputeVectorized(
 						experience.active.rewards,
 						experience.active.terminals,
@@ -1118,7 +1089,7 @@ void GGL::Learner::Start() {
 						rawAdvAbsMean,
 						config.ppo.gaeGamma,
 						config.ppo.gaeLambda,
-						preUpdateReturnStd,
+						returnStat ? (float)returnStat->GetSTD() : 0.0f,
 						config.ppo.rewardClipRange,
 						config.ppo.normalizeAdvantages,
 						&ppo->GetGAEGraphState(),
@@ -1127,18 +1098,25 @@ void GGL::Learner::Start() {
 					report["GAE Time"] = gaeTimer.Elapsed();
 					report["Clipped Reward Portion"] = rewClipPortion;
 
-					if (returnStat)
-						report["GAE/Returns STD"] = preUpdateReturnStd;
+					if (returnStat) {
+						report["GAE/Returns STD"] = returnStat->GetSTD();
+						int numToIncrement = RS_MIN(config.maxReturnSamples, (int)experience.active.totalSteps);
+						if (numToIncrement > 0) {
+							auto flatReturns = experience.active.returns.view({ -1 });
+							auto selIdx = torch::randint(flatReturns.size(0), { (int64_t)numToIncrement }, flatReturns.options().dtype(torch::kInt64));
+							auto selCPU = flatReturns.index_select(0, selIdx).cpu();
+							const float* selPtr = selCPU.const_data_ptr<float>();
+							returnStat->Increment(selPtr, selCPU.numel());
+						}
+					}
 
 					if (gaeStats.valid) {
 						report["Average Step Reward"] = gaeStats.avgStepReward;
 						report["Collected Timesteps"] = stepsCollected;
 						report["Episode Length"] = (gaeStats.normalTermFrac > 0.f) ? (1.f / gaeStats.normalTermFrac) : 0.f;
-						report["All Episode Length"] = (gaeStats.anyTermFrac > 0.f) ? (1.f / gaeStats.anyTermFrac) : 0.f;
 						report["GAE/Avg Return"] = gaeStats.avgAbsReturn;
 						report["GAE/Avg Advantage"] = rawAdvAbsMean;
 						report["GAE/Avg Val Target"] = gaeStats.avgAbsTargetVal;
-						report["GAE/Explained Variance"] = gaeStats.explainedVariance;
 					} else {
 						// Batched scalar readback
 						torch::Tensor summaryGPU = torch::stack({
@@ -1160,31 +1138,6 @@ void GGL::Learner::Start() {
 				Timer learnTimer = {};
 				ppo->Learn(experience, report, isFirstIteration);
 				report["PPO Learn Time"] = learnTimer.Elapsed();
-
-				// Update returnStat after Learn() and apply PopArt-lite critic rescaling so critic matches next iter's returnStd.
-				if (returnStat && gaeStats.valid && gaeStats.returnCount > 0) {
-					returnStat->IncrementBatchStats(gaeStats.returnCount, gaeStats.returnMean, gaeStats.returnM2);
-					if (config.ppo.popArtCriticRescale && preUpdateReturnCount > 0) {
-						const float newStd = (float)returnStat->GetSTD(minReturnStd);
-						if (newStd > minReturnStd && preUpdateReturnStd > minReturnStd) {
-							const float alpha = RS_CLAMP(preUpdateReturnStd / newStd, 0.5f, 2.0f);
-							if (std::abs(alpha - 1.0f) > 1e-3f)
-								ppo->RescaleCriticOutput(alpha);
-						}
-					}
-				} else if (returnStat) {
-					int numToIncrement = RS_MIN(config.maxReturnSamples, (int)experience.active.totalSteps);
-					if (numToIncrement > 0) {
-						auto flatReturns = experience.active.returns.view({ -1 });
-						auto selIdx = torch::randint(flatReturns.size(0), { (int64_t)numToIncrement }, flatReturns.options().dtype(torch::kInt64));
-						auto selCPU = flatReturns.index_select(0, selIdx).cpu();
-						returnStat->Increment(selCPU.const_data_ptr<float>(), selCPU.numel());
-					}
-				}
-
-				if (deferredTemp) ppo->SetPolicyTemperature(postRolloutTemp);
-				if (deferredEnt) ppo->SetEntropyScale(postRolloutEnt);
-				if (deferredLR) ppo->SetLearningRates(postRolloutPolLR, postRolloutCritLR);
 
 				float consumptionTime = consumptionTimer.Elapsed();
 				report["Collection Time"] = collectionTime;
@@ -1324,15 +1277,10 @@ void GGL::Learner::StartCPU() {
 			envSet->WriteGroupInitialObs(1, initBufs1);
 		}
 		bool carryFromPrevIter = false;
-		bool warnedTruncOverflow = false;
 
 		while (true) {
 			Report report = {};
 			bool isFirstIteration = (totalTimesteps == 0);
-			const float iterPolicyTemp = config.ppo.policyTemperature;
-			const float iterEntropyScale = config.ppo.entropyScale;
-			const float iterPolicyLR = config.ppo.policyLR;
-			const float iterCriticLR = config.ppo.criticLR;
 
 			// Prevent LibTorch OpenMP thread oversubscription against RLGymCPP's ThreadPool during CPU rollouts
 			at::set_num_threads(1);
@@ -1463,32 +1411,13 @@ void GGL::Learner::StartCPU() {
 			}
 
 			carryFromPrevIter = true;
-			const float postRolloutTemp = config.ppo.policyTemperature;
-			const float postRolloutEnt = config.ppo.entropyScale;
-			const float postRolloutPolLR = config.ppo.policyLR;
-			const float postRolloutCritLR = config.ppo.criticLR;
-			const bool deferredTemp = (postRolloutTemp != iterPolicyTemp);
-			const bool deferredEnt = (postRolloutEnt != iterEntropyScale);
-			const bool deferredLR = (postRolloutPolLR != iterPolicyLR || postRolloutCritLR != iterCriticLR);
-			if (deferredTemp) ppo->SetPolicyTemperature(iterPolicyTemp);
-			if (deferredEnt) ppo->SetEntropyScale(iterEntropyScale);
-
-			const int64_t rawTruncCount = atomicTruncCount.load(std::memory_order_relaxed);
-			if (rawTruncCount > maxTruncSlots && !warnedTruncOverflow) {
-				warnedTruncOverflow = true;
-				RG_LOG("WARNING: Truncation buffer overflow (" << rawTruncCount << " > " << maxTruncSlots << "); extra truncations dropped.");
-			}
-			const int64_t truncCount = std::min<int64_t>(rawTruncCount, maxTruncSlots);
+			const int64_t truncCount = std::min<int64_t>(atomicTruncCount.load(std::memory_order_relaxed), maxTruncSlots);
 			const int64_t stepsCollected = totalBufferSlots;
 			float collectionTime = collectionTimer.Elapsed();
 			report["Inference Time"] = inferTime;
 			report["Env Step Time"] = envStepTime;
 
 			Timer consumptionTimer = {};
-			GAE::SummaryStats gaeStats;
-			const float minReturnStd = config.ppo.minReturnSTD;
-			const float preUpdateReturnStd = returnStat ? (float)returnStat->GetSTD(minReturnStd) : 0.0f;
-			const int64_t preUpdateReturnCount = returnStat ? returnStat->count : 0;
 			{
 				c10::InferenceMode inferGuard(true);
 				torch::Tensor lastObsIn = experience.data.lastObs;
@@ -1526,6 +1455,7 @@ void GGL::Learner::StartCPU() {
 				Timer gaeTimer = {};
 				float rewClipPortion = 0.0f;
 				float rawAdvAbsMean = 0.0f;
+				GAE::SummaryStats gaeStats;
 				GAE::ComputeVectorized(
 					experience.active.rewards,
 					experience.active.terminals,
@@ -1540,7 +1470,7 @@ void GGL::Learner::StartCPU() {
 					rawAdvAbsMean,
 					config.ppo.gaeGamma,
 					config.ppo.gaeLambda,
-					preUpdateReturnStd,
+					returnStat ? (float)returnStat->GetSTD() : 0.0f,
 					config.ppo.rewardClipRange,
 					config.ppo.normalizeAdvantages,
 					nullptr,
@@ -1549,17 +1479,25 @@ void GGL::Learner::StartCPU() {
 				report["GAE Time"] = gaeTimer.Elapsed();
 				report["Clipped Reward Portion"] = rewClipPortion;
 
-				if (returnStat)
-					report["GAE/Returns STD"] = preUpdateReturnStd;
+				if (returnStat) {
+					report["GAE/Returns STD"] = returnStat->GetSTD();
+					int numToIncrement = RS_MIN(config.maxReturnSamples, (int)experience.active.totalSteps);
+					if (numToIncrement > 0) {
+						const float* flatRetPtr = experience.active.returns.const_data_ptr<float>();
+						const uint64_t totalRetElems = (uint64_t)experience.active.totalSteps;
+						returnSampleScratch.resize((size_t)numToIncrement);
+						for (int i = 0; i < numToIncrement; i++)
+							returnSampleScratch[i] = flatRetPtr[cpuRng() % totalRetElems];
+						returnStat->Increment(returnSampleScratch.data(), numToIncrement);
+					}
+				}
 
 				report["Average Step Reward"] = gaeStats.avgStepReward;
 				report["Collected Timesteps"] = stepsCollected;
 				report["Episode Length"] = (gaeStats.normalTermFrac > 0.f) ? (1.f / gaeStats.normalTermFrac) : 0.f;
-				report["All Episode Length"] = (gaeStats.anyTermFrac > 0.f) ? (1.f / gaeStats.anyTermFrac) : 0.f;
 				report["GAE/Avg Return"] = gaeStats.avgAbsReturn;
 				report["GAE/Avg Advantage"] = rawAdvAbsMean;
 				report["GAE/Avg Val Target"] = gaeStats.avgAbsTargetVal;
-				report["GAE/Explained Variance"] = gaeStats.explainedVariance;
 			}
 
 			at::set_num_threads(learnTorchThreads);
@@ -1567,22 +1505,6 @@ void GGL::Learner::StartCPU() {
 			ppo->Learn(experience, report, isFirstIteration);
 			report["PPO Learn Time"] = learnTimer.Elapsed();
 			at::set_num_threads(1);
-
-			if (returnStat && gaeStats.valid && gaeStats.returnCount > 0) {
-				returnStat->IncrementBatchStats(gaeStats.returnCount, gaeStats.returnMean, gaeStats.returnM2);
-				if (config.ppo.popArtCriticRescale && preUpdateReturnCount > 0) {
-					const float newStd = (float)returnStat->GetSTD(minReturnStd);
-					if (newStd > minReturnStd && preUpdateReturnStd > minReturnStd) {
-						const float alpha = RS_CLAMP(preUpdateReturnStd / newStd, 0.5f, 2.0f);
-						if (std::abs(alpha - 1.0f) > 1e-3f)
-							ppo->RescaleCriticOutput(alpha);
-					}
-				}
-			}
-
-			if (deferredTemp) ppo->SetPolicyTemperature(postRolloutTemp);
-			if (deferredEnt) ppo->SetEntropyScale(postRolloutEnt);
-			if (deferredLR) ppo->SetLearningRates(postRolloutPolLR, postRolloutCritLR);
 
 			float consumptionTime = consumptionTimer.Elapsed();
 			report["Collection Time"] = collectionTime;
@@ -1689,46 +1611,24 @@ void GGL::Learner::StartRender() {
 			torch::Tensor tActionMasks = DIMLIST2_TO_TENSOR<uint8_t>(envSet->state.actionMasks);
 
 			if (envSet->rgpuBackend == nullptr && !envSet->arenas.empty()) {
-				// Overlap CPU/GPU policy inference with the 7 held-action ticks (58.3ms window at 120Hz)
-				// so render mode runs at a smooth 1.0x real-time instead of stalling every 8th tick.
-				torch::Tensor obsSnap = tStates.clone().to(ppo->device, true);
-				torch::Tensor maskSnap = tActionMasks.clone().to(ppo->device, true);
-				std::vector<int> curActions;
-				std::exception_ptr inferErr;
-				std::thread inferThread([&]() {
-					try {
-						RG_NO_GRAD;
-						torch::Tensor tActions, tLogProbs;
-						ppo->InferActions(obsSnap, maskSnap, &tActions, &tLogProbs);
-						curActions = TENSOR_TO_VEC<int>(tActions.cpu());
-					} catch (...) {
-						inferErr = std::current_exception();
-					}
-				});
+				torch::Tensor tActions, tLogProbs;
+				ppo->InferActions(tStates.to(ppo->device, true), tActionMasks.to(ppo->device, true), &tActions, &tLogProbs);
+				auto curActions = TENSOR_TO_VEC<int>(tActions.cpu());
 
 				auto sendTick = [&](const RLGC::GameState& tickState) {
 					renderSender->Send(tickState);
 				};
 				envSet->StepFirstHalfForRender(0, renderState, sendTick);
-				inferThread.join();
-				if (inferErr)
-					std::rethrow_exception(inferErr);
 				envSet->StepSecondHalfForRender(0, curActions, renderState, sendTick);
 
 				if (stepCallback)
 					stepCallback(this, envSet->state.gameStates, report);
 
-				// Ticks 1..7 were already paced at 1/120s each during StepFirstHalfForRender,
-				// so tick 8 must pace for a single physics tick (1/120s), not tickSkip/120s (66.7ms).
-				auto& finalGs = envSet->state.gameStates[0];
-				const float savedDt = finalGs.deltaTime;
-				finalGs.deltaTime = 1.0f / 120.0f;
 				renderSender->Send(
-					finalGs,
+					envSet->state.gameStates[0],
 					&envSet->state.renderRewardBreakdown,
 					&envSet->state.rewards
 				);
-				finalGs.deltaTime = savedDt;
 			} else {
 				envSet->StepFirstHalf(true);
 				torch::Tensor tActions, tLogProbs;
@@ -1773,7 +1673,9 @@ void GGL::Learner::SetPolicyTemperature(float temp) {
 }
 
 void GGL::Learner::SetEntropyScale(float scale) {
-	if (scale < 0.0f || scale == config.ppo.entropyScale)
+	if (scale < 0.0f)
+		return;
+	if (std::abs(scale - config.ppo.entropyScale) < 5e-4f)
 		return;
 	config.ppo.entropyScale = scale;
 	if (ppo)

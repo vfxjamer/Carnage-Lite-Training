@@ -18,7 +18,6 @@
 #include <ATen/ops/_foreach_zero.h>
 #include <ATen/ops/_foreach_add.h>
 #include <ATen/ops/_foreach_sub.h>
-#include <ATen/ops/_foreach_copy.h>
 #endif
 
 #include "MagSGD.h"
@@ -48,22 +47,12 @@ namespace GGL {
 		RG_ERR_CLOSE("Unknown activation function type: " << (int)type);
 	}
 
-	inline torch::optim::Optimizer* MakeOptimizer(const ModelConfig& config, const std::vector<torch::Tensor>& parameters, float lr) {
-		switch (config.optimType) {
-		case ModelOptimType::ADAM: {
-			torch::optim::AdamOptions opts(lr);
-			opts.betas(std::make_tuple((double)config.adamBeta1, (double)config.adamBeta2));
-			opts.eps((double)config.adamEps);
-			opts.weight_decay((double)config.weightDecay);
-			return new torch::optim::Adam(parameters, opts);
-		}
-		case ModelOptimType::ADAMW: {
-			torch::optim::AdamWOptions opts(lr);
-			opts.betas(std::make_tuple((double)config.adamBeta1, (double)config.adamBeta2));
-			opts.eps((double)config.adamEps);
-			opts.weight_decay((double)config.weightDecay);
-			return new torch::optim::AdamW(parameters, opts);
-		}
+	inline torch::optim::Optimizer* MakeOptimizer(ModelOptimType type, const std::vector<torch::Tensor>& parameters, float lr) {
+		switch (type) {
+		case ModelOptimType::ADAM:
+			return new torch::optim::Adam(parameters, lr);
+		case ModelOptimType::ADAMW:
+			return new torch::optim::AdamW(parameters, lr);
 		case ModelOptimType::ADAGRAD:
 			return new torch::optim::Adagrad(parameters, lr);
 		case ModelOptimType::RMSPROP:
@@ -72,44 +61,11 @@ namespace GGL {
 			return new MagSGD(parameters, lr);
 		}
 
-		RG_ERR_CLOSE("Unknown optimizer type: " << (int)config.optimType);
+		RG_ERR_CLOSE("Unknown optimizer type: " << (int)type);
 		return NULL;
 	}
 
-	inline torch::optim::Optimizer* MakeOptimizer(ModelOptimType type, const std::vector<torch::Tensor>& parameters, float lr) {
-		ModelConfig cfg(PartialModelConfig{});
-		cfg.optimType = type;
-		return MakeOptimizer(cfg, parameters, lr);
-	}
-
-	inline void SetOptimizerHyperparams(torch::optim::Optimizer* optimizer, const ModelConfig& config) {
-		if (!optimizer)
-			return;
-		for (auto& group : optimizer->param_groups()) {
-			switch (config.optimType) {
-			case ModelOptimType::ADAM: {
-				auto& opts = static_cast<torch::optim::AdamOptions&>(group.options());
-				opts.betas(std::make_tuple((double)config.adamBeta1, (double)config.adamBeta2));
-				opts.eps((double)config.adamEps);
-				opts.weight_decay((double)config.weightDecay);
-				break;
-			}
-			case ModelOptimType::ADAMW: {
-				auto& opts = static_cast<torch::optim::AdamWOptions&>(group.options());
-				opts.betas(std::make_tuple((double)config.adamBeta1, (double)config.adamBeta2));
-				opts.eps((double)config.adamEps);
-				opts.weight_decay((double)config.weightDecay);
-				break;
-			}
-			default:
-				break;
-			}
-		}
-	}
-
 	inline void SetOptimizerLR(torch::optim::Optimizer* optimizer, ModelOptimType type, float lr) {
-		if (!optimizer)
-			return;
 		for (auto& group : optimizer->param_groups()) {
 			switch (type) {
 			case ModelOptimType::ADAM:
@@ -176,10 +132,7 @@ namespace GGL {
 		Model(
 			const char* modelName,
 			ModelConfig config,
-			torch::Device device,
-			bool allocateOptim = true,
-			bool useOrthogonalInit = false,
-			float outputInitGain = 1.0f
+			torch::Device device
 		);
 
 		virtual torch::Tensor Forward(torch::Tensor input, bool halfPrec = false);
@@ -187,8 +140,6 @@ namespace GGL {
 		void SetOptimLR(float newLR);
 		void ZeroGrads(bool setToNone = false);
 		void StepOptim(std::optional<torch::Tensor> foundInf = std::nullopt);
-		void StepOptimCPUWithGradScale(float gradScale);
-		bool RescaleOutputLayer(float alpha, bool rescaleAdam = true);
 
 		std::filesystem::path GetSuffixedSavePath(std::filesystem::path folder, std::string suffix) const {
 			std::string filename = modelName + suffix;
@@ -214,7 +165,7 @@ namespace GGL {
 		void CopyParamsInto(torch::Tensor& dst) const;
 
 		Model* MakeEmptyClone(std::optional<torch::Device> targetDevice = std::nullopt) {
-			return new Model(modelName, config, targetDevice.value_or(device), optim != nullptr, false, 1.0f);
+			return new Model(modelName, config, targetDevice.value_or(device));
 		}
 
 		Model* MakeClone(std::optional<torch::Device> targetDevice = std::nullopt) {
