@@ -145,8 +145,8 @@ namespace {
 			add("SaveBoost", new BoostAmountReward(), 0.04f, 1.0f);
 			add("AirDribbleGoal", new AirDribbleGoalReward(-0.8f, true), 150.0f);
 			add("BoostPickup", new CarnageBoostPickupReward(), 10.0f, 1.0f);
-			add("wave dash", new WaveDashReward(), 20.0f);
-			add("wall wavedash", new WallWaveDashReward(), 6.0f);
+			add("wave dash", new WaveDashReward(), 25.0f);
+			add("wall wavedash", new WallWaveDashReward(), 15.0f);
 			add("SupersonicBurst", new SupersonicBurstTickDecayReward(), 5.0f);
 			add("SupersonicBoostWaste", new SupersonicBoostWastePenalty(), 0.25f);
 			add("GroundedIdle", new GroundedIdlePenalty(), 0.08f);
