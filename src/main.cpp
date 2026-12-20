@@ -158,7 +158,7 @@ namespace {
 			add("FlipReset", new FlipResetReward(), 75.0f);
 			add("FlipResetStrike", new FlipResetStrikeReward(450.f, 72ULL, 0.20f), 150.0f);
 			add("AirTouch", new AerialContactReward(), earlyWeights.airTouch);
-			add("DemoOrBump", new DemoBumpReward(), phase == Carnage::Training::kPhase1_5Id ? 5.0f : 2.0f, 1.0f);
+			add("DemoOrBump", new DemoBumpReward(), 2.0f, 1.0f);
 			return result;
 		}
 
