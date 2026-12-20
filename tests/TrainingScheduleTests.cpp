@@ -35,8 +35,8 @@ int main() {
 	CHECK(phaseOneRewards.airTouch == 0.f);
 	const auto phaseOneFiveRewards = GetEarlyPhaseRewardWeights(kPhase1_5Id);
 	CHECK(phaseOneFiveRewards.touchBall == 2.f);
-	CHECK(phaseOneFiveRewards.speedTowardBall == 1.f);
-	CHECK(phaseOneFiveRewards.faceBall == 0.2f);
+	CHECK(phaseOneFiveRewards.speedTowardBall == 0.25f);
+	CHECK(phaseOneFiveRewards.faceBall == 0.f);
 	CHECK(phaseOneFiveRewards.inAir == 0.f);
 	CHECK(phaseOneFiveRewards.ballVelocityTowardGoal == 3.f);
 	CHECK(phaseOneFiveRewards.goalWeight == 130.f);
