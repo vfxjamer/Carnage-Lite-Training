@@ -108,10 +108,15 @@ void GGL::GAE::ComputeVectorized(
 		double rawRewSum = 0.0;
 		double retAbsSum = 0.0;
 		double tgtAbsSum = 0.0;
+		double errSqSum = 0.0;
+		double retWCount = 0.0, retWMean = 0.0, retWM2 = 0.0;
+		double tgtWCount = 0.0, tgtWMean = 0.0, tgtWM2 = 0.0;
 		int64_t normalTermCount = 0;
+		int64_t anyTermCount = 0;
 
 		const float gammaLambda = gamma * lambda;
 		const float invStd = (returnStd != 0.0f) ? (1.0f / returnStd) : 1.0f;
+		const float retScale = (returnStd != 0.0f) ? returnStd : 1.0f;
 		const bool doClip = (returnStd != 0.0f && clipRange > 0.0f);
 		const float negClip = -clipRange;
 
@@ -129,8 +134,10 @@ void GGL::GAE::ComputeVectorized(
 				const int64_t idx = row + p;
 				const uint8_t term = termPtr[idx];
 				const float notDone  = (term != (uint8_t)RLGC::TerminalType::NORMAL) ? 1.0f : 0.0f;
-				const float notEpEnd = (term == (uint8_t)RLGC::TerminalType::NOT_TERMINAL) ? 1.0f : 0.0f;
+				const bool isNotTerm = (term == (uint8_t)RLGC::TerminalType::NOT_TERMINAL);
+				const float notEpEnd = isNotTerm ? 1.0f : 0.0f;
 				normalTermCount += (term == (uint8_t)RLGC::TerminalType::NORMAL) ? 1 : 0;
+				anyTermCount += (!isNotTerm) ? 1 : 0;
 
 				const float rawR = rewPtr[idx];
 				rawRewSum += (double)rawR;
@@ -143,9 +150,12 @@ void GGL::GAE::ComputeVectorized(
 				}
 
 				const float v = valPtr[idx];
-				const float delta = curR + gamma * nextValRow[p] * notDone - v;
+				const float nv = nextValRow[p];
+				const float delta = curR + gamma * nv * notDone - v;
 				const float gae = delta + gammaLambda * notEpEnd * prevGae[p];
-				const float ret = rawR + gamma * notEpEnd * prevRet[p];
+				// Bootstrap discounted raw return across TRUNCATED and rollout boundary (t == T - 1).
+				const float nextRet = (isNotTerm && t < T - 1) ? prevRet[p] : (nv * retScale);
+				const float ret = rawR + gamma * notDone * nextRet;
 
 				prevGae[p] = gae;
 				prevRet[p] = ret;
@@ -158,6 +168,19 @@ void GGL::GAE::ComputeVectorized(
 				rawAdvAbsSum += std::abs((double)gae);
 				retAbsSum += std::abs((double)ret);
 				tgtAbsSum += std::abs((double)tgt);
+				const double dErr = (double)tgt - (double)v;
+				errSqSum += dErr * dErr;
+
+				retWCount += 1.0;
+				const double invRC = 1.0 / retWCount;
+				const double dr = (double)ret - retWMean;
+				retWMean += dr * invRC;
+				retWM2 += dr * ((double)ret - retWMean);
+
+				tgtWCount += 1.0;
+				const double dt = (double)tgt - tgtWMean;
+				tgtWMean += dt * invRC;
+				tgtWM2 += dt * ((double)tgt - tgtWMean);
 			}
 		}
 
@@ -170,8 +193,15 @@ void GGL::GAE::ComputeVectorized(
 		if (outSummaryStats) {
 			outSummaryStats->avgStepReward = (float)(rawRewSum * invTotal);
 			outSummaryStats->normalTermFrac = (float)((double)normalTermCount * invTotal);
+			outSummaryStats->anyTermFrac = (float)((double)anyTermCount * invTotal);
 			outSummaryStats->avgAbsReturn = (float)(retAbsSum * invTotal);
 			outSummaryStats->avgAbsTargetVal = (float)(tgtAbsSum * invTotal);
+			outSummaryStats->explainedVariance = (tgtWM2 > 1e-12)
+				? (float)(1.0 - errSqSum / tgtWM2)
+				: 0.0f;
+			outSummaryStats->returnCount = T * N;
+			outSummaryStats->returnMean = retWMean;
+			outSummaryStats->returnM2 = retWM2;
 			outSummaryStats->valid = true;
 		}
 
@@ -215,7 +245,7 @@ void GGL::GAE::ComputeVectorized(
 			}
 #endif
 			const float stdF = (float)std::sqrt(varD * invTotal);
-			const float invAdvStd = 1.0f / (stdF + 1e-8f);
+			const float invAdvStd = (stdF < 1e-6f) ? 0.0f : (1.0f / stdF);
 #if defined(__AVX2__)
 			i = 0;
 			const __m256 vInv = _mm256_set1_ps(invAdvStd);
@@ -238,34 +268,37 @@ void GGL::GAE::ComputeVectorized(
 #ifdef RG_CUDA_KERNELS
 	if (values.is_cuda() && rewards.is_contiguous() && terminals.is_contiguous() && values.is_contiguous()
 		&& outAdvantages.is_contiguous() && outTargetValues.is_contiguous() && outReturns.is_contiguous()) {
-		if (T > 1)
-			outTargetValues.slice(0, 0, T - 1).copy_(values.slice(0, 1, T));
-		outTargetValues[T - 1].copy_(lastValues);
-
-		if (truncFlatIndices.defined() && truncFlatIndices.numel() > 0)
+		const bool hasTruncs = truncFlatIndices.defined() && truncFlatIndices.numel() > 0;
+		if (hasTruncs) {
+			if (T > 1)
+				outTargetValues.slice(0, 0, T - 1).copy_(values.slice(0, 1, T));
+			outTargetValues[T - 1].copy_(lastValues);
 			outTargetValues.view({ -1 }).index_copy_(0, truncFlatIndices, truncValues);
+		}
 
 		const int devIdx = values.device().index();
 		auto stream = c10::cuda::getCurrentCUDAStream(devIdx);
 
 		torch::Tensor statsGPU, statsCPU;
 		if (graphState) {
-			if (!graphState->fusedStatsGPU.defined() || graphState->fusedStatsDev != devIdx) {
-				graphState->fusedStatsGPU = torch::empty({ 9 }, values.options().dtype(torch::kFloat64));
-				graphState->fusedStatsCPU = torch::empty({ 9 }, torch::TensorOptions().dtype(torch::kFloat64).pinned_memory(true));
+			if (!graphState->fusedStatsGPU.defined() || graphState->fusedStatsDev != devIdx || graphState->fusedStatsGPU.numel() < 15) {
+				graphState->fusedStatsGPU = torch::empty({ 15 }, values.options().dtype(torch::kFloat64));
+				graphState->fusedStatsCPU = torch::empty({ 15 }, torch::TensorOptions().dtype(torch::kFloat64).pinned_memory(true));
 				graphState->fusedStatsDev = devIdx;
 			}
 			statsGPU = graphState->fusedStatsGPU;
 			statsCPU = graphState->fusedStatsCPU;
 		} else {
-			statsGPU = torch::empty({ 9 }, values.options().dtype(torch::kFloat64));
-			statsCPU = torch::empty({ 9 }, torch::TensorOptions().dtype(torch::kFloat64));
+			statsGPU = torch::empty({ 15 }, values.options().dtype(torch::kFloat64));
+			statsCPU = torch::empty({ 15 }, torch::TensorOptions().dtype(torch::kFloat64));
 		}
 
 		CUDAKernels::LaunchFusedGAE(
 			rewards.const_data_ptr<float>(),
 			terminals.const_data_ptr<uint8_t>(),
 			values.const_data_ptr<float>(),
+			lastValues.const_data_ptr<float>(),
+			hasTruncs,
 			outAdvantages.data_ptr<float>(),
 			outTargetValues.data_ptr<float>(),
 			outReturns.data_ptr<float>(),
@@ -290,8 +323,15 @@ void GGL::GAE::ComputeVectorized(
 		if (outSummaryStats) {
 			outSummaryStats->avgStepReward = static_cast<float>(st[0] * invTotal);
 			outSummaryStats->normalTermFrac = static_cast<float>(st[1] * invTotal);
+			outSummaryStats->anyTermFrac = static_cast<float>(st[14] * invTotal);
 			outSummaryStats->avgAbsReturn = static_cast<float>(st[5] * invTotal);
 			outSummaryStats->avgAbsTargetVal = static_cast<float>(st[6] * invTotal);
+			outSummaryStats->explainedVariance = (st[12] > 1e-12)
+				? static_cast<float>(1.0 - st[13] / st[12])
+				: 0.0f;
+			outSummaryStats->returnCount = T * N;
+			outSummaryStats->returnMean = st[9];
+			outSummaryStats->returnM2 = st[10];
 			outSummaryStats->valid = true;
 		}
 		return;

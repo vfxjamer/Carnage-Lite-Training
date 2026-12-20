@@ -51,7 +51,15 @@ namespace GGL {
 		float gaeLambda = 0.95f;
 		float gaeGamma = 0.99f;
 		float rewardClipRange = 10; // Clip range for normalized rewards, set 0 to disable
+		float minReturnSTD = 1e-2f; // Floor for return standardization std (prevents cold-start explosion)
 		bool normalizeAdvantages = true; // Vectorized advantage normalization in rollout buffer
+		bool popArtCriticRescale = true; // Rescale critic output layer when returnStd shifts
+		bool useOrthogonalInit = true; // Apply PPO orthogonal initialization to newly created models
+
+		float maxGradNorm = 0.5f; // Global gradient norm clip threshold (0 to disable)
+		float targetKL = 0.0f; // SB3-style early stopping when batch KL > 1.5 * targetKL (0 to disable)
+		float vfCoef = 1.0f; // Value function loss coefficient
+		float criticHuberDelta = 0.0f; // Huber/SmoothL1 delta for critic loss (0 = standard MSE)
 
 		bool useGuidingPolicy = false;
 		std::filesystem::path guidingPolicyPath = "guiding_policy/"; // Path of the guiding policy model(s)

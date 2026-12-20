@@ -706,9 +706,11 @@ int main(int argc, char* argv[]) {
 			result.obsBuilder = new DefaultObsPadded(3);
 			result.stateSetter = MakeStateSetter(activePhase, replayDataset, kickoffOnlyCtx, forceKickoffOnly);
 			result.terminalConditions = {
-				new NoTouchCondition(10),
-				new GoalScoreCondition()
+				new NoTouchCondition(10)
 			};
+			// Phase 1 has no GoalReward; terminating on goals would create an implicit -gamma*V(s') goal penalty.
+			if (activePhase != 1)
+				result.terminalConditions.push_back(new GoalScoreCondition());
 			if (kickoffOnlyCtx)
 				result.terminalConditions.push_back(new KickoffOnlyTerminalCondition(kickoffOnlyCtx));
 			result.rewards = MakeRewards(activePhase, kickoffOnlyCtx);

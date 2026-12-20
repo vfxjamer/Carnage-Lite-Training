@@ -4,6 +4,7 @@
 #include <torch/csrc/api/include/torch/nn/utils/convert_parameters.h>
 #include <torch/nn/modules/normalization.h>
 #include <torch/nn/modules/linear.h>
+#include <torch/nn/init.h>
 #include <cmath>
 #include <cstring>
 #include <optional>
@@ -14,7 +15,10 @@
 GGL::Model::Model(
 	const char* modelName,
 	ModelConfig config,
-	torch::Device device) :
+	torch::Device device,
+	bool allocateOptim,
+	bool useOrthogonalInit,
+	float outputInitGain) :
 	modelName(modelName), device(device), seq({}), config(config) {
 
 	if (!config.IsValid())
@@ -35,11 +39,60 @@ GGL::Model::Model(
 		config.numOutputs = config.layerSizes.back();
 	}
 
+	if (useOrthogonalInit) {
+		RG_NO_GRAD;
+		double hiddenGain = 1.0;
+		switch (config.activationType) {
+		case ModelActivationType::RELU:
+		case ModelActivationType::LEAKY_RELU:
+			hiddenGain = std::sqrt(2.0);
+			break;
+		case ModelActivationType::TANH:
+			hiddenGain = 5.0 / 3.0;
+			break;
+		case ModelActivationType::SIGMOID:
+			hiddenGain = 1.0;
+			break;
+		}
+		int lastLinearIdx = -1;
+		for (int i = 0; i < (int)seq->size(); i++) {
+			if (dynamic_cast<torch::nn::LinearImpl*>(seq->ptr(i).get()))
+				lastLinearIdx = i;
+		}
+		for (int i = 0; i < (int)seq->size(); i++) {
+			if (auto* lin = dynamic_cast<torch::nn::LinearImpl*>(seq->ptr(i).get())) {
+				const double gain = (config.addOutputLayer && i == lastLinearIdx)
+					? static_cast<double>(outputInitGain)
+					: hiddenGain;
+				torch::nn::init::orthogonal_(lin->weight, gain);
+				if (lin->bias.defined())
+					torch::nn::init::zeros_(lin->bias);
+			} else if (auto* ln = dynamic_cast<torch::nn::LayerNormImpl*>(seq->ptr(i).get())) {
+				if (ln->options.elementwise_affine()) {
+					if (ln->weight.defined())
+						torch::nn::init::ones_(ln->weight);
+					if (ln->bias.defined())
+						torch::nn::init::zeros_(ln->bias);
+				}
+			}
+		}
+	}
+
 	register_module("seq", seq);
 	seq->to(device, torch::kFloat32);
-	optim = MakeOptimizer(config.optimType, this->parameters(), 0);
-	fastAdamSupported = (config.optimType == ModelOptimType::ADAM || config.optimType == ModelOptimType::ADAMW);
-	fastAdamIsAdamW = (config.optimType == ModelOptimType::ADAMW);
+	if (allocateOptim) {
+		optim = MakeOptimizer(config, this->parameters(), 0);
+		fastAdamSupported = (config.optimType == ModelOptimType::ADAM || config.optimType == ModelOptimType::ADAMW);
+		fastAdamIsAdamW = (config.optimType == ModelOptimType::ADAMW);
+	} else {
+		optim = nullptr;
+		fastAdamSupported = false;
+		fastAdamIsAdamW = false;
+	}
+	fastBeta1 = config.adamBeta1;
+	fastBeta2 = config.adamBeta2;
+	fastEps = config.adamEps;
+	fastWeightDecay = config.weightDecay;
 }
 
 const GGL::CPUKernels::PackedMLP& GGL::Model::GetOrBuildPackedMLP() {
@@ -233,7 +286,7 @@ GGL::CPUKernels::TrainMLPView& GGL::Model::GetOrBuildTrainView() {
 }
 
 void GGL::Model::EnsureFastAdamCache() {
-	if (fastAdamBuilt || !fastAdamSupported)
+	if (fastAdamBuilt || !fastAdamSupported || !optim)
 		return;
 
 	auto& groups = optim->param_groups();
@@ -366,7 +419,37 @@ torch::Tensor GGL::Model::Forward(torch::Tensor input, bool halfPrec) {
 	if (input.scalar_type() != torch::kFloat32)
 		input = input.to(torch::kFloat32);
 #ifdef RG_CUDA_SUPPORT
-	CudaAmpScope ampGuard(halfPrec && device.is_cuda());
+	const bool useAmp = halfPrec && device.is_cuda();
+	if (useAmp && config.addOutputLayer && seq->size() > 1) {
+		const int numMods = (int)seq->size();
+		if (auto* outLin = dynamic_cast<torch::nn::LinearImpl*>(seq->ptr(numMods - 1).get())) {
+			torch::Tensor h = input;
+			{
+				CudaAmpScope ampGuard(true);
+				for (int i = 0; i < numMods - 1; i++) {
+					auto mod = seq->ptr(i);
+					if (auto* lin = dynamic_cast<torch::nn::LinearImpl*>(mod.get()))
+						h = lin->forward(h);
+					else if (auto* ln = dynamic_cast<torch::nn::LayerNormImpl*>(mod.get()))
+						h = ln->forward(h);
+					else if (auto* relu = dynamic_cast<torch::nn::ReLUImpl*>(mod.get()))
+						h = relu->forward(h);
+					else if (auto* lrelu = dynamic_cast<torch::nn::LeakyReLUImpl*>(mod.get()))
+						h = lrelu->forward(h);
+					else if (auto* sig = dynamic_cast<torch::nn::SigmoidImpl*>(mod.get()))
+						h = sig->forward(h);
+					else if (auto* th = dynamic_cast<torch::nn::TanhImpl*>(mod.get()))
+						h = th->forward(h);
+					else
+						RG_ERR_CLOSE("Model::Forward: Unsupported module inside AMP Sequential");
+				}
+			}
+			if (h.scalar_type() != torch::kFloat32)
+				h = h.to(torch::kFloat32);
+			return outLin->forward(h);
+		}
+	}
+	CudaAmpScope ampGuard(useAmp);
 #else
 	(void)halfPrec;
 #endif
@@ -387,6 +470,8 @@ std::vector<std::vector<int64_t>> GetSeqShapes(torch::nn::Sequential& seq) {
 void GGL::Model::SetOptimLR(float newLR) {
 	RG_NO_GRAD;
 	currentLR = newLR;
+	if (!optim)
+		return;
 	SetOptimizerLR(optim, config.optimType, newLR);
 	if (fastLrTensor.defined())
 		fastLrTensor.fill_(newLR);
@@ -398,7 +483,8 @@ void GGL::Model::ZeroGrads(bool setToNone) {
 		if (device.is_cpu()) {
 			for (const auto& g : fastGrads) {
 				if (!g.defined()) {
-					optim->zero_grad(false);
+					if (optim)
+						optim->zero_grad(false);
 					return;
 				}
 				std::memset(g.data_ptr<float>(), 0, (size_t)g.numel() * sizeof(float));
@@ -410,10 +496,122 @@ void GGL::Model::ZeroGrads(bool setToNone) {
 		return;
 #endif
 	}
-	optim->zero_grad(setToNone);
+	if (optim) {
+		optim->zero_grad(setToNone);
+	} else {
+		for (auto& p : this->parameters()) {
+			if (!p.grad().defined())
+				continue;
+			if (setToNone)
+				p.mutable_grad() = torch::Tensor();
+			else
+				p.mutable_grad().zero_();
+		}
+	}
+}
+
+void GGL::Model::StepOptimCPUWithGradScale(float gradScale) {
+	if (!optim || !device.is_cpu())
+		return;
+	if (fastAdamSupported) {
+		EnsureFastAdamCache();
+		if (fastAdamBuilt) {
+			for (size_t i = 0; i < fastAdamEntries.size(); i++) {
+				FastAdamEntry& e = fastAdamEntries[i];
+				const torch::Tensor& g = e.param.grad();
+				if (!g.defined())
+					continue;
+				int64_t stepVal = 0;
+				if (fastAdamIsAdamW) {
+					auto* st = static_cast<torch::optim::AdamWParamState*>(e.statePtr);
+					stepVal = st->step() + 1;
+					st->step(stepVal);
+				} else {
+					auto* st = static_cast<torch::optim::AdamParamState*>(e.statePtr);
+					stepVal = st->step() + 1;
+					st->step(stepVal);
+				}
+				CPUKernels::FusedAdamStepCPU(
+					e.param.data_ptr<float>(),
+					g.const_data_ptr<float>(),
+					e.mPtr,
+					e.vPtr,
+					e.numel,
+					currentLR,
+					fastBeta1,
+					fastBeta2,
+					fastEps,
+					fastWeightDecay,
+					fastAdamIsAdamW,
+					(double)stepVal,
+					gradScale
+				);
+			}
+			cpuWeightVersion++;
+			return;
+		}
+	}
+	if (gradScale != 1.0f) {
+		for (auto& p : this->parameters()) {
+			const auto& g = p.grad();
+			if (g.defined())
+				CPUKernels::ScaleTensorAVX2(g.data_ptr<float>(), g.numel(), gradScale);
+		}
+	}
+	optim->step();
+	cpuWeightVersion++;
+}
+
+bool GGL::Model::RescaleOutputLayer(float alpha, bool rescaleAdam) {
+	if (!config.addOutputLayer || !std::isfinite(alpha) || alpha <= 0.0f || alpha == 1.0f)
+		return false;
+	torch::nn::LinearImpl* outLin = nullptr;
+	for (int i = (int)seq->size() - 1; i >= 0; i--) {
+		if (auto* lin = dynamic_cast<torch::nn::LinearImpl*>(seq->ptr(i).get())) {
+			outLin = lin;
+			break;
+		}
+	}
+	if (!outLin)
+		return false;
+
+	RG_NO_GRAD;
+	outLin->weight.mul_(alpha);
+	if (outLin->bias.defined())
+		outLin->bias.mul_(alpha);
+
+	if (rescaleAdam && optim) {
+		const float alphaSq = alpha * alpha;
+		auto& stateMap = optim->state();
+		auto rescaleParamState = [&](const torch::Tensor& p) {
+			if (!p.defined())
+				return;
+			auto it = stateMap.find(p.unsafeGetTensorImpl());
+			if (it == stateMap.end())
+				return;
+			if (auto* st = dynamic_cast<torch::optim::AdamParamState*>(it->second.get())) {
+				if (st->exp_avg().defined())
+					st->exp_avg().mul_(alpha);
+				if (st->exp_avg_sq().defined())
+					st->exp_avg_sq().mul_(alphaSq);
+			} else if (auto* stw = dynamic_cast<torch::optim::AdamWParamState*>(it->second.get())) {
+				if (stw->exp_avg().defined())
+					stw->exp_avg().mul_(alpha);
+				if (stw->exp_avg_sq().defined())
+					stw->exp_avg_sq().mul_(alphaSq);
+			}
+		};
+		rescaleParamState(outLin->weight);
+		if (outLin->bias.defined())
+			rescaleParamState(outLin->bias);
+	}
+	cpuWeightVersion++;
+	return true;
 }
 
 void GGL::Model::StepOptim(std::optional<torch::Tensor> foundInf) {
+	if (!optim)
+		return;
 	if (fastAdamSupported) {
 		EnsureFastAdamCache();
 		if (fastAdamBuilt) {
@@ -511,7 +709,7 @@ void GGL::Model::Save(std::filesystem::path folder, bool saveOptim) {
 	}
 	std::filesystem::rename(tmpPath, path);
 
-	if (saveOptim) {
+	if (saveOptim && optim) {
 		SyncCudaStepCountsToOptim();
 		std::filesystem::path optimPath = GetOptimSavePath(folder);
 		std::filesystem::path tmpOptimPath = optimPath;
@@ -581,7 +779,7 @@ void GGL::Model::Load(std::filesystem::path folder, bool allowNotExist, bool loa
 		RG_ERR_CLOSE(stream.str());
 	}
 
-	if (loadOptim) {
+	if (loadOptim && optim) {
 		std::filesystem::path optimPath = GetOptimSavePath(folder);
 		if (std::filesystem::exists(optimPath)) {
 			std::ifstream testStream = std::ifstream(optimPath, std::istream::ate | std::ios::binary);
@@ -589,6 +787,7 @@ void GGL::Model::Load(std::filesystem::path folder, bool allowNotExist, bool loa
 				torch::serialize::InputArchive optimArchive;
 				optimArchive.load_from(optimPath.string(), device);
 				optim->load(optimArchive);
+				SetOptimizerHyperparams(optim, config);
 
 				for (auto& kv : optim->state()) {
 					if (auto* adamState = dynamic_cast<torch::optim::AdamParamState*>(kv.second.get())) {
@@ -646,10 +845,29 @@ void GGL::Model::CopyParamsInto(torch::Tensor& dst) const {
 		total += p.numel();
 	if (!dst.defined() || dst.numel() != total || dst.device() != device || dst.scalar_type() != torch::kFloat32)
 		dst = torch::empty({ total }, torch::TensorOptions().dtype(torch::kFloat32).device(device));
+#ifdef RG_CUDA_SUPPORT
+	if (device.is_cuda() && !params.empty()) {
+		std::vector<torch::Tensor> dstViews;
+		dstViews.reserve(params.size());
+		int64_t offset = 0;
+		for (const auto& p : params) {
+			const int64_t n = p.numel();
+			dstViews.push_back(dst.narrow(0, offset, n).view(p.sizes()));
+			offset += n;
+		}
+		at::_foreach_copy_(dstViews, params, /*non_blocking=*/true);
+		return;
+	}
+#endif
+	float* dstPtr = dst.is_cpu() ? dst.data_ptr<float>() : nullptr;
 	int64_t offset = 0;
 	for (const auto& p : params) {
 		const int64_t n = p.numel();
-		dst.slice(0, offset, offset + n).copy_(p.reshape({ n }));
+		if (dstPtr && p.is_cpu() && p.is_contiguous()) {
+			std::memcpy(dstPtr + offset, p.const_data_ptr<float>(), (size_t)n * sizeof(float));
+		} else {
+			dst.narrow(0, offset, n).copy_(p.reshape({ n }));
+		}
 		offset += n;
 	}
 }

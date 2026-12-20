@@ -1050,7 +1050,7 @@ namespace RLGC {
 				return 0.f;
 			}
 
-			if (detail::IsOnWallPopSurface(player, kMinWallZ, kMaxWallZ)) {
+			if (detail::IsOnWallPopSurface(player, minBallFloorZ, kMaxWallZ)) {
 				const Vec horizNormal(player.rotMat.up.x, player.rotMat.up.y, 0.f);
 				if (horizNormal.LengthSq() > 1e-4f) {
 					entry.inwardNormal = horizNormal.Normalized();
@@ -1070,7 +1070,7 @@ namespace RLGC {
 					player,
 					state,
 					entry.inwardNormal,
-					kMinWallZ,
+					minBallFloorZ,
 					kMaxWallZ,
 					kMinInwardSpeed,
 					kPeakInwardSpeed

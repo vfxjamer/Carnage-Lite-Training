@@ -34,6 +34,29 @@ namespace GGL {
 			}
 		}
 
+		// Exact Chan parallel Welford merge of an entire batch summary (count, mean, M2 = sum((x - mean)^2)).
+		void IncrementBatchStats(int64_t batchCount, double batchMean, double batchM2) {
+			if (batchCount <= 0 || !std::isfinite(batchMean) || !std::isfinite(batchM2) || batchM2 < 0.0)
+				return;
+			if (count == 0) {
+				runningMean = batchMean;
+				runningVariance = batchM2;
+				count = batchCount;
+			} else {
+				const double cA = (double)count;
+				const double cB = (double)batchCount;
+				const double cTot = cA + cB;
+				const double delta = batchMean - runningMean;
+				runningMean += delta * (cB / cTot);
+				runningVariance += batchM2 + delta * delta * (cA * cB / cTot);
+				count += batchCount;
+			}
+			if (maxCount > 1 && count > maxCount) {
+				runningVariance *= (double)(maxCount - 1) / (double)(count - 1);
+				count = maxCount;
+			}
+		}
+
 		void Reset() {
 			*this = WelfordStat();
 		}
@@ -45,14 +68,14 @@ namespace GGL {
 			return runningMean;
 		}
 
-		double GetSTD() const {
+		double GetSTD(double minStd = 1e-6) const {
 			if (count < 2)
 				return 1;
 
 			double curVar = runningVariance / (count - 1);
 			if (curVar <= 0.0 || !std::isfinite(curVar))
 				curVar = 1.0;
-			return std::max(1e-6, sqrt(curVar));
+			return std::max(minStd, sqrt(curVar));
 		}
 
 		nlohmann::json ToJSON() const {

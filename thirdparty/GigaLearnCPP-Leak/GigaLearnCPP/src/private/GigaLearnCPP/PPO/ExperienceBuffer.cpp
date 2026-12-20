@@ -164,32 +164,35 @@ void GGL::ExperienceBuffer::FillMinibatch(
 }
 
 GGL::ExperienceTensors GGL::ExperienceBuffer::_GetSamples(const int64_t* indices, size_t size) const {
-	Tensor tIndices = torch::tensor(IList(indices, indices + size));
+	Tensor tIndices = torch::tensor(IList(indices, indices + size), torch::TensorOptions().dtype(torch::kInt64));
+	if (device.is_cuda())
+		tIndices = tIndices.to(device);
 	ExperienceTensors result;
-	result.states       = torch::index_select(data.states, 0, tIndices);
-	result.actions      = torch::index_select(data.actions, 0, tIndices);
-	result.logProbs     = torch::index_select(data.logProbs, 0, tIndices);
-	result.targetValues = torch::index_select(data.targetValues, 0, tIndices);
-	result.actionMasks  = torch::index_select(data.actionMasks, 0, tIndices);
-	result.advantages   = torch::index_select(data.advantages, 0, tIndices);
+	result.states       = torch::index_select(active.flatStates, 0, tIndices);
+	result.actions      = torch::index_select(active.flatActions, 0, tIndices);
+	result.logProbs     = torch::index_select(active.flatLogProbs, 0, tIndices);
+	result.targetValues = torch::index_select(active.flatTargetValues, 0, tIndices);
+	result.actionMasks  = torch::index_select(active.flatActionMasks, 0, tIndices);
+	result.advantages   = torch::index_select(active.flatAdvantages, 0, tIndices);
+	if (data.values.defined() && active.totalSteps > 0)
+		result.values = torch::index_select(data.values.slice(0, 0, active.totalSteps), 0, tIndices);
 	return result;
 }
 
 std::vector<GGL::ExperienceTensors> GGL::ExperienceBuffer::GetAllBatchesShuffled(int64_t batchSize, bool overbatching) {
 	RG_NO_GRAD;
-	size_t expSize = data.states.size(0);
-	int64_t* indices = new int64_t[expSize];
-	std::iota(indices, indices + expSize, 0);
-	std::shuffle(indices, indices + expSize, rng);
+	const int64_t expSize = active.totalSteps > 0 ? active.totalSteps : data.states.size(0);
+	std::vector<int64_t> indices((size_t)expSize);
+	std::iota(indices.begin(), indices.end(), 0);
+	std::shuffle(indices.begin(), indices.end(), rng);
 
 	std::vector<ExperienceTensors> result;
-	for (int64_t startIdx = 0; startIdx + batchSize <= (int64_t)expSize; startIdx += batchSize) {
+	for (int64_t startIdx = 0; startIdx + batchSize <= expSize; startIdx += batchSize) {
 		int64_t curBatchSize = batchSize;
-		if (startIdx + batchSize * 2 > (int64_t)expSize && overbatching)
-			curBatchSize = (int64_t)expSize - startIdx;
-		result.push_back(_GetSamples(indices + startIdx, curBatchSize));
+		if (startIdx + batchSize * 2 > expSize && overbatching)
+			curBatchSize = expSize - startIdx;
+		result.push_back(_GetSamples(indices.data() + startIdx, (size_t)curBatchSize));
 	}
 
-	delete[] indices;
 	return result;
 }

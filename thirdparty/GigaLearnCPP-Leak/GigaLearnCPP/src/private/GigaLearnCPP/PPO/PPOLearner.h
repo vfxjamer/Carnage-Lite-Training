@@ -42,7 +42,9 @@ namespace GGL {
 			int obsSize, int numActions,
 			PartialModelConfig sharedHeadConfig, PartialModelConfig policyConfig, PartialModelConfig criticConfig,
 			torch::Device device,
-			ModelSet& outModels
+			ModelSet& outModels,
+			bool allocateOptim = true,
+			bool useOrthogonalInit = false
 		);
 
 		void InferActions(torch::Tensor obs, torch::Tensor actionMasks, torch::Tensor* outActions, torch::Tensor* outLogProbs, ModelSet* models = NULL);
@@ -98,6 +100,7 @@ namespace GGL {
 		void SetPolicyTemperature(float temp);
 		void SetEntropyScale(float scale);
 		void SetLearningRates(float policyLR, float criticLR);
+		bool RescaleCriticOutput(float alpha);
 		ModelSet GetPolicyModels();
 
 #ifdef RG_CUDA_SUPPORT
@@ -113,6 +116,7 @@ namespace GGL {
 			torch::Tensor staticLogProbs;
 			torch::Tensor staticValues;
 			torch::Tensor gpuInvTemp;
+			torch::Tensor gpuRngCounter;
 			float appliedInvTemp = 0.0f;
 			// Reusable per-group staging for oldVersion path
 			torch::Tensor oldStagingRew;
@@ -172,6 +176,8 @@ namespace GGL {
 		Model* sharedModel_ = nullptr;
 		Model* policyModel_ = nullptr;
 		Model* criticModel_ = nullptr;
+		bool hasPrevParamsSnapshot_ = false;
+		int64_t identityPermTotalSteps_ = -1;
 		std::vector<float> cpuScratchA_, cpuScratchB_, cpuSharedOut_, cpuLogits_, cpuSoftmaxRow_;
 
 		void EnsureCPUMinibatchBuffers(int64_t miniBatchSize);
@@ -233,7 +239,6 @@ namespace GGL {
 		torch::Tensor staticTrainMbIndices;
 		torch::Tensor
 			accEntropy,
-			accRatio,
 			accPolicyLoss,
 			accCriticLoss,
 			accGuidingLoss,
