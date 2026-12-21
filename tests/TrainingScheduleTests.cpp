@@ -1,5 +1,6 @@
 #include "TrainingSchedule.h"
 
+#include <cmath>
 #include <iostream>
 
 #define CHECK(expression) do { \
@@ -91,5 +92,16 @@ int main() {
 	CHECK(ScheduledEntropyScale(20'000'000'000ULL) < kEntropyScaleStart);
 	CHECK(ScheduledEntropyScale(kEntropyDecayEndTimesteps) == kEntropyScaleEnd);
 	CHECK(ScheduledEntropyScale(40'000'000'000ULL) == kEntropyScaleEnd);
+
+	CHECK(kTeamSpiritRampStartTimesteps == 20'080'000'000ULL);
+	CHECK(kTeamSpiritRampLengthTimesteps == 7'500'000'000ULL);
+	CHECK(kTeamSpiritRampEndTimesteps == 27'580'000'000ULL);
+	CHECK(kTeamSpiritStart == 0.2f);
+	CHECK(kTeamSpiritEnd == 0.6f);
+	CHECK(ScheduledTeamSpirit(18'000'000'000ULL) == 0.2f);
+	CHECK(ScheduledTeamSpirit(20'080'000'000ULL) == 0.2f);
+	CHECK(std::abs(ScheduledTeamSpirit(23'830'000'000ULL) - 0.4f) < 1e-6f);
+	CHECK(ScheduledTeamSpirit(27'580'000'000ULL) == 0.6f);
+	CHECK(ScheduledTeamSpirit(50'000'000'000ULL) == 0.6f);
 	return 0;
 }

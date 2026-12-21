@@ -86,12 +86,15 @@ namespace {
 		bool hasPolicyLROverride = false;
 		bool hasPolicyTempOverride = false;
 		bool hasEntropyScaleOverride = false;
+		bool hasTeamSpiritOverride = false;
+		float teamSpiritOverride = 0.f;
 		std::filesystem::path rewardMetricsPath;
 		bool writeCsvMetrics = false;
 		uint64_t rewardMetricsInterval = Carnage::Training::kRewardMetricsIntervalTimesteps;
 		Carnage::Metrics::RewardIntervalAccumulator rewardMetrics;
 		std::vector<std::vector<ArenaCachedMetric>> arenaMetrics;
 		std::vector<PendingArenaStepRecord> pendingArenaRecords;
+		std::vector<ZeroSumReward*> zeroSumRewards;
 	} runtime;
 
 	const char* ModeName(Carnage::Training::GameMode mode) {
@@ -373,16 +376,28 @@ namespace {
 		return startStep;
 	}
 
+	void UpdateTeamSpirit(float value) {
+		for (ZeroSumReward* zs : runtime.zeroSumRewards)
+			zs->SetTeamSpirit(value);
+	}
+
 	void InitArenaMetricCache(Learner* learner) {
 		const size_t numArenas = learner->envSet->arenas.size();
 		runtime.arenaMetrics.assign(numArenas, {});
 		runtime.pendingArenaRecords.assign(numArenas, {});
+		runtime.zeroSumRewards.clear();
 		for (size_t i = 0; i < numArenas; i++) {
 			auto& dst = runtime.arenaMetrics[i];
 			const auto& rewVec = learner->envSet->rewards[i];
 			dst.reserve(rewVec.size());
 			for (const auto& weighted : rewVec) {
 				auto* metric = dynamic_cast<EpisodeMetricReward*>(weighted.reward);
+				if (metric) {
+					if (auto* zs = dynamic_cast<ZeroSumReward*>(metric->Child()))
+						runtime.zeroSumRewards.push_back(zs);
+				} else if (auto* zs = dynamic_cast<ZeroSumReward*>(weighted.reward)) {
+					runtime.zeroSumRewards.push_back(zs);
+				}
 				if (!metric)
 					continue;
 				ArenaCachedMetric cached;
@@ -641,9 +656,12 @@ int main(int argc, char* argv[]) {
 			? numGames
 			: static_cast<int>(std::lround(static_cast<double>(numGames) * 0.4)));
 	const int num2v2Arenas = numGames - num1v1Arenas;
-	const float teamSpirit = teamSpiritOverride.value_or(num2v2Arenas > 0 ? 1.0f : 0.0f);
-
 	const uint64_t latestCheckpoint = FindLatestCheckpointStep(saveDir);
+	runtime.hasTeamSpiritOverride = teamSpiritOverride.has_value();
+	runtime.teamSpiritOverride = teamSpiritOverride.value_or(0.f);
+	const float teamSpirit = runtime.hasTeamSpiritOverride
+		? runtime.teamSpiritOverride
+		: Carnage::Training::ScheduledTeamSpirit(latestCheckpoint);
 	runtime.mode = (requestedMode == "2v2")
 		? Carnage::Training::GameMode::TwoVTwo
 		: Carnage::Training::GameMode::OneVOne;
@@ -799,7 +817,9 @@ int main(int argc, char* argv[]) {
 		config.writeCsvMetrics = resolvedWriteCsv;
 		config.savePolicyVersions = true;
 		config.skillTracker.enabled = true;
-		config.skillTracker.numArenas = 5;
+		config.skillTracker.num1v1Arenas = 5;
+		config.skillTracker.num2v2Arenas = 5;
+		config.skillTracker.numArenas = 10;
 		config.skillTracker.simTime = 300.f;
 		config.skillTracker.maxSimTime = 300.f;
 		config.skillTracker.ratingInc = 16.f;
@@ -807,14 +827,8 @@ int main(int argc, char* argv[]) {
 		config.skillTracker.deterministic = true;
 		config.skillTracker.updateOnNewVersion = true;
 		config.skillTracker.evalTimestepInterval = Carnage::Training::kEvalTimesteps;
-		tieredConfig.writeCsv = resolvedWriteCsv;
 		if (tieredConfig.enabled) {
-			tieredConfig.meshesPath = meshesPath;
-			config.skillTracker.initialRating = 450.f;
-			config.skillTracker.runSelfPlayWithExternal = true;
-			config.skillTracker.externalEvaluator = [tieredConfig](const GGL::ExternalSkillEvalRequest& req) {
-				return Carnage::Eval::RunTieredExternalEval(tieredConfig, req);
-			};
+			RG_LOG("Note: RLBot v5 external tiered ELO is disabled; using built-in GGL 1v1 and 2v2 ratings only.");
 		}
 
 		const auto phaseSettings = GetPhaseSettings(activePhase);
@@ -853,7 +867,18 @@ int main(int argc, char* argv[]) {
 		Learner learner(envCreateFunc, config);
 		InitArenaMetricCache(&learner);
 		learner.SetFusedStepHooks(RecordArenaStepHook, FusedStepCallback);
+		learner.SetBeforeIterCallback([](Learner*, uint64_t totalTimesteps, Report& report) {
+			const float targetTeamSpirit = runtime.hasTeamSpiritOverride
+				? runtime.teamSpiritOverride
+				: Carnage::Training::ScheduledTeamSpirit(totalTimesteps);
+			UpdateTeamSpirit(targetTeamSpirit);
+			report["Training/TeamSpirit"] = targetTeamSpirit;
+		});
 		runtime.countedTimesteps = learner.totalTimesteps;
+		const float activeTeamSpirit = runtime.hasTeamSpiritOverride
+			? runtime.teamSpiritOverride
+			: Carnage::Training::ScheduledTeamSpirit(runtime.countedTimesteps);
+		UpdateTeamSpirit(activeTeamSpirit);
 		const uint64_t startIterations = learner.totalIterations;
 		if (activePhase == 2) {
 			if (!runtime.hasPolicyTempOverride)
@@ -868,11 +893,11 @@ int main(int argc, char* argv[]) {
 		RG_LOG("Policy + critic parameters: " << parameterCount
 			<< " | entropyScale: " << learner.config.ppo.entropyScale
 			<< " | policyTemp: " << learner.config.ppo.policyTemperature
+			<< " | teamSpirit: " << activeTeamSpirit
+			<< (runtime.hasTeamSpiritOverride ? " (override)" : " (scheduled)")
+			<< " | zeroSumWrappers: " << runtime.zeroSumRewards.size()
 			<< " | wandb: " << (config.sendMetrics && !config.renderMode ? config.metricsProjectName : "off"));
-		RG_LOG("Checkpoint ELO: every 75,000,000 timesteps; "
-			<< (tieredConfig.enabled
-				? ("parallel Tiered RLBot v5 (Silver -> SSL, " + std::to_string(tieredConfig.gamesPerBot) + " games/bot) + built-in GPU 1v1 self-play (5x 300s).")
-				: "fast GPU 1v1 self-play ELO (5x 300s matches)."));
+		RG_LOG("Checkpoint ELO: every 75,000,000 timesteps; built-in GGL self-play ratings (5x 300s 1v1 + 5x 300s 2v2, separate W&B metrics).");
 		RG_LOG("Reward metrics sink: " << (runtime.writeCsvMetrics ? runtime.rewardMetricsPath.string() : "W&B only (CSV disabled)"));
 
 		learner.Start();

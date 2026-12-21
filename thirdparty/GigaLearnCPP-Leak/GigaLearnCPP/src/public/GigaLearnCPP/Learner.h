@@ -10,6 +10,7 @@ namespace GGL {
 
 	typedef std::function<void(class Learner*, const std::vector<RLGC::GameState>& states, Report& report)> StepCallbackFn;
 	typedef std::function<void(class Learner*, int64_t stepTimesteps, Report& report)> FusedStepCallbackFn;
+	typedef std::function<void(class Learner*, uint64_t totalTimesteps, Report& report)> BeforeIterCallbackFn;
 
 	// https://github.com/AechPro/rlgym-ppo/blob/main/rlgym_ppo/learner.py
 	class RG_IMEXPORT Learner {
@@ -39,9 +40,11 @@ namespace GGL {
 
 		StepCallbackFn stepCallback = NULL;
 		FusedStepCallbackFn fusedStepCallback = NULL;
+		BeforeIterCallbackFn beforeIterCallback = NULL;
 
 		Learner(RLGC::EnvCreateFn envCreateFunc, LearnerConfig config, StepCallbackFn stepCallback = NULL);
 		void SetFusedStepHooks(RLGC::PostStepArenaHookFn arenaHook, FusedStepCallbackFn postStepFn);
+		void SetBeforeIterCallback(BeforeIterCallbackFn cb);
 		void Start();
 		uint64_t GetModelParameterCount() const;
 		void SetPolicyTemperature(float temp);

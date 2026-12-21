@@ -148,6 +148,27 @@ namespace Carnage::Training {
 	inline constexpr float kPhase2PolicyLR = 1.5e-4f;
 	inline constexpr float kPhase2EarlyCriticLR = 2.0e-4f;
 
+	inline constexpr std::uint64_t kTeamSpiritRampStartTimesteps = 20'080'000'000ULL;
+	inline constexpr std::uint64_t kTeamSpiritRampLengthTimesteps = 7'500'000'000ULL;
+	inline constexpr std::uint64_t kTeamSpiritRampEndTimesteps =
+		kTeamSpiritRampStartTimesteps + kTeamSpiritRampLengthTimesteps;
+	inline constexpr float kTeamSpiritStart = 0.2f;
+	inline constexpr float kTeamSpiritEnd = 0.6f;
+
+	/// Linearly ramps team spirit from 0.2 to 0.6 over [20.08B, 27.58B] total timesteps, holding outside.
+	constexpr float ScheduledTeamSpirit(std::uint64_t totalTimesteps) {
+		if (totalTimesteps <= kTeamSpiritRampStartTimesteps)
+			return kTeamSpiritStart;
+		if (totalTimesteps >= kTeamSpiritRampEndTimesteps)
+			return kTeamSpiritEnd;
+		const double progress = static_cast<double>(totalTimesteps - kTeamSpiritRampStartTimesteps)
+			/ static_cast<double>(kTeamSpiritRampLengthTimesteps);
+		return static_cast<float>(
+			static_cast<double>(kTeamSpiritStart)
+			+ (static_cast<double>(kTeamSpiritEnd) - static_cast<double>(kTeamSpiritStart)) * progress
+		);
+	}
+
 	/// Computes the Phase 2 policy temperature linearly ramped over [kPhase2TempRampStartTimesteps, kPhase2TempRampEndTimesteps].
 	constexpr float Phase2PolicyTemperature(std::uint64_t totalTimesteps) {
 		if (totalTimesteps <= kPhase2TempRampStartTimesteps)

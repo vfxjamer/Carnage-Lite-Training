@@ -25,6 +25,8 @@ void RLGC::ZeroSumReward::GetAllRewardsInto(const GameState& state, bool final, 
 	for (int i = 0; i < 2; i++)
 		avgTeamRewards[i] /= RS_MAX(teamCounts[i], 1);
 
+	const float curTeamSpirit = teamSpirit.load(std::memory_order_acquire);
+
 	for (int i = 0; i < numPlayers; i++) {
 		int teamIdx = (int)state.players[i].team;
 		if (teamIdx < 0 || teamIdx > 1) {
@@ -32,8 +34,8 @@ void RLGC::ZeroSumReward::GetAllRewardsInto(const GameState& state, bool final, 
 			continue;
 		}
 		outRewards[i] =
-			tlLastRewards[i] * (1 - teamSpirit)
-			+ (avgTeamRewards[teamIdx] * teamSpirit)
+			tlLastRewards[i] * (1.f - curTeamSpirit)
+			+ (avgTeamRewards[teamIdx] * curTeamSpirit)
 			- (avgTeamRewards[1 - teamIdx] * opponentScale);
 	}
 }

@@ -169,7 +169,34 @@ GGL::PolicyVersionManager::PolicyVersionManager(
 
 	if (skill.config.enabled && (!skill.config.externalEvaluator || skill.config.runSelfPlayWithExternal)) {
 		RLGC::EnvSetConfig skillEnvSetConfig = envSetConfig;
-		skillEnvSetConfig.numArenas = skill.config.numArenas;
+		const int n1v1 = std::max(0, skill.config.num1v1Arenas);
+		const int n2v2 = std::max(0, skill.config.num2v2Arenas);
+		if (n1v1 > 0 || n2v2 > 0) {
+			skillEnvSetConfig.numArenas = n1v1 + n2v2;
+			skillEnvSetConfig.envCreateFn = [baseFn = envSetConfig.envCreateFn, n1v1](int idx) -> RLGC::EnvCreateResult {
+				RLGC::EnvCreateResult res = baseFn(idx);
+				const int targetPerTeam = (idx < n1v1) ? 1 : 2;
+				int blueCount = 0, orangeCount = 0;
+				if (res.arena) {
+					for (auto* car : res.arena->_carsVec) {
+						if (car->team == Team::BLUE) blueCount++;
+						else if (car->team == Team::ORANGE) orangeCount++;
+					}
+				}
+				if (!res.arena || blueCount != targetPerTeam || orangeCount != targetPerTeam) {
+					const GameMode gm = res.arena ? res.arena->gameMode : GameMode::SOCCAR;
+					delete res.arena;
+					res.arena = Arena::Create(gm);
+					for (int p = 0; p < targetPerTeam; p++) {
+						res.arena->AddCar(Team::BLUE);
+						res.arena->AddCar(Team::ORANGE);
+					}
+				}
+				return res;
+			};
+		} else {
+			skillEnvSetConfig.numArenas = skill.config.numArenas;
+		}
 		skill.envSet = new RLGC::EnvSet(skillEnvSetConfig);
 		// Free original setters/terminal conditions/rewards (deduplicated) before replacing with skill tracker objects
 		{
@@ -821,82 +848,77 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 	}
 
 	const double evalSeconds = evalTimer.Elapsed();
-	const std::string modeName = SkillRating::GetModeName(skill.envSet->state.gameStates[0]);
-	const std::string selfPlayModeKey = hasExternal ? ("SelfPlay_" + modeName) : modeName;
-	const std::string selfPlayEloKey = hasExternal ? "SelfPlay_ELO" : "ELO";
-	const float prevCombinedElo = GetOrInitCombinedElo(skill.curRatings, selfPlayEloKey, selfPlayModeKey);
-	GetOrInitCombinedElo(oldVersion.ratings, selfPlayEloKey, selfPlayModeKey);
-	const float prevRating = skill.curRatings.GetRating(selfPlayModeKey, skill.config.initialRating);
 
-	int wins = 0, draws = 0, losses = 0;
-	int totalNewGoals = 0, totalOldGoals = 0;
+	struct ModeEvalBucket {
+		int arenas = 0;
+		int wins = 0;
+		int draws = 0;
+		int losses = 0;
+		int goalsFor = 0;
+		int goalsAgainst = 0;
+		float prevRating = 0.f;
+		float newRating = 0.f;
+	};
+	std::map<std::string, ModeEvalBucket> modeBuckets;
 	for (size_t i = 0; i < numArenas; i++) {
-		totalNewGoals += matchNewGoals[i];
-		totalOldGoals += matchOldGoals[i];
+		const std::string arenaMode = SkillRating::GetModeName(skill.envSet->state.gameStates[i]);
+		const std::string ratingKey = hasExternal ? ("SelfPlay_" + arenaMode) : arenaMode;
+		auto [it, inserted] = modeBuckets.emplace(ratingKey, ModeEvalBucket{});
+		auto& b = it->second;
+		if (inserted)
+			b.prevRating = skill.curRatings.GetRating(ratingKey, skill.config.initialRating);
+
+		b.arenas++;
+		b.goalsFor += matchNewGoals[i];
+		b.goalsAgainst += matchOldGoals[i];
 
 		float matchScore = 0.5f;
 		if (matchNewGoals[i] > matchOldGoals[i]) {
-			wins++;
+			b.wins++;
 			matchScore = 1.0f;
 		} else if (matchNewGoals[i] < matchOldGoals[i]) {
-			losses++;
+			b.losses++;
 			matchScore = 0.0f;
 		} else {
-			draws++;
+			b.draws++;
 		}
 
-		{
-			float& newR = skill.curRatings.GetRating(selfPlayModeKey, skill.config.initialRating);
-			float& oldR = oldVersion.ratings.GetRating(selfPlayModeKey, skill.config.initialRating);
-			float expDelta = (oldR - newR) / 400.0f;
-			float expected = 1.0f / (powf(10.0f, expDelta) + 1.0f);
-			newR += skill.config.ratingInc * (matchScore - expected);
-			oldR += skill.config.ratingInc * (expected - matchScore);
-		}
-
-		{
-			float& newElo = skill.curRatings.data[selfPlayEloKey];
-			float& oldElo = oldVersion.ratings.data[selfPlayEloKey];
-			float expDelta = std::clamp((oldElo - newElo) / 400.0f, -10.0f, 10.0f);
-			float expected = 1.0f / (powf(10.0f, expDelta) + 1.0f);
-			newElo = ClampCombinedElo(newElo + kCombinedEloK * (matchScore - expected));
-			oldElo = ClampCombinedElo(oldElo + kCombinedEloK * (expected - matchScore));
-		}
+		float& newR = skill.curRatings.GetRating(ratingKey, skill.config.initialRating);
+		float& oldR = oldVersion.ratings.GetRating(ratingKey, skill.config.initialRating);
+		float expDelta = std::clamp((oldR - newR) / 400.0f, -10.0f, 10.0f);
+		float expected = 1.0f / (powf(10.0f, expDelta) + 1.0f);
+		newR += skill.config.ratingInc * (matchScore - expected);
+		oldR += skill.config.ratingInc * (expected - matchScore);
+		b.newRating = newR;
 	}
 
-	const float newRating = skill.curRatings.GetRating(selfPlayModeKey, skill.config.initialRating);
-	const float delta = newRating - prevRating;
-	const float newCombinedElo = ClampCombinedElo(skill.curRatings.data[selfPlayEloKey]);
-	const float combinedDelta = newCombinedElo - prevCombinedElo;
-	const float winRate = (float)(wins + 0.5f * draws) / (float)numArenas;
-	const float goalDiff = (float)(totalNewGoals - totalOldGoals) / (float)numArenas;
-	if (!hasExternal && modeName == "1v1")
-		skill.lastRankName = RankFrom1v1Elo(newRating);
+	for (const auto& [ratingKey, b] : modeBuckets) {
+		const float delta = b.newRating - b.prevRating;
+		const float winRate = (float)(b.wins + 0.5f * b.draws) / (float)b.arenas;
+		const float goalDiff = (float)(b.goalsFor - b.goalsAgainst) / (float)b.arenas;
+		if (!hasExternal && ratingKey == "1v1")
+			skill.lastRankName = RankFrom1v1Elo(b.newRating);
 
-	std::stringstream ratingLine;
-	ratingLine << selfPlayEloKey << " = " << std::fixed << std::setprecision(1) << newCombinedElo << "/3000";
-	if (combinedDelta != 0.0f)
-		ratingLine << " (" << (combinedDelta >= 0.0f ? "+" : "") << std::setprecision(2) << combinedDelta << ")";
-	ratingLine << " | " << selfPlayModeKey << " = " << std::setprecision(1) << newRating;
-	if (modeName == "1v1")
-		ratingLine << " [" << RankFrom1v1Elo(newRating) << "]";
-	if (delta != 0.0f)
-		ratingLine << " (" << (delta >= 0.0f ? "+" : "") << std::setprecision(2) << delta << ")";
-	ratingLine << " | " << numArenas << " matches: "
-		<< wins << "W-" << draws << "D-" << losses << "L"
-		<< " (GF " << totalNewGoals << " - GA " << totalOldGoals << ")"
-		<< " in " << std::setprecision(2) << evalSeconds << "s";
-	RG_LOG(" >  > " << ratingLine.str());
+		std::stringstream ratingLine;
+		ratingLine << ratingKey << " = " << std::fixed << std::setprecision(1) << b.newRating;
+		if (ratingKey == "1v1" || ratingKey == "SelfPlay_1v1")
+			ratingLine << " [" << RankFrom1v1Elo(b.newRating) << "]";
+		if (delta != 0.0f)
+			ratingLine << " (" << (delta >= 0.0f ? "+" : "") << std::setprecision(2) << delta << ")";
+		ratingLine << " | " << b.arenas << " matches: "
+			<< b.wins << "W-" << b.draws << "D-" << b.losses << "L"
+			<< " (GF " << b.goalsFor << " - GA " << b.goalsAgainst << ")"
+			<< " in " << std::setprecision(2) << evalSeconds << "s";
+		RG_LOG(" >  > " << ratingLine.str());
 
-	report["Rating/" + selfPlayEloKey] = newCombinedElo;
-	report["Rating/" + selfPlayEloKey + "_Delta"] = combinedDelta;
-	report["Rating/" + selfPlayModeKey] = newRating;
-	report["Rating/" + selfPlayModeKey + "_Delta"] = delta;
-	report["Rating/" + selfPlayModeKey + "_WinRate"] = winRate;
-	report["Rating/" + selfPlayModeKey + "_GoalDiff"] = goalDiff;
-	report["Rating/" + selfPlayModeKey + "_GoalsFor"] = (float)totalNewGoals;
-	report["Rating/" + selfPlayModeKey + "_GoalsAgainst"] = (float)totalOldGoals;
-	report["Rating/" + selfPlayModeKey + "_EvalSeconds"] = (float)evalSeconds;
+		report["Rating/" + ratingKey] = b.newRating;
+		report["Rating/" + ratingKey + "_Delta"] = delta;
+		report["Rating/" + ratingKey + "_WinRate"] = winRate;
+		report["Rating/" + ratingKey + "_GoalDiff"] = goalDiff;
+		report["Rating/" + ratingKey + "_GoalsFor"] = (float)b.goalsFor;
+		report["Rating/" + ratingKey + "_GoalsAgainst"] = (float)b.goalsAgainst;
+		report["Rating/" + ratingKey + "_EvalSeconds"] = (float)evalSeconds;
+	}
 
 	skill.evalParity ^= 1;
 

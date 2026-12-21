@@ -1778,6 +1778,10 @@ namespace RLGC {
 			return name;
 		}
 
+		Reward* Child() const {
+			return child;
+		}
+
 		Carnage::Metrics::EpisodeRewardStats TakeEpisodeStats() {
 			Carnage::Metrics::EpisodeRewardStats result = episodeStats;
 			episodeStats = {};

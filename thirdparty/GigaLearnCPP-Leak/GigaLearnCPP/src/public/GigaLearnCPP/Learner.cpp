@@ -629,6 +629,10 @@ void GGL::Learner::SetFusedStepHooks(RLGC::PostStepArenaHookFn arenaHook, FusedS
 	fusedStepCallback = std::move(postStepFn);
 }
 
+void GGL::Learner::SetBeforeIterCallback(BeforeIterCallbackFn cb) {
+	beforeIterCallback = std::move(cb);
+}
+
 uint64_t GGL::Learner::GetModelParameterCount() const {
 	uint64_t parameterCount = 0;
 	for (Model* model : ppo->models)
@@ -785,6 +789,8 @@ void GGL::Learner::Start() {
 				envSet->Sync();
 
 				Report report = {};
+				if (beforeIterCallback)
+					beforeIterCallback(this, totalTimesteps, report);
 				bool isFirstIteration = (totalTimesteps == 0);
 				const float iterPolicyTemp = config.ppo.policyTemperature;
 				const float iterEntropyScale = config.ppo.entropyScale;
@@ -1328,6 +1334,8 @@ void GGL::Learner::StartCPU() {
 
 		while (true) {
 			Report report = {};
+			if (beforeIterCallback)
+				beforeIterCallback(this, totalTimesteps, report);
 			bool isFirstIteration = (totalTimesteps == 0);
 			const float iterPolicyTemp = config.ppo.policyTemperature;
 			const float iterEntropyScale = config.ppo.entropyScale;

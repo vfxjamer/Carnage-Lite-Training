@@ -38,6 +38,11 @@ namespace GGL {
 		// Don't put this much higher than your CPU thread count
 		int numArenas = 16;
 
+		// Optional split for evaluating both 1v1 and 2v2 with separate GGL ratings.
+		// When either is > 0, numArenas is overridden to num1v1Arenas + num2v2Arenas.
+		int num1v1Arenas = 0;
+		int num2v2Arenas = 0;
+
 		// Time (in seconds) to simulate each skill rating run, per arena
 		float simTime = 45;
 

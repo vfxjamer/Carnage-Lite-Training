@@ -578,21 +578,14 @@ namespace {
 		cfg.sendMetrics = false;
 		cfg.savePolicyVersions = true;
 		cfg.skillTracker.enabled = true;
-		cfg.skillTracker.numArenas = 5;
+		cfg.skillTracker.num1v1Arenas = 2;
+		cfg.skillTracker.num2v2Arenas = 2;
+		cfg.skillTracker.numArenas = 4;
 		cfg.skillTracker.simTime = 1.0f;
 		cfg.skillTracker.maxSimTime = 1.0f;
 		cfg.skillTracker.updateInterval = 1;
 		cfg.skillTracker.initialRating = 450.f;
 		cfg.skillTracker.ratingInc = 16.f;
-		cfg.skillTracker.runSelfPlayWithExternal = true;
-		cfg.skillTracker.externalEvaluator = [](const GGL::ExternalSkillEvalRequest&) {
-			GGL::ExternalSkillEvalResult res;
-			res.handled = true;
-			res.newRating = 311.0f;
-			res.rankName = "Silver 2";
-			res.summaryLine = "mock parallel tiered eval";
-			return res;
-		};
 		cfg.ppo.tsPerItr = 64;
 		cfg.ppo.batchSize = 64;
 		cfg.ppo.miniBatchSize = 64;
@@ -620,25 +613,25 @@ namespace {
 		std::ifstream fin(eloCsv);
 		TEST_CHECK(fin.good());
 		int lineCount = 0;
-		bool sawCombinedElo = false;
-		bool sawSelfPlay1v1 = false;
-		bool sawTiered1v1 = false;
+		bool saw1v1 = false;
+		bool saw2v2 = false;
+		bool sawLegacyElo = false;
 		std::string line;
 		while (std::getline(fin, line)) {
 			if (!line.empty()) {
 				lineCount++;
-				if (line.find(",SelfPlay_ELO,") != std::string::npos)
-					sawCombinedElo = true;
-				if (line.find(",SelfPlay_1v1,") != std::string::npos)
-					sawSelfPlay1v1 = true;
 				if (line.find(",1v1,") != std::string::npos)
-					sawTiered1v1 = true;
+					saw1v1 = true;
+				if (line.find(",2v2,") != std::string::npos)
+					saw2v2 = true;
+				if (line.find(",ELO,") != std::string::npos || line.find(",SelfPlay_") != std::string::npos)
+					sawLegacyElo = true;
 			}
 		}
-		TEST_CHECK(lineCount >= 4);
-		TEST_CHECK(sawCombinedElo);
-		TEST_CHECK(sawSelfPlay1v1);
-		TEST_CHECK(sawTiered1v1);
+		TEST_CHECK(lineCount >= 3);
+		TEST_CHECK(saw1v1);
+		TEST_CHECK(saw2v2);
+		TEST_CHECK(!sawLegacyElo);
 		return 0;
 	}
 
