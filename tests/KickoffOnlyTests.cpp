@@ -252,7 +252,8 @@ int main() {
 		envRender->StepFirstHalfForRender(0, renderState, onTick);
 		envRender->StepSecondHalfForRender(0, actions, renderState, onTick);
 		CHECK(tickDtValid);
-		CHECK(tickFrames == 8);
+		// StepFirstHalfForRender + StepSecondHalfForRender emit ticks 1..7; Learner::StartRender emits tick 8 with rewards.
+		CHECK(tickFrames == 7);
 
 		const auto& gsStd = envStd->state.gameStates[0];
 		const auto& gsRnd = envRender->state.gameStates[0];

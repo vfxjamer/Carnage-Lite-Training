@@ -91,7 +91,11 @@ namespace RLGC {
 	class SpeedTowardBallReward : public Reward {
 	public:
 		float GetReward(const Player& player, const GameState& state, bool) override {
-			const Vec dirToBall = (state.ball.pos - player.pos).Normalized();
+			const Vec diff = state.ball.pos - player.pos;
+			const float distSq = diff.LengthSq();
+			if (distSq <= 1e-4f)
+				return 0.f;
+			const Vec dirToBall = diff / std::sqrt(distSq);
 			return RS_MAX(0, dirToBall.Dot(player.vel)) / CommonValues::CAR_MAX_SPEED;
 		}
 	};
@@ -120,6 +124,10 @@ namespace RLGC {
 				return 1.f;
 			}
 
+			if (touchTick < previousTouch.tick) {
+				previousTouch.tick = touchTick;
+				return 1.f;
+			}
 			const auto ticksSincePreviousTouch = touchTick - previousTouch.tick;
 			previousTouch.tick = touchTick;
 			return RS_CLAMP(static_cast<float>(ticksSincePreviousTouch) / 120.f, 0.f, 1.f);
@@ -1042,7 +1050,7 @@ namespace RLGC {
 				return 0.f;
 			}
 
-			if (detail::IsOnWallPopSurface(player, kMinWallZ, kMaxWallZ)) {
+			if (detail::IsOnWallPopSurface(player, minBallFloorZ, kMaxWallZ)) {
 				const Vec horizNormal(player.rotMat.up.x, player.rotMat.up.y, 0.f);
 				if (horizNormal.LengthSq() > 1e-4f) {
 					entry.inwardNormal = horizNormal.Normalized();
@@ -1062,7 +1070,7 @@ namespace RLGC {
 					player,
 					state,
 					entry.inwardNormal,
-					kMinWallZ,
+					minBallFloorZ,
 					kMaxWallZ,
 					kMinInwardSpeed,
 					kPeakInwardSpeed

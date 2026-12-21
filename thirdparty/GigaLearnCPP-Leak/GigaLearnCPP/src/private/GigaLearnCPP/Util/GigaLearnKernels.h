@@ -39,10 +39,26 @@ namespace CUDAKernels {
 		int64_t M,
 		int64_t A,
 		const float* invTempPtr,
-		float entScale,
+		const float* entScalePtr,
 		float clipR,
 		float batchSizeRatio,
 		bool maskEntropy,
+		cudaStream_t stream,
+		const float* gradScalePtr = nullptr
+	);
+
+	// Single-warp-per-row fused rollout categorical sampling (Exponential-Race SplitMix64 RNG).
+	// Computes masked softmax + sampling + logProb for ONLY the chosen action, replacing ~18 PyTorch kernels.
+	void LaunchFusedRolloutSample(
+		const float* logits,
+		const uint8_t* masks,
+		int64_t* outActionsI64,
+		int32_t* outActionsI32,
+		float* outLogProbs,
+		uint64_t* rngCounter,
+		int64_t M,
+		int64_t A,
+		const float* invTempPtr,
 		cudaStream_t stream
 	);
 
@@ -53,14 +69,23 @@ namespace CUDAKernels {
 		cudaStream_t stream
 	);
 
+	// statsOut15 layout:
+	//   [0] rawRewSum, [1] normalTermCount, [2] totalAbsRew, [3] totalClippedAbsRew,
+	//   [4] rawAdvAbsSum, [5] retAbsSum, [6] tgtAbsSum,
+	//   [7] advMean (Chan), [8] advM2 (Chan),
+	//   [9] retMean (Chan), [10] retM2 (Chan),
+	//   [11] tgtMean (Chan), [12] tgtM2 (Chan), [13] errSqSum (tgt - val)^2,
+	//   [14] anyTermCount
 	void LaunchFusedGAE(
 		const float* rewards,
 		const uint8_t* terminals,
 		const float* values,
+		const float* lastValues,
+		bool hasTruncs,
 		float* outAdvantages,
 		float* outTargetValues,
 		float* outReturns,
-		double* statsOut9,
+		double* statsOut15,
 		int64_t T,
 		int64_t N,
 		float gamma,

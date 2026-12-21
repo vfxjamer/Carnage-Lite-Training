@@ -130,14 +130,8 @@ namespace {
 
 		if (phase == 2 || phase == Carnage::Training::kPhase1_5Id) {
 			add("TouchBall", new TouchBallTickDecayReward(), earlyWeights.touchBall);
-			if (earlyWeights.speedTowardBall > 0.f)
-				add("SpeedTowardBall", new SpeedTowardBallReward(), earlyWeights.speedTowardBall);
-			if (earlyWeights.faceBall > 0.f)
-				add("FaceBall", new FaceBallReward(), earlyWeights.faceBall);
 			if (earlyWeights.inAir > 0.f)
 				add("InAir", new AirReward(), earlyWeights.inAir);
-			if (earlyWeights.ballVelocityTowardGoal > 0.f)
-				add("BallVelocityTowardGoal", new VelocityBallToGoalReward(), earlyWeights.ballVelocityTowardGoal);
 			add("Energy", new EnergyReward(), 0.15f, 1.0f);
 			add("GoalAndConcede", new GoalReward(earlyWeights.concedeScale), earlyWeights.goalWeight);
 			add("KickoffOnlyGoal", new KickoffOnlyGoalReward(kickoffOnlyCtx, earlyWeights.concedeScale), earlyWeights.goalWeight);
@@ -158,7 +152,7 @@ namespace {
 			add("FlipReset", new FlipResetReward(), 75.0f);
 			add("FlipResetStrike", new FlipResetStrikeReward(450.f, 72ULL, 0.20f), 150.0f);
 			add("AirTouch", new AerialContactReward(), earlyWeights.airTouch);
-			add("DemoOrBump", new DemoBumpReward(), phase == Carnage::Training::kPhase1_5Id ? 5.0f : 2.0f, 1.0f);
+			add("DemoOrBump", new DemoBumpReward(), 5.0f, 1.0f);
 			return result;
 		}
 
@@ -706,9 +700,11 @@ int main(int argc, char* argv[]) {
 			result.obsBuilder = new DefaultObsPadded(3);
 			result.stateSetter = MakeStateSetter(activePhase, replayDataset, kickoffOnlyCtx, forceKickoffOnly);
 			result.terminalConditions = {
-				new NoTouchCondition(10),
-				new GoalScoreCondition()
+				new NoTouchCondition(10)
 			};
+			// Phase 1 has no GoalReward; terminating on goals would create an implicit -gamma*V(s') goal penalty.
+			if (activePhase != 1)
+				result.terminalConditions.push_back(new GoalScoreCondition());
 			if (kickoffOnlyCtx)
 				result.terminalConditions.push_back(new KickoffOnlyTerminalCondition(kickoffOnlyCtx));
 			result.rewards = MakeRewards(activePhase, kickoffOnlyCtx);

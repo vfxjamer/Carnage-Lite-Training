@@ -8,8 +8,13 @@ namespace GGL {
 		struct SummaryStats {
 			float avgStepReward = 0.0f;
 			float normalTermFrac = 0.0f;
+			float anyTermFrac = 0.0f;
 			float avgAbsReturn = 0.0f;
 			float avgAbsTargetVal = 0.0f;
+			float explainedVariance = 0.0f;
+			int64_t returnCount = 0;
+			double returnMean = 0.0;
+			double returnM2 = 0.0;
 			bool valid = false;
 		};
 
