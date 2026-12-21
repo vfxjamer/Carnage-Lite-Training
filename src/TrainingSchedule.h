@@ -15,27 +15,30 @@ namespace Carnage::Training {
 	inline constexpr std::uint64_t kPhase1Timesteps = 100'000'000ULL;
 	inline constexpr std::uint64_t kPhase1_5Timesteps = 10'000'000'000ULL;
 	inline constexpr std::uint64_t kCurrentRunTimesteps = 30'000'000'000ULL;
-	inline constexpr std::uint64_t kCheckpointTimesteps = 25'000'000ULL;
+	inline constexpr std::uint64_t kCheckpointTimesteps = 5'000'000ULL;
 	inline constexpr std::uint64_t kEvalTimesteps = 75'000'000ULL;
 	inline constexpr std::uint64_t kRewardMetricsIntervalTimesteps = 5'000'000ULL;
 
 	constexpr bool IsEnabledPhase(int phase) {
-		return phase == 1 || phase == kPhase1_5Id || phase == 2;
+		return phase >= 1 && phase <= 5;
 	}
 
 	constexpr int ParsePhaseArg(std::string_view arg) {
-		if (arg == "1.5" || arg == "15")
-			return kPhase1_5Id;
 		if (arg == "1") return 1;
 		if (arg == "2") return 2;
+		if (arg == "3") return 3;
+		if (arg == "4") return 4;
+		if (arg == "5") return 5;
 		return 0;
 	}
 
 	constexpr const char* PhaseDisplayName(int phase) {
 		switch (phase) {
 		case 1: return "1";
-		case kPhase1_5Id: return "1.5";
 		case 2: return "2";
+		case 3: return "3";
+		case 4: return "4";
+		case 5: return "5";
 		default: return "unknown";
 		}
 	}
@@ -93,7 +96,7 @@ namespace Carnage::Training {
 	constexpr EarlyPhaseRewardWeights GetEarlyPhaseRewardWeights(int phase) {
 		if (phase == 1)
 			return { 50.f, 5.f, 1.f, 0.15f, 0.f, 0.f, -0.8f, 0.f };
-		if (phase == kPhase1_5Id || phase == 2)
+		if (phase == 2)
 			return { 2.f, 0.f, 0.f, 0.f, 0.f, 130.f, -0.8f, 10.0f };
 		return {};
 	}
@@ -141,9 +144,9 @@ namespace Carnage::Training {
 		return static_cast<float>(kEntropyScaleStart + (kEntropyScaleEnd - kEntropyScaleStart) * progress);
 	}
 
-	inline constexpr std::uint64_t kPhase2CriticDropTimesteps = 10'000'000'000ULL;
-	inline constexpr float kPhase2PolicyLR = 1.0e-4f;
-	inline constexpr float kPhase2EarlyCriticLR = 1.0e-4f;
+	inline constexpr std::uint64_t kPhase2CriticDropTimesteps = 8'000'000'000ULL;
+	inline constexpr float kPhase2PolicyLR = 1.5e-4f;
+	inline constexpr float kPhase2EarlyCriticLR = 2.0e-4f;
 
 	/// Computes the Phase 2 policy temperature linearly ramped over [kPhase2TempRampStartTimesteps, kPhase2TempRampEndTimesteps].
 	constexpr float Phase2PolicyTemperature(std::uint64_t totalTimesteps) {

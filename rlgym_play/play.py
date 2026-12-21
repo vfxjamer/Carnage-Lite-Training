@@ -32,13 +32,13 @@ except ImportError:
 
 
 class CarnageObs(ObsBuilder[str, np.ndarray, GameState, tuple[str, int]]):
-	"""DefaultObsPadded(3)-compatible features supporting up to 3 players per side."""
+	"""DefaultObsPadded(2)-compatible features with one teammate and two opponent slots."""
 	def __init__(self) -> None:
 		super().__init__()
 		self.previous_controls: dict[str, np.ndarray] = {}
 
 	def get_obs_space(self, agent: str) -> tuple[str, int]:
-		return "real", 165
+		return "real", 127
 
 	def reset(self, agents, initial_state: GameState, shared_info) -> None:
 		self.previous_controls = {agent: np.zeros(8, dtype=np.float32) for agent in agents}
@@ -67,15 +67,15 @@ class CarnageObs(ObsBuilder[str, np.ndarray, GameState, tuple[str, int]]):
 				(other_teammates := teammates if other.team_num == car.team_num else opponents).append(
 					self._car_features(other, inv)
 				)
-			# DefaultObsPadded(3): self + two teammate slots + three opponent slots, 19 each.
-			while len(teammates) < 2:
+			# DefaultObsPadded(2): self + one teammate slot + two opponent slots, 19 each.
+			while len(teammates) < 1:
 				teammates.append(np.zeros(19, dtype=np.float32))
-			while len(opponents) < 3:
+			while len(opponents) < 2:
 				opponents.append(np.zeros(19, dtype=np.float32))
 			random.shuffle(teammates)
 			random.shuffle(opponents)
-			parts.extend(teammates[:2])
-			parts.extend(opponents[:3])
+			parts.extend(teammates[:1])
+			parts.extend(opponents[:2])
 			observations[agent] = np.concatenate(parts).astype(np.float32)
 		return observations
 
@@ -189,8 +189,8 @@ def run(checkpoint: Path, policy_path: Path, speed: float, steps: int, seed: int
 	)
 	try:
 		observations = env.reset()
-		if any(obs.shape != (165,) for obs in observations.values()):
-			raise RuntimeError(f"Expected 165-feature observations, got {[obs.shape for obs in observations.values()]}")
+		if any(obs.shape != (127,) for obs in observations.values()):
+			raise RuntimeError(f"Expected 127-feature observations, got {[obs.shape for obs in observations.values()]}")
 		print(f"Watching checkpoint {checkpoint}; {len(observations)} cars; speed={speed}x; tickSkip=8; actionDelay=7")
 		for step in range(steps):
 			selected = {}

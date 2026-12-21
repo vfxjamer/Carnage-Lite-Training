@@ -13,17 +13,17 @@ int main() {
 	using namespace Carnage::Training;
 
 	CHECK(IsEnabledPhase(1));
-	CHECK(IsEnabledPhase(kPhase1_5Id));
 	CHECK(IsEnabledPhase(2));
-	CHECK(!IsEnabledPhase(3));
-	CHECK(!IsEnabledPhase(5));
+	CHECK(IsEnabledPhase(3));
+	CHECK(IsEnabledPhase(4));
+	CHECK(IsEnabledPhase(5));
 	CHECK(!IsEnabledPhase(0));
 	CHECK(!IsEnabledPhase(6));
 	CHECK(ParsePhaseArg("1") == 1);
-	CHECK(ParsePhaseArg("1.5") == kPhase1_5Id);
-	CHECK(ParsePhaseArg("15") == kPhase1_5Id);
 	CHECK(ParsePhaseArg("2") == 2);
-	CHECK(ParsePhaseArg("3") == 0);
+	CHECK(ParsePhaseArg("3") == 3);
+	CHECK(ParsePhaseArg("4") == 4);
+	CHECK(ParsePhaseArg("5") == 5);
 	CHECK(ParsePhaseArg("9") == 0);
 	CHECK(BoundedRunTimesteps(0) == kCurrentRunTimesteps);
 	CHECK(BoundedRunTimesteps(500'000'000) == 500'000'000ULL);
@@ -33,15 +33,6 @@ int main() {
 	CHECK(phaseOneRewards.touchBall == 50.f);
 	CHECK(phaseOneRewards.goalWeight == 0.f);
 	CHECK(phaseOneRewards.airTouch == 0.f);
-	const auto phaseOneFiveRewards = GetEarlyPhaseRewardWeights(kPhase1_5Id);
-	CHECK(phaseOneFiveRewards.touchBall == 2.f);
-	CHECK(phaseOneFiveRewards.speedTowardBall == 0.f);
-	CHECK(phaseOneFiveRewards.faceBall == 0.f);
-	CHECK(phaseOneFiveRewards.inAir == 0.f);
-	CHECK(phaseOneFiveRewards.ballVelocityTowardGoal == 0.f);
-	CHECK(phaseOneFiveRewards.goalWeight == 130.f);
-	CHECK(phaseOneFiveRewards.concedeScale == -0.8f);
-	CHECK(phaseOneFiveRewards.airTouch == 10.f);
 	const auto phaseTwoRewards = GetEarlyPhaseRewardWeights(2);
 	CHECK(phaseTwoRewards.touchBall == 2.f);
 	CHECK(phaseTwoRewards.speedTowardBall == 0.f);
@@ -72,10 +63,13 @@ int main() {
 	CHECK(ModeAt(0) == GameMode::OneVOne);
 	CHECK(ModeAt(kOneVOneTimesteps - 1) == GameMode::OneVOne);
 	CHECK(ModeAt(kOneVOneTimesteps) == GameMode::TwoVTwo);
-	CHECK(kCheckpointTimesteps == 25'000'000ULL);
+	CHECK(kCheckpointTimesteps == 5'000'000ULL);
 	CHECK(kEvalTimesteps == 75'000'000ULL);
-	CHECK(IsNumericCheckpointName("25000000"));
-	CHECK(!IsNumericCheckpointName("25000000.tmp"));
+	CHECK(kPhase2CriticDropTimesteps == 8'000'000'000ULL);
+	CHECK(kPhase2PolicyLR == 1.5e-4f);
+	CHECK(kPhase2EarlyCriticLR == 2.0e-4f);
+	CHECK(IsNumericCheckpointName("5000000"));
+	CHECK(!IsNumericCheckpointName("5000000.tmp"));
 	CHECK(!IsNumericCheckpointName(""));
 
 	CHECK(!CrossedCheckpoint(0, kCheckpointTimesteps - 1, kCheckpointTimesteps));

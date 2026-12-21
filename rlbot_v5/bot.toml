@@ -8,7 +8,7 @@ run_command = "py bot.py"
 run_command_linux = "python3 bot.py"
 
 [details]
-description = "Carnage-Lite PPO bot (165-dim DefaultObsPadded(3), 108-action CarnageAction)."
+description = "Carnage-Lite 13.2M PPO bot (127-dim DefaultObsPadded(2), 108-action CarnageAction)."
 developer = "Carnage"
 language = "rlgym"
 tags = ["1v1", "teamplay"]

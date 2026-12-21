@@ -8,7 +8,7 @@ from torch import nn
 
 
 class CarnagePolicy(nn.Module):
-	def __init__(self, input_size: int = 165, action_count: int = 108):
+	def __init__(self, input_size: int = 127, action_count: int = 108):
 		super().__init__()
 		layers: list[nn.Module] = []
 		last_size = input_size

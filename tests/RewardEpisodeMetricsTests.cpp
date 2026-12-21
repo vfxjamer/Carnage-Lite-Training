@@ -1538,5 +1538,61 @@ int main() {
 		CHECK(std::abs(Phase2PolicyTemperature(12'000'000'000ULL) - 1.10f) < 1e-6f);
 	}
 
+	{
+		// Demo/Bump split: demo must not double-pay as bump.
+		RLGC::CarnageDemoReward demoReward;
+		RLGC::CarnageBumpReward bumpReward;
+		RLGC::GameState state{};
+		RLGC::Player p{};
+		p.carId = 1;
+		p.eventState.demo = false;
+		p.eventState.bump = false;
+		CHECK(demoReward.GetReward(p, state, false) == 0.f);
+		CHECK(bumpReward.GetReward(p, state, false) == 0.f);
+
+		p.eventState.bump = true;
+		CHECK(demoReward.GetReward(p, state, false) == 0.f);
+		CHECK(bumpReward.GetReward(p, state, false) == 1.f);
+
+		p.eventState.demo = true;
+		CHECK(demoReward.GetReward(p, state, false) == 1.f);
+		CHECK(bumpReward.GetReward(p, state, false) == 0.f);
+
+		// LowBoostAboveCrossbarGate: z > GOAL_HEIGHT && boost < 25 scales TouchBall 2.0 -> 0.025, aerial shaping -> 0.
+		RLGC::LowBoostAboveCrossbarGate touchGate(new RLGC::TouchBallTickDecayReward(), 0.0125f);
+		RLGC::LowBoostAboveCrossbarGate zeroGate(new RLGC::FlipResetHelpReward(), 0.f);
+		state.players.clear();
+		p.eventState = {};
+		p.ballTouchedStep = true;
+		p.ballHitInfo.tickCountWhenHit = 100;
+		p.pos = Vec(0.f, 0.f, RLGC::CommonValues::GOAL_HEIGHT + 10.f);
+		p.boost = 24.f;
+		touchGate.Reset(state);
+		CHECK(std::abs(touchGate.GetReward(p, state, false) * 2.0f - 0.025f) < 1e-6f);
+
+		// boost >= 25 above crossbar -> full reward.
+		p.boost = 25.f;
+		touchGate.Reset(state);
+		CHECK(std::abs(touchGate.GetReward(p, state, false) - 1.f) < 1e-6f);
+
+		// below crossbar with low boost -> full reward.
+		p.pos.z = RLGC::CommonValues::GOAL_HEIGHT - 1.f;
+		p.boost = 0.f;
+		touchGate.Reset(state);
+		CHECK(std::abs(touchGate.GetReward(p, state, false) - 1.f) < 1e-6f);
+
+		// GetAllRewardsInto also gates correctly.
+		p.pos.z = RLGC::CommonValues::GOAL_HEIGHT + 50.f;
+		p.boost = 10.f;
+		state.players.push_back(p);
+		touchGate.Reset(state);
+		float out[1] = { -1.f };
+		touchGate.GetAllRewardsInto(state, false, out, 1);
+		CHECK(std::abs(out[0] - 0.0125f) < 1e-6f);
+
+		// Zero gate suppresses inner reward above crossbar with < 25 boost.
+		CHECK(std::abs(zeroGate.GetReward(p, state, false)) < 1e-6f);
+	}
+
 	return 0;
 }

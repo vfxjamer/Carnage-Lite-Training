@@ -1555,6 +1555,71 @@ namespace RLGC {
 		}
 	};
 
+	class CarnageDemoReward : public Reward {
+	public:
+		float GetReward(const Player& player, const GameState&, bool) override {
+			return player.eventState.demo ? 1.f : 0.f;
+		}
+	};
+
+	class CarnageBumpReward : public Reward {
+	public:
+		float GetReward(const Player& player, const GameState&, bool) override {
+			return (player.eventState.bump && !player.eventState.demo) ? 1.f : 0.f;
+		}
+	};
+
+	/**
+	 * Scales an inner reward by lowBoostScale whenever the player is above minZ
+	 * (default: crossbar height GOAL_HEIGHT = 642.775 uu) with boost strictly below minBoost (25).
+	 */
+	class LowBoostAboveCrossbarGate : public Reward {
+		std::unique_ptr<Reward> inner;
+		float lowBoostScale;
+		float minZ;
+		float minBoost;
+		bool airborneOnly;
+
+		bool IsGated(const Player& player) const {
+			const bool heightTriggered = (player.pos.z > minZ) && (!airborneOnly || !player.isOnGround);
+			return heightTriggered && player.boost < minBoost;
+		}
+
+	public:
+		LowBoostAboveCrossbarGate(
+			Reward* inner,
+			float lowBoostScale,
+			float minZ = CommonValues::GOAL_HEIGHT,
+			float minBoost = 25.f,
+			bool airborneOnly = false
+		) : inner(inner),
+			lowBoostScale(lowBoostScale),
+			minZ(minZ),
+			minBoost(minBoost),
+			airborneOnly(airborneOnly) {}
+
+		void Reset(const GameState& initialState) override {
+			inner->Reset(initialState);
+		}
+
+		void PreStep(const GameState& state) override {
+			inner->PreStep(state);
+		}
+
+		float GetReward(const Player& player, const GameState& state, bool isFinal) override {
+			const float raw = inner->GetReward(player, state, isFinal);
+			return IsGated(player) ? raw * lowBoostScale : raw;
+		}
+
+		void GetAllRewardsInto(const GameState& state, bool isFinal, float* outRewards, int numPlayers) override {
+			inner->GetAllRewardsInto(state, isFinal, outRewards, numPlayers);
+			for (int i = 0; i < numPlayers; i++) {
+				if (IsGated(state.players[i]))
+					outRewards[i] *= lowBoostScale;
+			}
+		}
+	};
+
 	/**
 	 * Penalizes true stationary parking on the ground/wall (< 100 uu/s) after
 	 * holding steady for at least 2 consecutive steps, ignoring reversing and demos.
