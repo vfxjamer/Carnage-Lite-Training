@@ -641,7 +641,7 @@ int main(int argc, char* argv[]) {
 			? numGames
 			: static_cast<int>(std::lround(static_cast<double>(numGames) * 0.4)));
 	const int num2v2Arenas = numGames - num1v1Arenas;
-	const float teamSpirit = teamSpiritOverride.value_or(num2v2Arenas > 0 ? 1.5f : 0.0f);
+	const float teamSpirit = teamSpiritOverride.value_or(num2v2Arenas > 0 ? 1.0f : 0.0f);
 
 	const uint64_t latestCheckpoint = FindLatestCheckpointStep(saveDir);
 	runtime.mode = (requestedMode == "2v2")
