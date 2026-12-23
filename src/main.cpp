@@ -156,6 +156,8 @@ namespace {
 			add("FlipResetHelp", new LowBoostAboveCrossbarGate(new FlipResetHelpReward(), 0.f), 1.25f);
 			add("FlipReset", new LowBoostAboveCrossbarGate(new FlipResetReward(), 0.f), 75.0f);
 			add("FlipResetStrike", new LowBoostAboveCrossbarGate(new FlipResetStrikeReward(450.f, 72ULL, 0.20f), 0.f), 150.0f);
+			add("AirShot", new AirShotReward(), 15.0f, 0.8f);
+			add("AirTouch", new AerialContactReward(), earlyWeights.airTouch, 0.8f);
 			add("Demo", new CarnageDemoReward(), 10.0f, 1.0f);
 			add("Bump", new CarnageBumpReward(), 5.0f, 1.0f);
 			add("TeammateBump", new TeammateBumpPenalty(), 2.5f);
