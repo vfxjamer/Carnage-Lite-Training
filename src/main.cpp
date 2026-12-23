@@ -752,7 +752,7 @@ int main(int argc, char* argv[]) {
 	const uint64_t runMaxTimesteps = Carnage::Training::BoundedRunTimesteps(maxTotalTimesteps);
 	uint64_t iterationsRan = 0;
 
-	while (runtime.countedTimesteps < runMaxTimesteps) {
+	while (runMaxTimesteps == 0 || runtime.countedTimesteps < runMaxTimesteps) {
 		const int activePhase = Carnage::Training::EffectivePhaseAt(phase, runtime.countedTimesteps, autoPhase);
 		runtime.phase = activePhase;
 		num1v1Arenas = computeNum1v1Arenas(runtime.countedTimesteps);
@@ -762,7 +762,7 @@ int main(int argc, char* argv[]) {
 		);
 		if (mixedMode
 			&& runtime.countedTimesteps < Carnage::Training::kMixedSplitChangeTimesteps
-			&& stageMaxTimesteps > Carnage::Training::kMixedSplitChangeTimesteps) {
+			&& (stageMaxTimesteps == 0 || stageMaxTimesteps > Carnage::Training::kMixedSplitChangeTimesteps)) {
 			stageMaxTimesteps = Carnage::Training::kMixedSplitChangeTimesteps;
 		}
 		if (mixedMode) {
@@ -922,7 +922,8 @@ int main(int argc, char* argv[]) {
 		FlushRewardInterval(runtime.countedTimesteps);
 		runtime.rewardMetrics = {};
 		const bool canAdvanceStage = mixedMode
-			&& stageMaxTimesteps < runMaxTimesteps
+			&& stageMaxTimesteps > 0
+			&& (runMaxTimesteps == 0 || stageMaxTimesteps < runMaxTimesteps)
 			&& runtime.countedTimesteps >= stageMaxTimesteps
 			&& (maxIterations <= 0 || iterationsRan < static_cast<uint64_t>(maxIterations));
 		if (canAdvanceStage)

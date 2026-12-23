@@ -26,10 +26,11 @@ int main() {
 	CHECK(ParsePhaseArg("4") == 4);
 	CHECK(ParsePhaseArg("5") == 5);
 	CHECK(ParsePhaseArg("9") == 0);
-	CHECK(BoundedRunTimesteps(0) == kCurrentRunTimesteps);
+	CHECK(BoundedRunTimesteps(0) == 0ULL);
+	CHECK(BoundedRunTimesteps(-5) == 0ULL);
 	CHECK(BoundedRunTimesteps(500'000'000) == 500'000'000ULL);
 	CHECK(BoundedRunTimesteps(2'000'000'000) == 2'000'000'000ULL);
-	CHECK(BoundedRunTimesteps(40'000'000'000ULL) == kCurrentRunTimesteps);
+	CHECK(BoundedRunTimesteps(40'000'000'000ULL) == 40'000'000'000ULL);
 	const auto phaseOneRewards = GetEarlyPhaseRewardWeights(1);
 	CHECK(phaseOneRewards.touchBall == 50.f);
 	CHECK(phaseOneRewards.goalWeight == 0.f);
@@ -55,11 +56,12 @@ int main() {
 	CHECK(EffectivePhaseAt(kPhase1_5Id, kPhase1_5Timesteps, true) == 2);
 	CHECK(EffectivePhaseAt(1, kPhase1Timesteps, false) == 1);
 	CHECK(EffectivePhaseAt(2, 0, true) == 2);
-	CHECK(PhaseRunLimitTimesteps(1, kCurrentRunTimesteps, true) == kPhase1Timesteps);
-	CHECK(PhaseRunLimitTimesteps(kPhase1_5Id, kCurrentRunTimesteps, true) == kPhase1_5Timesteps);
+	CHECK(PhaseRunLimitTimesteps(1, 0ULL, true) == kPhase1Timesteps);
+	CHECK(PhaseRunLimitTimesteps(kPhase1_5Id, 0ULL, true) == kPhase1_5Timesteps);
 	CHECK(PhaseRunLimitTimesteps(1, 50'000'000ULL, true) == 50'000'000ULL);
-	CHECK(PhaseRunLimitTimesteps(1, kCurrentRunTimesteps, false) == kCurrentRunTimesteps);
-	CHECK(PhaseRunLimitTimesteps(2, kCurrentRunTimesteps, true) == kCurrentRunTimesteps);
+	CHECK(PhaseRunLimitTimesteps(1, 0ULL, false) == 0ULL);
+	CHECK(PhaseRunLimitTimesteps(2, 0ULL, true) == 0ULL);
+	CHECK(PhaseRunLimitTimesteps(2, 40'000'000'000ULL, true) == 40'000'000'000ULL);
 
 	CHECK(ModeAt(0) == GameMode::OneVOne);
 	CHECK(ModeAt(kOneVOneTimesteps - 1) == GameMode::OneVOne);
