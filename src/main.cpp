@@ -160,7 +160,7 @@ namespace {
 			add("AirTouch", new AerialContactReward(), earlyWeights.airTouch, 0.8f);
 			add("Demo", new CarnageDemoReward(), 8.0f, 0.8f);
 			add("Bump", new CarnageBumpReward(), 4.0f, 0.8f);
-			add("TeammateBump", new TeammateBumpPenalty(), 2.5f);
+			add("TeammateBump", new TeammateBumpPenalty(), 0.25f);
 			return result;
 		}
 
