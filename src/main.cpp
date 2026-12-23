@@ -851,7 +851,7 @@ int main(int argc, char* argv[]) {
 		config.ppo.miniBatchSize = phaseSettings.miniBatchSize;
 		config.ppo.epochs = 2;
 		runtime.hasEntropyScaleOverride = entropyScaleOverride.has_value();
-		config.ppo.entropyScale = entropyScaleOverride.value_or(activePhase == 2 ? 0.036f : 0.02f);
+		config.ppo.entropyScale = entropyScaleOverride.value_or(activePhase == 2 ? 0.025f : 0.02f);
 		config.ppo.maskEntropy = (activePhase == 2);
 		runtime.hasPolicyTempOverride = policyTempOverride.has_value();
 		config.ppo.policyTemperature = policyTempOverride.value_or(
