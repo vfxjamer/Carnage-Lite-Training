@@ -141,7 +141,8 @@ namespace {
 				add("InAir", new AirReward(), earlyWeights.inAir);
 			add("Energy", new EnergyReward(), 0.2f, 1.0f);
 			add("GoalAndConcede", new GoalReward(earlyWeights.concedeScale), earlyWeights.goalWeight);
-			add("KickoffOnlyGoal", new KickoffOnlyGoalReward(kickoffOnlyCtx, earlyWeights.concedeScale), earlyWeights.goalWeight);
+			if (kickoffOnlyCtx)
+				add("KickoffOnlyGoal", new KickoffOnlyGoalReward(kickoffOnlyCtx, earlyWeights.concedeScale), earlyWeights.goalWeight);
 			add("GoalSpeed", new GoalSpeedReward(), 200.0f);
 			add("SaveBoost", new BoostAmountReward(), 0.08f, 1.0f);
 			add("AirDribbleGoal", new AirDribbleGoalReward(-0.8f, true), 150.0f);
@@ -191,8 +192,7 @@ namespace {
 		int phase,
 		const std::shared_ptr<const ReplayDataset>& replayDataset,
 		const std::shared_ptr<KickoffOnlyContext>& kickoffOnlyCtx,
-		bool forceKickoffOnly = false,
-		bool is2v2 = false
+		bool forceKickoffOnly = false
 	) {
 		auto random = [] { return new RandomState(true, true, false); };
 		auto kickoff = [] { return new KickoffState(); };
@@ -216,23 +216,19 @@ namespace {
 				{ new KaiyotechGroundAirDribbleState(), 50.f },
 				{ new WallAirDribbleState(), 50.f }
 			});
-			StateSetter* kickoffSetter = is2v2
-				? static_cast<StateSetter*>(kickoff())
-				: static_cast<StateSetter*>(kickoffOnly());
-			StateSetter* combined = hasReplays
+			return hasReplays
 				? new CombinedState({
 					{ replaySetter(), 25.f },
-					{ kickoffSetter, 25.f },
+					{ kickoff(), 25.f },
 					{ new KaiyotechWallFlipResetState(), 25.f },
 					{ airDribble, 25.f }
 				})
 				: new CombinedState({
 					{ random(), 25.f },
-					{ kickoffSetter, 25.f },
+					{ kickoff(), 25.f },
 					{ new KaiyotechWallFlipResetState(), 25.f },
 					{ airDribble, 25.f }
 				});
-			return new KickoffOnlyDispatchSetter(combined, kickoffOnlyCtx);
 		}
 		case 3:
 			if (hasReplays) {
@@ -780,25 +776,24 @@ int main(int argc, char* argv[]) {
 			RG_LOG("State setter: 100% Random");
 		} else if (activePhase == 2) {
 			RG_LOG("State setter: " << (replayDataset && !replayDataset->Empty()
-				? "25% SSL replays / 25% kickoff (1v1: KickoffOnly, 2v2: full Kickoff) / 25% KaiyotechFlipReset / 25% AirDribble"
-				: "25% Random / 25% kickoff (1v1: KickoffOnly, 2v2: full Kickoff) / 25% KaiyotechFlipReset / 25% AirDribble"));
+				? "25% SSL replays / 25% Kickoff / 25% KaiyotechFlipReset / 25% AirDribble"
+				: "25% Random / 25% Kickoff / 25% KaiyotechFlipReset / 25% AirDribble"));
 		}
 
 		auto envCreateFunc = [activePhase, num1v1Arenas, teamSpirit, replayDataset, forceKickoffOnly](int arenaIdx) -> EnvCreateResult {
 			EnvCreateResult result = {};
 			result.arena = Arena::Create(GameMode::SOCCAR);
 			const int arenaPlayersPerTeam = (arenaIdx < num1v1Arenas) ? 1 : 2;
-			const bool is2v2 = (arenaPlayersPerTeam == 2);
 			for (int i = 0; i < arenaPlayersPerTeam; i++) {
 				result.arena->AddCar(Team::BLUE);
 				result.arena->AddCar(Team::ORANGE);
 			}
-			auto kickoffOnlyCtx = (activePhase == 2 || forceKickoffOnly)
+			auto kickoffOnlyCtx = forceKickoffOnly
 				? std::make_shared<RLGC::KickoffOnlyContext>()
 				: nullptr;
 			result.actionParser = new CarnageAction();
 			result.obsBuilder = new DefaultObsPadded(2);
-			result.stateSetter = MakeStateSetter(activePhase, replayDataset, kickoffOnlyCtx, forceKickoffOnly, is2v2);
+			result.stateSetter = MakeStateSetter(activePhase, replayDataset, kickoffOnlyCtx, forceKickoffOnly);
 			result.terminalConditions = {
 				new NoTouchCondition(6)
 			};
