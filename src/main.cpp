@@ -191,7 +191,8 @@ namespace {
 		int phase,
 		const std::shared_ptr<const ReplayDataset>& replayDataset,
 		const std::shared_ptr<KickoffOnlyContext>& kickoffOnlyCtx,
-		bool forceKickoffOnly = false
+		bool forceKickoffOnly = false,
+		bool is2v2 = false
 	) {
 		auto random = [] { return new RandomState(true, true, false); };
 		auto kickoff = [] { return new KickoffState(); };
@@ -215,16 +216,19 @@ namespace {
 				{ new KaiyotechGroundAirDribbleState(), 50.f },
 				{ new WallAirDribbleState(), 50.f }
 			});
+			StateSetter* kickoffSetter = is2v2
+				? static_cast<StateSetter*>(kickoff())
+				: static_cast<StateSetter*>(kickoffOnly());
 			StateSetter* combined = hasReplays
 				? new CombinedState({
 					{ replaySetter(), 25.f },
-					{ kickoffOnly(), 25.f },
+					{ kickoffSetter, 25.f },
 					{ new KaiyotechWallFlipResetState(), 25.f },
 					{ airDribble, 25.f }
 				})
 				: new CombinedState({
 					{ random(), 25.f },
-					{ kickoffOnly(), 25.f },
+					{ kickoffSetter, 25.f },
 					{ new KaiyotechWallFlipResetState(), 25.f },
 					{ airDribble, 25.f }
 				});
@@ -776,14 +780,15 @@ int main(int argc, char* argv[]) {
 			RG_LOG("State setter: 100% Random");
 		} else if (activePhase == 2) {
 			RG_LOG("State setter: " << (replayDataset && !replayDataset->Empty()
-				? "25% SSL replays / 25% StateSetter.Kickoff.Only / 25% KaiyotechFlipReset / 25% AirDribble"
-				: "25% Random / 25% StateSetter.Kickoff.Only / 25% KaiyotechFlipReset / 25% AirDribble"));
+				? "25% SSL replays / 25% kickoff (1v1: KickoffOnly, 2v2: full Kickoff) / 25% KaiyotechFlipReset / 25% AirDribble"
+				: "25% Random / 25% kickoff (1v1: KickoffOnly, 2v2: full Kickoff) / 25% KaiyotechFlipReset / 25% AirDribble"));
 		}
 
 		auto envCreateFunc = [activePhase, num1v1Arenas, teamSpirit, replayDataset, forceKickoffOnly](int arenaIdx) -> EnvCreateResult {
 			EnvCreateResult result = {};
 			result.arena = Arena::Create(GameMode::SOCCAR);
 			const int arenaPlayersPerTeam = (arenaIdx < num1v1Arenas) ? 1 : 2;
+			const bool is2v2 = (arenaPlayersPerTeam == 2);
 			for (int i = 0; i < arenaPlayersPerTeam; i++) {
 				result.arena->AddCar(Team::BLUE);
 				result.arena->AddCar(Team::ORANGE);
@@ -793,7 +798,7 @@ int main(int argc, char* argv[]) {
 				: nullptr;
 			result.actionParser = new CarnageAction();
 			result.obsBuilder = new DefaultObsPadded(2);
-			result.stateSetter = MakeStateSetter(activePhase, replayDataset, kickoffOnlyCtx, forceKickoffOnly);
+			result.stateSetter = MakeStateSetter(activePhase, replayDataset, kickoffOnlyCtx, forceKickoffOnly, is2v2);
 			result.terminalConditions = {
 				new NoTouchCondition(6)
 			};
