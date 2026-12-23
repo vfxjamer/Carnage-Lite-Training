@@ -169,6 +169,17 @@ namespace Carnage::Training {
 		);
 	}
 
+	inline constexpr std::uint64_t kMixedSplitChangeTimesteps = 27'580'000'000ULL;
+	inline constexpr double kMixed1v1FractionEarly = 0.4;
+	inline constexpr double kMixed1v1FractionLate = 0.5;
+
+	/// Returns the mixed-mode 1v1 arena fraction (40% before 27.58B, 50% at/after 27.58B).
+	constexpr double MixedMode1v1Fraction(std::uint64_t totalTimesteps) {
+		return totalTimesteps >= kMixedSplitChangeTimesteps
+			? kMixed1v1FractionLate
+			: kMixed1v1FractionEarly;
+	}
+
 	/// Computes the Phase 2 policy temperature linearly ramped over [kPhase2TempRampStartTimesteps, kPhase2TempRampEndTimesteps].
 	constexpr float Phase2PolicyTemperature(std::uint64_t totalTimesteps) {
 		if (totalTimesteps <= kPhase2TempRampStartTimesteps)

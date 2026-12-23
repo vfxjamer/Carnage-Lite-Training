@@ -139,26 +139,25 @@ namespace {
 			add("TouchBall", new LowBoostAboveCrossbarGate(new TouchBallTickDecayReward(), 0.0125f), earlyWeights.touchBall, 1.0f);
 			if (earlyWeights.inAir > 0.f)
 				add("InAir", new AirReward(), earlyWeights.inAir);
-			add("Energy", new EnergyReward(), 0.15f, 1.0f);
+			add("Energy", new EnergyReward(), 0.2f, 1.0f);
 			add("GoalAndConcede", new GoalReward(earlyWeights.concedeScale), earlyWeights.goalWeight);
 			add("KickoffOnlyGoal", new KickoffOnlyGoalReward(kickoffOnlyCtx, earlyWeights.concedeScale), earlyWeights.goalWeight);
 			add("GoalSpeed", new GoalSpeedReward(), 200.0f);
-			add("SaveBoost", new BoostAmountReward(), 0.04f, 1.0f);
+			add("SaveBoost", new BoostAmountReward(), 0.08f, 1.0f);
 			add("AirDribbleGoal", new AirDribbleGoalReward(-0.8f, true), 150.0f);
-			add("BoostPickup", new CarnageBoostPickupReward(), 10.0f, 1.0f);
+			add("BoostPickup", new CarnageBoostPickupReward(), 15.0f, 1.0f);
 			add("wave dash", new WaveDashReward(), 10.0f);
 			add("wall wavedash", new WallWaveDashReward(), 3.0f);
 			add("SupersonicBurst", new SupersonicBurstTickDecayReward(), 5.0f);
 			add("SupersonicBoostWaste", new SupersonicBoostWastePenalty(), 0.25f);
-			add("GroundedIdle", new GroundedIdlePenalty(), 0.08f);
 			add("WallClimbCarry", new LowBoostAboveCrossbarGate(new WallClimbCarryReward(300.f), 0.f), 0.75f);
 			add("WallAirDribbleSetup", new LowBoostAboveCrossbarGate(new WallAirDribbleSetupReward(300.f), 0.f), 5.0f);
 			add("AirDribbleChase", new LowBoostAboveCrossbarGate(new AirDribbleChaseReward(250.f, true), 0.f), 1.25f);
 			add("FlipResetHelp", new LowBoostAboveCrossbarGate(new FlipResetHelpReward(), 0.f), 1.25f);
 			add("FlipReset", new LowBoostAboveCrossbarGate(new FlipResetReward(), 0.f), 75.0f);
 			add("FlipResetStrike", new LowBoostAboveCrossbarGate(new FlipResetStrikeReward(450.f, 72ULL, 0.20f), 0.f), 150.0f);
-			add("Demo", new CarnageDemoReward(), 5.0f, 1.0f);
-			add("Bump", new CarnageBumpReward(), 2.5f, 1.0f);
+			add("Demo", new CarnageDemoReward(), 10.0f, 1.0f);
+			add("Bump", new CarnageBumpReward(), 5.0f, 1.0f);
 			return result;
 		}
 
@@ -650,13 +649,16 @@ int main(int argc, char* argv[]) {
 	}
 
 	const bool mixedMode = (requestedMode == "auto" || requestedMode == "mixed");
-	const int num1v1Arenas = requestedMode == "2v2"
-		? 0
-		: (requestedMode == "1v1"
-			? numGames
-			: static_cast<int>(std::lround(static_cast<double>(numGames) * 0.4)));
-	const int num2v2Arenas = numGames - num1v1Arenas;
 	const uint64_t latestCheckpoint = FindLatestCheckpointStep(saveDir);
+	auto computeNum1v1Arenas = [&](uint64_t totalTimesteps) -> int {
+		if (requestedMode == "2v2") return 0;
+		if (requestedMode == "1v1") return numGames;
+		return static_cast<int>(std::lround(
+			static_cast<double>(numGames) * Carnage::Training::MixedMode1v1Fraction(totalTimesteps)
+		));
+	};
+	int num1v1Arenas = computeNum1v1Arenas(latestCheckpoint);
+	int num2v2Arenas = numGames - num1v1Arenas;
 	runtime.hasTeamSpiritOverride = teamSpiritOverride.has_value();
 	runtime.teamSpiritOverride = teamSpiritOverride.value_or(0.f);
 	const float teamSpirit = runtime.hasTeamSpiritOverride
@@ -750,9 +752,20 @@ int main(int argc, char* argv[]) {
 	while (runtime.countedTimesteps < runMaxTimesteps) {
 		const int activePhase = Carnage::Training::EffectivePhaseAt(phase, runtime.countedTimesteps, autoPhase);
 		runtime.phase = activePhase;
-		const uint64_t stageMaxTimesteps = Carnage::Training::PhaseRunLimitTimesteps(
+		num1v1Arenas = computeNum1v1Arenas(runtime.countedTimesteps);
+		num2v2Arenas = numGames - num1v1Arenas;
+		uint64_t stageMaxTimesteps = Carnage::Training::PhaseRunLimitTimesteps(
 			activePhase, runMaxTimesteps, autoPhase
 		);
+		if (mixedMode
+			&& runtime.countedTimesteps < Carnage::Training::kMixedSplitChangeTimesteps
+			&& stageMaxTimesteps > Carnage::Training::kMixedSplitChangeTimesteps) {
+			stageMaxTimesteps = Carnage::Training::kMixedSplitChangeTimesteps;
+		}
+		if (mixedMode) {
+			RG_LOG("Mixed arena split: " << num1v1Arenas << " 1v1 / " << num2v2Arenas << " 2v2"
+				<< " (at " << runtime.countedTimesteps << " timesteps; stage limit " << stageMaxTimesteps << ")");
+		}
 
 		if (forceKickoffOnly) {
 			RG_LOG("State setter: 100% StateSetter.Kickoff.Only");
@@ -779,7 +792,7 @@ int main(int argc, char* argv[]) {
 			result.obsBuilder = new DefaultObsPadded(2);
 			result.stateSetter = MakeStateSetter(activePhase, replayDataset, kickoffOnlyCtx, forceKickoffOnly);
 			result.terminalConditions = {
-				new NoTouchCondition(10)
+				new NoTouchCondition(6)
 			};
 			// Phase 1 has no GoalReward; terminating on goals would create an implicit -gamma*V(s') goal penalty.
 			if (activePhase != 1)
@@ -905,6 +918,12 @@ int main(int argc, char* argv[]) {
 		iterationsRan += (learner.totalIterations - startIterations);
 		FlushRewardInterval(runtime.countedTimesteps);
 		runtime.rewardMetrics = {};
+		const bool canAdvanceStage = mixedMode
+			&& stageMaxTimesteps < runMaxTimesteps
+			&& runtime.countedTimesteps >= stageMaxTimesteps
+			&& (maxIterations <= 0 || iterationsRan < static_cast<uint64_t>(maxIterations));
+		if (canAdvanceStage)
+			continue;
 		break;
 	}
 	return EXIT_SUCCESS;

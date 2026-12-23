@@ -103,5 +103,11 @@ int main() {
 	CHECK(std::abs(ScheduledTeamSpirit(23'830'000'000ULL) - 0.4f) < 1e-6f);
 	CHECK(ScheduledTeamSpirit(27'580'000'000ULL) == 0.6f);
 	CHECK(ScheduledTeamSpirit(50'000'000'000ULL) == 0.6f);
+
+	CHECK(kMixedSplitChangeTimesteps == 27'580'000'000ULL);
+	CHECK(MixedMode1v1Fraction(0) == 0.4);
+	CHECK(MixedMode1v1Fraction(kMixedSplitChangeTimesteps - 1) == 0.4);
+	CHECK(MixedMode1v1Fraction(kMixedSplitChangeTimesteps) == 0.5);
+	CHECK(MixedMode1v1Fraction(50'000'000'000ULL) == 0.5);
 	return 0;
 }
