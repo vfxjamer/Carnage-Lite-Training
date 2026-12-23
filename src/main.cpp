@@ -150,12 +150,12 @@ namespace {
 			add("wall wavedash", new WallWaveDashReward(), 3.0f);
 			add("SupersonicBurst", new SupersonicBurstTickDecayReward(), 5.0f);
 			add("SupersonicBoostWaste", new SupersonicBoostWastePenalty(), 0.25f);
-			add("WallClimbCarry", new LowBoostAboveCrossbarGate(new WallClimbCarryReward(300.f), 0.f), 0.75f);
-			add("WallAirDribbleSetup", new LowBoostAboveCrossbarGate(new WallAirDribbleSetupReward(300.f), 0.f), 5.0f);
-			add("AirDribbleChase", new LowBoostAboveCrossbarGate(new AirDribbleChaseReward(250.f, true), 0.f), 1.25f);
-			add("FlipResetHelp", new LowBoostAboveCrossbarGate(new FlipResetHelpReward(), 0.f), 1.25f);
-			add("FlipReset", new LowBoostAboveCrossbarGate(new FlipResetReward(), 0.f), 75.0f);
-			add("FlipResetStrike", new LowBoostAboveCrossbarGate(new FlipResetStrikeReward(450.f, 72ULL, 0.20f), 0.f), 150.0f);
+			add("WallClimbCarry", new LowBoostAboveCrossbarGate(new WallClimbCarryReward(300.f), 0.f), 0.75f, 0.8f);
+			add("WallAirDribbleSetup", new LowBoostAboveCrossbarGate(new WallAirDribbleSetupReward(300.f), 0.f), 5.0f, 0.8f);
+			add("AirDribbleChase", new LowBoostAboveCrossbarGate(new AirDribbleChaseReward(250.f, true), 0.f), 1.25f, 0.8f);
+			add("FlipResetHelp", new LowBoostAboveCrossbarGate(new FlipResetHelpReward(), 0.f), 1.25f, 0.8f);
+			add("FlipReset", new LowBoostAboveCrossbarGate(new FlipResetReward(), 0.f), 75.0f, 0.8f);
+			add("FlipResetStrike", new LowBoostAboveCrossbarGate(new FlipResetStrikeReward(450.f, 72ULL, 0.20f), 0.f), 150.0f, 0.8f);
 			add("AirShot", new AirShotReward(), 15.0f, 0.8f);
 			add("AirTouch", new AerialContactReward(), earlyWeights.airTouch, 0.8f);
 			add("Demo", new CarnageDemoReward(), 10.0f, 1.0f);
@@ -833,9 +833,9 @@ int main(int argc, char* argv[]) {
 		config.writeCsvMetrics = resolvedWriteCsv;
 		config.savePolicyVersions = true;
 		config.skillTracker.enabled = true;
-		config.skillTracker.num1v1Arenas = 5;
-		config.skillTracker.num2v2Arenas = 5;
-		config.skillTracker.numArenas = 10;
+		config.skillTracker.num1v1Arenas = 50;
+		config.skillTracker.num2v2Arenas = 50;
+		config.skillTracker.numArenas = 100;
 		config.skillTracker.simTime = 300.f;
 		config.skillTracker.maxSimTime = 300.f;
 		config.skillTracker.ratingInc = 16.f;
@@ -913,7 +913,7 @@ int main(int argc, char* argv[]) {
 			<< (runtime.hasTeamSpiritOverride ? " (override)" : " (scheduled)")
 			<< " | zeroSumWrappers: " << runtime.zeroSumRewards.size()
 			<< " | wandb: " << (config.sendMetrics && !config.renderMode ? config.metricsProjectName : "off"));
-		RG_LOG("Checkpoint ELO: every 75,000,000 timesteps; built-in GGL self-play ratings (5x 300s 1v1 + 5x 300s 2v2, separate W&B metrics).");
+		RG_LOG("Checkpoint ELO: every 75,000,000 timesteps; built-in GGL self-play ratings (50x 300s 1v1 + 50x 300s 2v2, separate W&B metrics).");
 		RG_LOG("Reward metrics sink: " << (runtime.writeCsvMetrics ? runtime.rewardMetricsPath.string() : "W&B only (CSV disabled)"));
 
 		learner.Start();
