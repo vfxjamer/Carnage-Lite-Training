@@ -36,14 +36,14 @@ int main() {
 	CHECK(phaseOneRewards.goalWeight == 0.f);
 	CHECK(phaseOneRewards.airTouch == 0.f);
 	const auto phaseTwoRewards = GetEarlyPhaseRewardWeights(2);
-	CHECK(phaseTwoRewards.touchBall == 2.f);
+	CHECK(phaseTwoRewards.touchBall == 3.f);
 	CHECK(phaseTwoRewards.speedTowardBall == 0.f);
 	CHECK(phaseTwoRewards.faceBall == 0.f);
 	CHECK(phaseTwoRewards.inAir == 0.f);
 	CHECK(phaseTwoRewards.ballVelocityTowardGoal == 0.f);
-	CHECK(phaseTwoRewards.goalWeight == 130.f);
+	CHECK(phaseTwoRewards.goalWeight == 80.f);
 	CHECK(phaseTwoRewards.concedeScale == -0.8f);
-	CHECK(phaseTwoRewards.airTouch == 10.f);
+	CHECK(phaseTwoRewards.airTouch == 5.f);
 
 	CHECK(kPhase1Timesteps == 100'000'000ULL);
 	CHECK(kPhase1_5Timesteps == 10'000'000'000ULL);
@@ -69,8 +69,16 @@ int main() {
 	CHECK(kCheckpointTimesteps == 5'000'000ULL);
 	CHECK(kEvalTimesteps == 75'000'000ULL);
 	CHECK(kPhase2CriticDropTimesteps == 8'000'000'000ULL);
-	CHECK(kPhase2PolicyLR == 1.5e-4f);
+	CHECK(kPhase2PolicyLR == 0.8e-4f);
 	CHECK(kPhase2EarlyCriticLR == 2.0e-4f);
+	CHECK(ScheduledWaveDashWeight(30'000'000'000ULL) == 6.0f);
+	CHECK(ScheduledWaveDashWeight(kDashBoostStartTimesteps) == 20.0f);
+	CHECK(ScheduledWaveDashWeight(kDashBoostEndTimesteps - 1) == 20.0f);
+	CHECK(ScheduledWaveDashWeight(kDashBoostEndTimesteps) == 6.0f);
+	CHECK(ScheduledWallWaveDashWeight(30'000'000'000ULL) == 3.0f);
+	CHECK(ScheduledWallWaveDashWeight(kDashBoostStartTimesteps) == 10.0f);
+	CHECK(ScheduledWallWaveDashWeight(kDashBoostEndTimesteps - 1) == 10.0f);
+	CHECK(ScheduledWallWaveDashWeight(kDashBoostEndTimesteps) == 3.0f);
 	CHECK(IsNumericCheckpointName("5000000"));
 	CHECK(!IsNumericCheckpointName("5000000.tmp"));
 	CHECK(!IsNumericCheckpointName(""));

@@ -98,7 +98,7 @@ namespace Carnage::Training {
 		if (phase == 1)
 			return { 50.f, 5.f, 1.f, 0.15f, 0.f, 0.f, -0.8f, 0.f };
 		if (phase == 2)
-			return { 2.f, 0.f, 0.f, 0.f, 0.f, 130.f, -0.8f, 10.0f };
+			return { 3.f, 0.f, 0.f, 0.f, 0.f, 80.f, -0.8f, 5.0f };
 		return {};
 	}
 
@@ -146,8 +146,31 @@ namespace Carnage::Training {
 	}
 
 	inline constexpr std::uint64_t kPhase2CriticDropTimesteps = 8'000'000'000ULL;
-	inline constexpr float kPhase2PolicyLR = 1.5e-4f;
+	inline constexpr float kPhase2PolicyLR = 0.8e-4f;
 	inline constexpr float kPhase2EarlyCriticLR = 2.0e-4f;
+
+	inline constexpr std::uint64_t kDashBoostStartTimesteps = 30'940'000'000ULL;
+	inline constexpr std::uint64_t kDashBoostLengthTimesteps = 10'000'000'000ULL;
+	inline constexpr std::uint64_t kDashBoostEndTimesteps =
+		kDashBoostStartTimesteps + kDashBoostLengthTimesteps;
+	inline constexpr float kWaveDashWeightBoost = 20.0f;
+	inline constexpr float kWaveDashWeightNormal = 6.0f;
+	inline constexpr float kWallWaveDashWeightBoost = 10.0f;
+	inline constexpr float kWallWaveDashWeightNormal = 3.0f;
+
+	/// Boosts wave dash to 20.0 for [30.94B, 40.94B], then holds at 6.0.
+	constexpr float ScheduledWaveDashWeight(std::uint64_t totalTimesteps) {
+		return (totalTimesteps >= kDashBoostStartTimesteps && totalTimesteps < kDashBoostEndTimesteps)
+			? kWaveDashWeightBoost
+			: kWaveDashWeightNormal;
+	}
+
+	/// Boosts wall wavedash to 10.0 for [30.94B, 40.94B], then holds at 3.0.
+	constexpr float ScheduledWallWaveDashWeight(std::uint64_t totalTimesteps) {
+		return (totalTimesteps >= kDashBoostStartTimesteps && totalTimesteps < kDashBoostEndTimesteps)
+			? kWallWaveDashWeightBoost
+			: kWallWaveDashWeightNormal;
+	}
 
 	inline constexpr std::uint64_t kTeamSpiritRampStartTimesteps = 20'080'000'000ULL;
 	inline constexpr std::uint64_t kTeamSpiritRampLengthTimesteps = 7'500'000'000ULL;
