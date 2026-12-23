@@ -14,6 +14,7 @@ namespace Carnage::Training {
 	inline constexpr int kPhase1_5Id = 15;
 	inline constexpr std::uint64_t kPhase1Timesteps = 100'000'000ULL;
 	inline constexpr std::uint64_t kPhase1_5Timesteps = 10'000'000'000ULL;
+	inline constexpr std::uint64_t kCurrentRunTimesteps = 60'000'000'000ULL;
 	inline constexpr std::uint64_t kCheckpointTimesteps = 5'000'000ULL;
 	inline constexpr std::uint64_t kEvalTimesteps = 75'000'000ULL;
 	inline constexpr std::uint64_t kRewardMetricsIntervalTimesteps = 5'000'000ULL;
@@ -42,9 +43,12 @@ namespace Carnage::Training {
 		}
 	}
 
-	/// Returns requestedTimesteps when positive, or 0 for an unlimited run.
+	/// Clamps requestedTimesteps to (0, kCurrentRunTimesteps], defaulting to kCurrentRunTimesteps (60B).
 	constexpr std::uint64_t BoundedRunTimesteps(std::int64_t requestedTimesteps) {
-		return requestedTimesteps > 0 ? static_cast<std::uint64_t>(requestedTimesteps) : 0ULL;
+		if (requestedTimesteps <= 0
+			|| static_cast<std::uint64_t>(requestedTimesteps) > kCurrentRunTimesteps)
+			return kCurrentRunTimesteps;
+		return static_cast<std::uint64_t>(requestedTimesteps);
 	}
 
 	/// Returns the active training phase for totalTimesteps when autoPhase is enabled (1 -> 1.5 at 100M -> 2 at 10B).
