@@ -4,7 +4,7 @@
 
 namespace RLGC {
 	struct PlayerEventState {
-		bool goal, save, assist, shot, shotPass, bump, bumped, demo, demoed;
+		bool goal, save, assist, shot, shotPass, bump, bumped, demo, demoed, teammateBump;
 
 		PlayerEventState() {
 			memset(this, 0, sizeof(*this));

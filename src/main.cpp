@@ -158,6 +158,7 @@ namespace {
 			add("FlipResetStrike", new LowBoostAboveCrossbarGate(new FlipResetStrikeReward(450.f, 72ULL, 0.20f), 0.f), 150.0f);
 			add("Demo", new CarnageDemoReward(), 10.0f, 1.0f);
 			add("Bump", new CarnageBumpReward(), 5.0f, 1.0f);
+			add("TeammateBump", new TeammateBumpPenalty(), 2.5f);
 			return result;
 		}
 

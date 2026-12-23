@@ -42,8 +42,11 @@ void _SaveEventCallback(Arena* arena, Car* saver, void* userInfo) {
 }
 
 void _BumpCallback(Arena* arena, Car* bumper, Car* victim, bool isDemo, void* userInfo) {
-	if (bumper->team == victim->team)
+	if (bumper->team == victim->team) {
+		IncPlayerCounter<&RLGC::PlayerEventState::teammateBump>(bumper, userInfo);
+		IncPlayerCounter<&RLGC::PlayerEventState::teammateBump>(victim, userInfo);
 		return;
+	}
 
 	IncPlayerCounter<&RLGC::PlayerEventState::bump>(bumper, userInfo);
 	IncPlayerCounter<&RLGC::PlayerEventState::bumped>(victim, userInfo);
@@ -1015,8 +1018,15 @@ struct RLGC::RocketGPUEnvBackend {
 					gs.prevDemos[slot * 7 + k] = curDemo;
 
 					const int otherIdx = (i + k + 1) & 7;
-					if (otherIdx >= numCars || gameSt.players[otherIdx].team == gameSt.players[i].team)
+					if (otherIdx >= numCars)
 						continue;
+					if (gameSt.players[otherIdx].team == gameSt.players[i].team) {
+						if (curBump != prevB) {
+							gameSt.players[i].eventState.teammateBump = true;
+							gameSt.players[otherIdx].eventState.teammateBump = true;
+						}
+						continue;
+					}
 					if (curBump != prevB) {
 						gameSt.players[i].eventState.bump = true;
 						gameSt.players[otherIdx].eventState.bumped = true;

@@ -1594,5 +1594,21 @@ int main() {
 		CHECK(std::abs(zeroGate.GetReward(p, state, false)) < 1e-6f);
 	}
 
+	{
+		// TeammateBumpPenalty fires -1.f only on same-team bump events; opponent bump reward stays 0.
+		RLGC::TeammateBumpPenalty tmPenalty;
+		RLGC::CarnageBumpReward oppBump;
+		RLGC::GameState state;
+		RLGC::Player p;
+		p.team = Team::BLUE;
+		p.eventState = {};
+		CHECK(std::abs(tmPenalty.GetReward(p, state, false)) < 1e-6f);
+		p.eventState.teammateBump = true;
+		CHECK(std::abs(tmPenalty.GetReward(p, state, false) + 1.f) < 1e-6f);
+		CHECK(std::abs(oppBump.GetReward(p, state, false)) < 1e-6f);
+		p.ResetBeforeStep();
+		CHECK(std::abs(tmPenalty.GetReward(p, state, false)) < 1e-6f);
+	}
+
 	return 0;
 }

@@ -1569,6 +1569,13 @@ namespace RLGC {
 		}
 	};
 
+	class TeammateBumpPenalty : public Reward {
+	public:
+		float GetReward(const Player& player, const GameState&, bool) override {
+			return player.eventState.teammateBump ? -1.f : 0.f;
+		}
+	};
+
 	/**
 	 * Scales an inner reward by lowBoostScale whenever the player is above minZ
 	 * (default: crossbar height GOAL_HEIGHT = 642.775 uu) with boost strictly below minBoost (25).
