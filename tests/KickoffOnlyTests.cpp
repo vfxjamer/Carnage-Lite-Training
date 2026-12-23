@@ -265,7 +265,7 @@ int main() {
 		if (envRender->state.terminals[0] != RLGC::TerminalType::NOT_TERMINAL)
 			sawRenderTerminal = true;
 	}
-	CHECK(Carnage::Training::GetEarlyPhaseRewardWeights(2).airTouch == 10.0f);
+	CHECK(Carnage::Training::GetEarlyPhaseRewardWeights(2).airTouch == 5.0f);
 	CHECK(sawRenderTerminal);
 
 	return 0;
