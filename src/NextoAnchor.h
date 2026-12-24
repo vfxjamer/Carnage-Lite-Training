@@ -26,7 +26,7 @@
 #include <vector>
 
 namespace Carnage::Eval {
-	inline constexpr float kNextoAnchorElo = 1500.0f;
+	inline constexpr float kNextoAnchorElo = 1102.0f;
 	inline constexpr int kNextoNumEntities1v1 = 37; // 2 players + 1 ball + 34 boost pads
 	inline constexpr int kNextoQueryDim = 32;
 	inline constexpr int kNextoKVDim = 24;
@@ -521,10 +521,10 @@ namespace Carnage::Eval {
 
 			res.handled = true;
 			res.newRating = newElo;
-			res.rankName = "NextoAnchor-1500";
+			res.rankName = "NextoAnchor-1102";
 			res.summaryLine = ss.str();
-			res.extraMetrics.emplace_back("Rating/Nexto1500_WinRate", winRate);
-			res.extraMetrics.emplace_back("Rating/Nexto1500_GoalShare", goalShare);
+			res.extraMetrics.emplace_back("Rating/Nexto1102_WinRate", winRate);
+			res.extraMetrics.emplace_back("Rating/Nexto1102_GoalShare", goalShare);
 			return res;
 		}
 	};

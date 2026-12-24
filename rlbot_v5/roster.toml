@@ -97,7 +97,7 @@ tier = "grand_champ"
 agent_id = "rlgym/nexto"
 repo = "VirxEC/NectoFamily"
 bot_toml = "Botpack/NectoFamily/nexto/bot.toml"
-anchor_elo = 1075.0
+anchor_elo = 1102.0
 supports_1v1_tag = true
 
 [[opponents]]
@@ -107,7 +107,7 @@ tier = "grand_champ"
 agent_id = "Reiud-Ad/Rain100B"
 repo = "Reiud-Ad/RainStream"
 bot_toml = "Botpack/RainStream/rlbot/bot.toml"
-anchor_elo = 1200.0
+anchor_elo = 1390.0
 supports_1v1_tag = true
 
 [[opponents]]
@@ -127,7 +127,7 @@ tier = "grand_champ"
 agent_id = "RocketForge/ducky/v5.27"
 repo = "bccessnadev/RLBot-Ducky"
 bot_toml = "Botpack/RLBot-Ducky/rlbot/bot.toml"
-anchor_elo = 1285.0
+anchor_elo = 1011.0
 supports_1v1_tag = true
 
 [[opponents]]
@@ -157,7 +157,7 @@ tier = "ssl"
 agent_id = "SoldierDoge/GalactusV2"
 repo = "SoldierDoge/GalactusV2"
 bot_toml = "Botpack/GalactusV2/rlbot/bot.toml"
-anchor_elo = 1740.0
+anchor_elo = 1485.0
 supports_1v1_tag = true
 
 [[opponents]]
@@ -167,7 +167,7 @@ tier = "ssl"
 agent_id = "SubparNova/Megabyte"
 repo = "SubparN0va/ByteBotpack"
 bot_toml = "Botpack/ByteBotpack/rlbot/bot.toml"
-anchor_elo = 1400.0
+anchor_elo = 1372.0
 supports_1v1_tag = true
 
 [[opponents]]
@@ -177,7 +177,7 @@ tier = "ssl"
 agent_id = "phrog/Kira"
 repo = "stepkrav06/Kira"
 bot_toml = "Botpack/Kira/rlbot/bot.toml"
-anchor_elo = 1400.0
+anchor_elo = 1402.0
 supports_1v1_tag = true
 
 [[opponents]]
@@ -197,7 +197,7 @@ tier = "grand_champ"
 agent_id = "happybavarian07/fury"
 repo = "HappyBavarian07/FuryBotpack"
 bot_toml = "Botpack/FuryBotpack/rlbot/bot.toml"
-anchor_elo = 1258.0
+anchor_elo = 1327.0
 supports_1v1_tag = true
 
 [[opponents]]
@@ -207,5 +207,5 @@ tier = "grand_champ"
 agent_id = "rolv/ripple/1.1"
 repo = "Rolv-Arild/Ripple-RLBot"
 bot_toml = "Botpack/Ripple-RLBot/bots/v1.1/ripple-v1.1.bot.toml"
-anchor_elo = 1258.0
+anchor_elo = 1190.0
 supports_1v1_tag = true
