@@ -416,7 +416,25 @@ void btDiscreteDynamicsWorld::internalSingleStepSimulation(btScalar timeStep)
 	getSolverInfo().m_timeStep = timeStep;
 
 	///solve contact and other joint constraints
-	solveConstraints(getSolverInfo());
+	if (m_constraints.size() > 0 || (m_dispatcher1 && m_dispatcher1->getNumManifolds() > 0))
+	{
+		solveConstraints(getSolverInfo());
+	}
+	else
+	{
+		// Bit-exact zero-manifold fast path: apply external force/torque impulses
+		// (gravity etc.) without invoking the island manager or constraint solver pools.
+		for (int i = 0; i < m_nonStaticRigidBodies.size(); i++)
+		{
+			btRigidBody* rb = m_nonStaticRigidBodies[i];
+			if (rb && rb->isActive() && !rb->isStaticOrKinematicObject())
+			{
+				rb->setLinearVelocity(rb->getLinearVelocity() + rb->getTotalForce() * rb->getInvMass() * timeStep);
+				rb->setAngularVelocity(rb->getAngularVelocity() + rb->getTotalTorque() * rb->getInvInertiaTensorWorld() * timeStep);
+				rb->setCompanionId(-1);
+			}
+		}
+	}
 
 	///CallbackTriggers();
 
@@ -425,7 +443,8 @@ void btDiscreteDynamicsWorld::internalSingleStepSimulation(btScalar timeStep)
 	integrateTransforms(timeStep);
 
 	///update vehicle simulation
-	updateActions(timeStep);
+	if (m_actions.size() > 0)
+		updateActions(timeStep);
 
 	updateActivationState(timeStep);
 

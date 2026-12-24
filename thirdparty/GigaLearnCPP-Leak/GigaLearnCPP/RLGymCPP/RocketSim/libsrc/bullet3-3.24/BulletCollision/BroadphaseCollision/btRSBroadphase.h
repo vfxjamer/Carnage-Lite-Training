@@ -177,6 +177,14 @@ public:
 	virtual void getAabb(btBroadphaseProxy* proxy, btVector3& aabbMin, btVector3& aabbMax) const;
 
 	virtual void rayTest(const btVector3& rayFrom, const btVector3& rayTo, btBroadphaseRayCallback& rayCallback, const btVector3& aabbMin = btVector3(0, 0, 0), const btVector3& aabbMax = btVector3(0, 0, 0));
+	virtual bool rayTestVehicleFast(
+		const btVector3& rayFrom,
+		const btVector3& rayTo,
+		const class btCollisionObject* ignoreObj,
+		const class btCollisionObject*& outHitObj,
+		btVector3& outHitPoint,
+		btVector3& outHitNormal,
+		btScalar& outHitFraction);
 	virtual void aabbTest(const btVector3& aabbMin, const btVector3& aabbMax, btBroadphaseAabbCallback& callback);
 
 	btOverlappingPairCache* getOverlappingPairCache() {

@@ -861,12 +861,14 @@ void GGL::PPOLearner::InferRolloutStepCPURaw(
 		const uint64_t* randPtr = tlRandWords.data();
 
 		const int numThreads = RLGC::g_ThreadPool.GetNumThreads();
-		constexpr int64_t CHUNK_SIZE = 32;
-		const int numChunks = (int)((N + CHUNK_SIZE - 1) / CHUNK_SIZE);
+		const int64_t chunkSize = (numThreads > 1)
+			? std::max<int64_t>(32, (N + numThreads - 1) / numThreads)
+			: N;
+		const int numChunks = (int)((N + chunkSize - 1) / chunkSize);
 		if (numChunks >= 2 && numThreads > 1) {
 			RLGC::g_ThreadPool.StartBatchedJobsRange(0, numChunks, [=](int cIdx) {
-				const int64_t rowStart = (int64_t)cIdx * CHUNK_SIZE;
-				const int64_t rowEnd = std::min<int64_t>(N, rowStart + CHUNK_SIZE);
+				const int64_t rowStart = (int64_t)cIdx * chunkSize;
+				const int64_t rowEnd = std::min<int64_t>(N, rowStart + chunkSize);
 				const int cN = (int)(rowEnd - rowStart);
 
 				thread_local std::vector<float> tlA, tlB, tlShared, tlRow;

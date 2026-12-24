@@ -787,8 +787,16 @@ void Arena::Step(int ticksToSimulate) {
 		}
 
 		if (hasArenaStuff && !ballOnly) {
-			for (BoostPad* pad : _boostPads)
-				pad->_PreTickUpdate(tickTime);
+			for (BoostPad* pad : _boostPads) {
+				auto& st = pad->_internalState;
+				if (st.cooldown > 0) {
+					st.cooldown = RS_MAX(st.cooldown - tickTime, 0);
+					st.isActive = (st.cooldown == 0);
+				} else if (!st.isActive) {
+					st.isActive = true;
+				}
+				st.curLockedCar = NULL;
+			}
 		}
 
 		// Update ball

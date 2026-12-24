@@ -31,7 +31,28 @@ btRigidBody& btActionInterface::getFixedBody()
 
 void* btDefaultVehicleRaycaster::castRay(const btVector3& from, const btVector3& to, const btCollisionObject* ignoreObj, btVehicleRaycasterResult& result)
 {
-	//	RayResultCallback& resultCallback;
+	if (btBroadphaseInterface* bp = m_dynamicsWorld->getBroadphase())
+	{
+		const btCollisionObject* hitObj = 0;
+		btVector3 hitPoint, hitNormal;
+		btScalar hitFrac = btScalar(1.0);
+		if (bp->rayTestVehicleFast(from, to, ignoreObj, hitObj, hitPoint, hitNormal, hitFrac))
+		{
+			if (hitObj)
+			{
+				const btRigidBody* body = btRigidBody::upcast(hitObj);
+				if (body && body->hasContactResponse())
+				{
+					result.m_hitPointInWorld = hitPoint;
+					result.m_hitNormalInWorld = hitNormal;
+					result.m_hitNormalInWorld.normalize();
+					result.m_distFraction = hitFrac;
+					return (void*)body;
+				}
+			}
+			return 0;
+		}
+	}
 
 	btCollisionWorld::ClosestRayResultCallback rayCallback(from, to, ignoreObj);
 

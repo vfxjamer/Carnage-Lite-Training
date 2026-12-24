@@ -75,6 +75,21 @@ public:
 	virtual void resetPool(btCollisionDispatcher* dispatcher) { (void)dispatcher; };
 
 	virtual void printStats() = 0;
+
+	// RocketSim fast path for short vehicle suspension raycasts (returns false if unsupported).
+	virtual bool rayTestVehicleFast(
+		const btVector3& rayFrom,
+		const btVector3& rayTo,
+		const class btCollisionObject* ignoreObj,
+		const class btCollisionObject*& outHitObj,
+		btVector3& outHitPoint,
+		btVector3& outHitNormal,
+		btScalar& outHitFraction)
+	{
+		(void)rayFrom; (void)rayTo; (void)ignoreObj;
+		(void)outHitObj; (void)outHitPoint; (void)outHitNormal; (void)outHitFraction;
+		return false;
+	}
 };
 
 #endif  //BT_BROADPHASE_INTERFACE_H

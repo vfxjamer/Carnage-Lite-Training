@@ -375,6 +375,189 @@ void btRSBroadphase::rayTest(const btVector3& rayFrom, const btVector3& rayTo, b
 	}
 }
 
+#include "../CollisionDispatch/btCollisionObject.h"
+#include "../CollisionDispatch/btCollisionWorld.h"
+#include "../CollisionShapes/btStaticPlaneShape.h"
+#include "../CollisionShapes/btBvhTriangleMeshShape.h"
+#include "../NarrowPhaseCollision/btRaycastCallback.h"
+
+bool btRSBroadphase::rayTestVehicleFast(
+	const btVector3& rayFrom,
+	const btVector3& rayTo,
+	const btCollisionObject* ignoreObj,
+	const btCollisionObject*& outHitObj,
+	btVector3& outHitPoint,
+	btVector3& outHitNormal,
+	btScalar& outHitFraction)
+{
+	const float rayLenSq = rayFrom.distance2(rayTo);
+	if (rayLenSq >= cellSizeSq)
+		return false;
+
+	const Cell& cell = cells[GetCellIdx(rayFrom)];
+	btScalar closestFrac = btScalar(1.0);
+	const btCollisionObject* hitObj = 0;
+	btVector3 hitNormal(0, 0, 1);
+
+	bool rayDataReady = false;
+	btVector3 rayDirInverse;
+	unsigned int signs[3];
+
+	auto ensureRayData = [&]() {
+		if (rayDataReady) return;
+		const btVector3 rayDir = rayTo - rayFrom;
+		rayDirInverse[0] = rayDir[0] == btScalar(0.0) ? btScalar(BT_LARGE_FLOAT) : btScalar(1.0) / rayDir[0];
+		rayDirInverse[1] = rayDir[1] == btScalar(0.0) ? btScalar(BT_LARGE_FLOAT) : btScalar(1.0) / rayDir[1];
+		rayDirInverse[2] = rayDir[2] == btScalar(0.0) ? btScalar(BT_LARGE_FLOAT) : btScalar(1.0) / rayDir[2];
+		signs[0] = rayDirInverse[0] < 0.0;
+		signs[1] = rayDirInverse[1] < 0.0;
+		signs[2] = rayDirInverse[2] < 0.0;
+		rayDataReady = true;
+	};
+
+	constexpr int kRayFilterGroup = btBroadphaseProxy::DefaultFilter;
+	constexpr int kRayFilterMask = btBroadphaseProxy::AllFilter;
+
+	// Fast static handles (planes + BVH triangle meshes)
+	const size_t numStatic = cell.staticHandles.size();
+	for (size_t s = 0; s < numStatic; s++) {
+		btRSBroadphaseProxy* otherProxy = cell.staticHandles[s];
+		const btCollisionObject* co = static_cast<const btCollisionObject*>(otherProxy->m_clientObject);
+		if (!co || co == ignoreObj)
+			continue;
+		if (!((otherProxy->m_collisionFilterGroup & kRayFilterMask) && (kRayFilterGroup & otherProxy->m_collisionFilterMask)))
+			continue;
+
+		const btCollisionShape* shape = co->getCollisionShape();
+		const int shapeType = shape->getShapeType();
+		if (shapeType == STATIC_PLANE_PROXYTYPE) {
+			const btStaticPlaneShape* plane = static_cast<const btStaticPlaneShape*>(shape);
+			const btTransform& xf = co->getWorldTransform();
+			const btMatrix3x3& b = xf.getBasis();
+			const btVector3& o = xf.getOrigin();
+			const btVector3& nLocal = plane->getPlaneNormal();
+			const btScalar planeConst = plane->getPlaneConstant();
+			btVector3 nWorld = nLocal;
+			btScalar d0, d1;
+			if (b[0][0] == 1 && b[1][1] == 1 && b[2][2] == 1 &&
+				b[0][1] == 0 && b[0][2] == 0 && b[1][0] == 0 && b[1][2] == 0 && b[2][0] == 0 && b[2][1] == 0) {
+				d0 = nLocal.dot(rayFrom - o) - planeConst;
+				d1 = nLocal.dot(rayTo - o) - planeConst;
+			} else {
+				const btTransform inv = xf.inverse();
+				d0 = nLocal.dot(inv * rayFrom) - planeConst;
+				d1 = nLocal.dot(inv * rayTo) - planeConst;
+				nWorld = b * nLocal;
+			}
+			const btScalar denom = d0 - d1;
+			if (d0 > btScalar(0.0) && d1 <= btScalar(0.0) && denom > SIMD_EPSILON) {
+				const btScalar frac = d0 / denom;
+				if (frac < closestFrac) {
+					closestFrac = frac;
+					hitObj = co;
+					hitNormal = nWorld;
+				}
+			}
+			continue;
+		}
+
+		ensureRayData();
+		btVector3 bounds[2] = { otherProxy->m_aabbMin, otherProxy->m_aabbMax };
+		btScalar hitLambda = btScalar(1.0);
+		if (!btRayAabb2(rayFrom, rayDirInverse, signs, bounds, hitLambda, 0.f, btScalar(1.0)))
+			continue;
+
+		if (shapeType == TRIANGLE_MESH_SHAPE_PROXYTYPE) {
+			const btTransform& xf = co->getWorldTransform();
+			const btMatrix3x3& b = xf.getBasis();
+			const btVector3& o = xf.getOrigin();
+			const bool rotId = (b[0][0] == 1 && b[1][1] == 1 && b[2][2] == 1 &&
+				b[0][1] == 0 && b[0][2] == 0 && b[1][0] == 0 && b[1][2] == 0 && b[2][0] == 0 && b[2][1] == 0);
+			btVector3 fromL, toL;
+			if (rotId) {
+				fromL = rayFrom - o;
+				toL = rayTo - o;
+			} else {
+				const btTransform inv = xf.inverse();
+				fromL = inv * rayFrom;
+				toL = inv * rayTo;
+			}
+
+			struct FastTriCB : public btTriangleRaycastCallback {
+				btScalar& m_closestFrac;
+				const btCollisionObject*& m_hitObj;
+				btVector3& m_hitNormal;
+				const btCollisionObject* m_co;
+				const btMatrix3x3& m_basis;
+				bool m_rotId;
+				FastTriCB(const btVector3& f, const btVector3& t, btScalar& cf, const btCollisionObject*& ho,
+					btVector3& hn, const btCollisionObject* co, const btMatrix3x3& basis, bool rotId)
+					: btTriangleRaycastCallback(f, t, 0),
+					m_closestFrac(cf), m_hitObj(ho), m_hitNormal(hn), m_co(co), m_basis(basis), m_rotId(rotId)
+				{
+					m_hitFraction = cf;
+				}
+				virtual btScalar reportHit(const btVector3& hitNormalLocal, btScalar hitFraction, int, int) {
+					if (hitFraction < m_closestFrac) {
+						m_closestFrac = hitFraction;
+						m_hitObj = m_co;
+						m_hitNormal = m_rotId ? hitNormalLocal : (m_basis * hitNormalLocal);
+					}
+					return m_closestFrac;
+				}
+			} rcb(fromL, toL, closestFrac, hitObj, hitNormal, co, b, rotId);
+			static_cast<btBvhTriangleMeshShape*>(const_cast<btCollisionShape*>(shape))->performRaycast(&rcb, fromL, toL);
+		} else {
+			btCollisionWorld::ClosestRayResultCallback rayCb(rayFrom, rayTo, ignoreObj);
+			rayCb.m_closestHitFraction = closestFrac;
+			btTransform fromT, toT;
+			fromT.setIdentity(); fromT.setOrigin(rayFrom);
+			toT.setIdentity(); toT.setOrigin(rayTo);
+			btCollisionWorld::rayTestSingle(fromT, toT, const_cast<btCollisionObject*>(co), const_cast<btCollisionShape*>(shape), co->getWorldTransform(), rayCb);
+			if (rayCb.hasHit() && rayCb.m_closestHitFraction < closestFrac) {
+				closestFrac = rayCb.m_closestHitFraction;
+				hitObj = rayCb.m_collisionObject;
+				hitNormal = rayCb.m_hitNormalWorld;
+			}
+		}
+	}
+
+	// Dynamic handles (skip self immediately!)
+	const size_t numDyn = cell.dynHandles.size();
+	for (size_t d = 0; d < numDyn; d++) {
+		btRSBroadphaseProxy* otherProxy = cell.dynHandles[d];
+		const btCollisionObject* co = static_cast<const btCollisionObject*>(otherProxy->m_clientObject);
+		if (!co || co == ignoreObj)
+			continue;
+		if (!((otherProxy->m_collisionFilterGroup & kRayFilterMask) && (kRayFilterGroup & otherProxy->m_collisionFilterMask)))
+			continue;
+		ensureRayData();
+		btVector3 bounds[2] = { otherProxy->m_aabbMin, otherProxy->m_aabbMax };
+		btScalar hitLambda = btScalar(1.0);
+		if (!btRayAabb2(rayFrom, rayDirInverse, signs, bounds, hitLambda, 0.f, btScalar(1.0)))
+			continue;
+		btCollisionWorld::ClosestRayResultCallback rayCb(rayFrom, rayTo, ignoreObj);
+		rayCb.m_closestHitFraction = closestFrac;
+		btTransform fromT, toT;
+		fromT.setIdentity(); fromT.setOrigin(rayFrom);
+		toT.setIdentity(); toT.setOrigin(rayTo);
+		btCollisionWorld::rayTestSingle(fromT, toT, const_cast<btCollisionObject*>(co), const_cast<btCollisionShape*>(co->getCollisionShape()), co->getWorldTransform(), rayCb);
+		if (rayCb.hasHit() && rayCb.m_closestHitFraction < closestFrac) {
+			closestFrac = rayCb.m_closestHitFraction;
+			hitObj = rayCb.m_collisionObject;
+			hitNormal = rayCb.m_hitNormalWorld;
+		}
+	}
+
+	outHitObj = hitObj;
+	if (hitObj) {
+		outHitFraction = closestFrac;
+		outHitNormal = hitNormal;
+		outHitPoint.setInterpolate3(rayFrom, rayTo, closestFrac);
+	}
+	return true;
+}
+
 void btRSBroadphase::aabbTest(const btVector3& aabbMin, const btVector3& aabbMax, btBroadphaseAabbCallback& callback) {
 	// TODO: Optimize
 
@@ -410,47 +593,119 @@ std::string ToStr(const btVector3& vec) {
 
 void btRSBroadphase::calculateOverlappingPairs(btCollisionDispatcher* dispatcher) {
 
-	bool shouldRemove = !m_pairCache->hasDeferredRemoval();
-
-	if (shouldRemove) {
-		m_pairCache->clearAllPairs(dispatcher);
-	} else {
+	if (m_pairCache->hasDeferredRemoval())
 		THROW_ERR("Pair cache cannot have deferred removal");
+	if (m_ownsPairCache)
+		THROW_ERR("Cannot own pair cache!");
+
+	if (m_numHandles < 0) {
+		m_pairCache->clearAllPairs(dispatcher);
+		return;
 	}
 
-	if (m_numHandles >= 0) {
-		for (btRSBroadphaseProxy* proxy : m_dynProxies) {
-			if (!proxy->m_clientObject)
+	// Fast persistent pair update for small dynamic body counts (1v1/2v2/3v3):
+	// avoids destroying and re-allocating btCollisionAlgorithm + clearing the hash table every tick.
+	constexpr int kMaxStackPairs = 64;
+	btRSBroadphaseProxy* np0[kMaxStackPairs];
+	btRSBroadphaseProxy* np1[kMaxStackPairs];
+	bool npMatched[kMaxStackPairs];
+	int newCount = 0;
+	bool overflow = false;
+
+	for (btRSBroadphaseProxy* proxy : m_dynProxies) {
+		if (!proxy->m_clientObject)
+			continue;
+
+		Cell& cell = cells[proxy->cellIdx];
+
+		for (btRSBroadphaseProxy* otherProxy : cell.staticHandles) {
+			if (!otherProxy->m_clientObject)
 				continue;
 
-			Cell& cell = cells[proxy->cellIdx];
-
-			for (btRSBroadphaseProxy* otherProxy : cell.staticHandles) {
-				if (!otherProxy->m_clientObject)
-					continue;
-
-				if (aabbOverlap(proxy, otherProxy)) {
-					m_pairCache->addOverlappingPair(proxy, otherProxy);
-				}
-			}
-
-			if (numDynProxies > 1 && cell.dynHandles.size() > 1) { // We are dynamic, so there will always be 1
-				for (btRSBroadphaseProxy* otherProxy : cell.dynHandles) {
-					if (otherProxy <= proxy)
-						continue;
-
-					if (!otherProxy->m_clientObject)
-						continue;
-
-					if (aabbOverlap(proxy, otherProxy)) {
-						m_pairCache->addOverlappingPair(proxy, otherProxy);
-					}
+			if (aabbOverlap(proxy, otherProxy)) {
+				if (newCount < kMaxStackPairs) {
+					btRSBroadphaseProxy* a = proxy;
+					btRSBroadphaseProxy* b = otherProxy;
+					if (a->m_uniqueId > b->m_uniqueId) std::swap(a, b);
+					np0[newCount] = a;
+					np1[newCount] = b;
+					npMatched[newCount] = false;
+					newCount++;
+				} else {
+					overflow = true;
 				}
 			}
 		}
 
-		if (m_ownsPairCache)
-			THROW_ERR("Cannot own pair cache!");
+		if (numDynProxies > 1 && cell.dynHandles.size() > 1) {
+			for (btRSBroadphaseProxy* otherProxy : cell.dynHandles) {
+				if (otherProxy <= proxy)
+					continue;
+				if (!otherProxy->m_clientObject)
+					continue;
+				if (aabbOverlap(proxy, otherProxy)) {
+					if (newCount < kMaxStackPairs) {
+						btRSBroadphaseProxy* a = proxy;
+						btRSBroadphaseProxy* b = otherProxy;
+						if (a->m_uniqueId > b->m_uniqueId) std::swap(a, b);
+						np0[newCount] = a;
+						np1[newCount] = b;
+						npMatched[newCount] = false;
+						newCount++;
+					} else {
+						overflow = true;
+					}
+				}
+			}
+		}
+	}
+
+	if (!overflow) {
+		btBroadphasePairArray& arr = m_pairCache->getOverlappingPairArray();
+		// Remove pairs that no longer overlap (iterate backward for swap-and-pop safety).
+		for (int i = arr.size() - 1; i >= 0; i--) {
+			const btBroadphasePair& pair = arr[i];
+			bool keep = false;
+			for (int j = 0; j < newCount; j++) {
+				if (!npMatched[j] && np0[j] == pair.m_pProxy0 && np1[j] == pair.m_pProxy1) {
+					npMatched[j] = true;
+					keep = true;
+					break;
+				}
+			}
+			if (!keep) {
+				m_pairCache->removeOverlappingPair(pair.m_pProxy0, pair.m_pProxy1, dispatcher);
+			}
+		}
+		// Add only genuinely new overlapping pairs.
+		for (int j = 0; j < newCount; j++) {
+			if (!npMatched[j]) {
+				m_pairCache->addOverlappingPair(np0[j], np1[j]);
+			}
+		}
+		return;
+	}
+
+	// Fallback if > 64 overlapping pairs.
+	m_pairCache->clearAllPairs(dispatcher);
+	for (btRSBroadphaseProxy* proxy : m_dynProxies) {
+		if (!proxy->m_clientObject)
+			continue;
+		Cell& cell = cells[proxy->cellIdx];
+		for (btRSBroadphaseProxy* otherProxy : cell.staticHandles) {
+			if (!otherProxy->m_clientObject)
+				continue;
+			if (aabbOverlap(proxy, otherProxy))
+				m_pairCache->addOverlappingPair(proxy, otherProxy);
+		}
+		if (numDynProxies > 1 && cell.dynHandles.size() > 1) {
+			for (btRSBroadphaseProxy* otherProxy : cell.dynHandles) {
+				if (otherProxy <= proxy || !otherProxy->m_clientObject)
+					continue;
+				if (aabbOverlap(proxy, otherProxy))
+					m_pairCache->addOverlappingPair(proxy, otherProxy);
+			}
+		}
 	}
 }
 

@@ -710,9 +710,13 @@ int main(int argc, char* argv[]) {
 		}
 
 		const uint64_t stageStartTimesteps = runtime.countedTimesteps;
-		auto envCreateFunc = [activePhase, num1v1Arenas, activeTeamSpirit, replayDataset, forceKickoffOnly, stageStartTimesteps](int arenaIdx) -> EnvCreateResult {
+		const bool useLightArenas = (deviceStr == "cpu");
+		auto envCreateFunc = [activePhase, num1v1Arenas, activeTeamSpirit, replayDataset, forceKickoffOnly, stageStartTimesteps, useLightArenas](int arenaIdx) -> EnvCreateResult {
 			EnvCreateResult result = {};
-			result.arena = Arena::Create(GameMode::SOCCAR);
+			ArenaConfig arenaCfg = {};
+			if (useLightArenas)
+				arenaCfg.memWeightMode = ArenaMemWeightMode::LIGHT;
+			result.arena = Arena::Create(GameMode::SOCCAR, arenaCfg);
 			const int arenaPlayersPerTeam = (arenaIdx < num1v1Arenas) ? 1 : 2;
 			for (int i = 0; i < arenaPlayersPerTeam; i++) {
 				result.arena->AddCar(Team::BLUE);

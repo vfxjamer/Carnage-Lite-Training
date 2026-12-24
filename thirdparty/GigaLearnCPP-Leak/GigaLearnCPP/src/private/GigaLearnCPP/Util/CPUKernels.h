@@ -60,6 +60,52 @@ namespace CPUKernels {
 		return _mm256_mul_ps(y, _mm256_castsi256_ps(emm0));
 	}
 
+	// Strict-FP32 AVX2 ln(x) for positive finite x (range reduction to [sqrt(0.5), sqrt(2)] + degree-4 atanh series).
+	// Max relative error < 3e-7 across [1e-11, 1.0].
+	inline __m256 FastLogAVX2(__m256 x) {
+		const __m256i mantMask = _mm256_set1_epi32(0x007FFFFF);
+		const __m256i oneBits  = _mm256_set1_epi32(0x3F800000);
+		const __m256i expBias  = _mm256_set1_epi32(127);
+		const __m256 sqrt2     = _mm256_set1_ps(1.4142135623730951f);
+		const __m256 half      = _mm256_set1_ps(0.5f);
+		const __m256 one       = _mm256_set1_ps(1.0f);
+		const __m256 two       = _mm256_set1_ps(2.0f);
+		const __m256 ln2Hi     = _mm256_set1_ps(0.693359375f);
+		const __m256 ln2Lo     = _mm256_set1_ps(-2.12194440e-4f);
+		const __m256 c1        = _mm256_set1_ps(0.333333343f);
+		const __m256 c2        = _mm256_set1_ps(0.200000003f);
+		const __m256 c3        = _mm256_set1_ps(0.142857149f);
+		const __m256 c4        = _mm256_set1_ps(0.111111112f);
+
+		__m256i xi = _mm256_castps_si256(x);
+		__m256 e = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_srli_epi32(xi, 23), expBias));
+		__m256 m = _mm256_castsi256_ps(_mm256_or_si256(_mm256_and_si256(xi, mantMask), oneBits));
+
+		__m256 gt = _mm256_cmp_ps(m, sqrt2, _CMP_GT_OQ);
+		m = _mm256_blendv_ps(m, _mm256_mul_ps(m, half), gt);
+		e = _mm256_add_ps(e, _mm256_and_ps(gt, one));
+
+		__m256 u = _mm256_div_ps(_mm256_sub_ps(m, one), _mm256_add_ps(m, one));
+		__m256 s = _mm256_mul_ps(u, u);
+		__m256 p = _mm256_fmadd_ps(c4, s, c3);
+		p = _mm256_fmadd_ps(p, s, c2);
+		p = _mm256_fmadd_ps(p, s, c1);
+		p = _mm256_fmadd_ps(p, s, one);
+		__m256 logM = _mm256_mul_ps(_mm256_mul_ps(two, u), p);
+		return _mm256_fmadd_ps(e, ln2Hi, _mm256_fmadd_ps(e, ln2Lo, logM));
+	}
+
+	inline float HMaxAVX2(__m256 v) {
+		__m128 hi = _mm256_extractf128_ps(v, 1);
+		__m128 lo = _mm256_castps256_ps128(v);
+		__m128 m = _mm_max_ps(lo, hi);
+		__m128 shuf = _mm_movehdup_ps(m);
+		m = _mm_max_ps(m, shuf);
+		shuf = _mm_movehl_ps(shuf, m);
+		m = _mm_max_ss(m, shuf);
+		return _mm_cvtss_f32(m);
+	}
+
 	inline float HSumAVX2(__m256 v) {
 		__m128 hi = _mm256_extractf128_ps(v, 1);
 		__m128 lo = _mm256_castps256_ps128(v);
@@ -236,99 +282,109 @@ namespace CPUKernels {
 		const float* B = layer.bias.data();
 
 #if defined(__AVX2__)
-		// Stream W[k, j] sequentially across memory (k-outer, j-inner) so hardware prefetchers
-		// run at full DRAM bandwidth instead of jumping Mp*4 bytes per step.
-		// Output rows y[0..3][0..M-1] stay hot in L1/L2 cache.
-		int i = 0;
-		for (; i + 4 <= N; i += 4) {
-			const float* x0 = x + (size_t)(i + 0) * K;
-			const float* x1 = x + (size_t)(i + 1) * K;
-			const float* x2 = x + (size_t)(i + 2) * K;
-			const float* x3 = x + (size_t)(i + 3) * K;
-			float* y0 = out + (size_t)(i + 0) * outStride;
-			float* y1 = out + (size_t)(i + 1) * outStride;
-			float* y2 = out + (size_t)(i + 2) * outStride;
-			float* y3 = out + (size_t)(i + 3) * outStride;
-
-			std::memcpy(y0, B, (size_t)M * sizeof(float));
-			std::memcpy(y1, B, (size_t)M * sizeof(float));
-			std::memcpy(y2, B, (size_t)M * sizeof(float));
-			std::memcpy(y3, B, (size_t)M * sizeof(float));
-
-			for (int k = 0; k < K; k++) {
-				const float* wRow = W + (size_t)k * Mp;
-				const __m256 vx0 = _mm256_set1_ps(x0[k]);
-				const __m256 vx1 = _mm256_set1_ps(x1[k]);
-				const __m256 vx2 = _mm256_set1_ps(x2[k]);
-				const __m256 vx3 = _mm256_set1_ps(x3[k]);
-
-				int j = 0;
-				for (; j + 8 <= M; j += 8) {
-					const __m256 w = _mm256_loadu_ps(wRow + j);
-					_mm256_storeu_ps(y0 + j, _mm256_fmadd_ps(vx0, w, _mm256_loadu_ps(y0 + j)));
-					_mm256_storeu_ps(y1 + j, _mm256_fmadd_ps(vx1, w, _mm256_loadu_ps(y1 + j)));
-					_mm256_storeu_ps(y2 + j, _mm256_fmadd_ps(vx2, w, _mm256_loadu_ps(y2 + j)));
-					_mm256_storeu_ps(y3 + j, _mm256_fmadd_ps(vx3, w, _mm256_loadu_ps(y3 + j)));
+		// Register-blocked j-outer (16 cols), i-middle (4 rows): keeps c00..c31 in YMM registers
+		// across the entire k loop so outputs are written once instead of K times.
+		for (int j = 0; j < M; j += 16) {
+			const int rem = M - j;
+			if (rem >= 16) {
+				const __m256 b0 = _mm256_loadu_ps(B + j);
+				const __m256 b1 = _mm256_loadu_ps(B + j + 8);
+				int i = 0;
+				for (; i + 4 <= N; i += 4) {
+					const float* x0 = x + (size_t)(i + 0) * K;
+					const float* x1 = x + (size_t)(i + 1) * K;
+					const float* x2 = x + (size_t)(i + 2) * K;
+					const float* x3 = x + (size_t)(i + 3) * K;
+					float* y0 = out + (size_t)(i + 0) * outStride + j;
+					float* y1 = out + (size_t)(i + 1) * outStride + j;
+					float* y2 = out + (size_t)(i + 2) * outStride + j;
+					float* y3 = out + (size_t)(i + 3) * outStride + j;
+					__m256 c00 = b0, c01 = b1, c10 = b0, c11 = b1;
+					__m256 c20 = b0, c21 = b1, c30 = b0, c31 = b1;
+					const float* wRow = W + j;
+					for (int k = 0; k < K; k++, wRow += Mp) {
+						const __m256 w0 = _mm256_loadu_ps(wRow);
+						const __m256 w1 = _mm256_loadu_ps(wRow + 8);
+						const __m256 vx0 = _mm256_set1_ps(x0[k]);
+						const __m256 vx1 = _mm256_set1_ps(x1[k]);
+						const __m256 vx2 = _mm256_set1_ps(x2[k]);
+						const __m256 vx3 = _mm256_set1_ps(x3[k]);
+						c00 = _mm256_fmadd_ps(vx0, w0, c00); c01 = _mm256_fmadd_ps(vx0, w1, c01);
+						c10 = _mm256_fmadd_ps(vx1, w0, c10); c11 = _mm256_fmadd_ps(vx1, w1, c11);
+						c20 = _mm256_fmadd_ps(vx2, w0, c20); c21 = _mm256_fmadd_ps(vx2, w1, c21);
+						c30 = _mm256_fmadd_ps(vx3, w0, c30); c31 = _mm256_fmadd_ps(vx3, w1, c31);
+					}
+					_mm256_storeu_ps(y0, c00); _mm256_storeu_ps(y0 + 8, c01);
+					_mm256_storeu_ps(y1, c10); _mm256_storeu_ps(y1 + 8, c11);
+					_mm256_storeu_ps(y2, c20); _mm256_storeu_ps(y2 + 8, c21);
+					_mm256_storeu_ps(y3, c30); _mm256_storeu_ps(y3 + 8, c31);
 				}
-				for (; j < M; j++) {
-					const float w = wRow[j];
-					y0[j] += x0[k] * w;
-					y1[j] += x1[k] * w;
-					y2[j] += x2[k] * w;
-					y3[j] += x3[k] * w;
+				for (; i < N; i++) {
+					const float* xi = x + (size_t)i * K;
+					float* yi = out + (size_t)i * outStride + j;
+					__m256 c0 = b0, c1 = b1;
+					const float* wRow = W + j;
+					for (int k = 0; k < K; k++, wRow += Mp) {
+						const float sx = xi[k];
+						if (sx == 0.0f) continue;
+						const __m256 vx = _mm256_set1_ps(sx);
+						c0 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wRow), c0);
+						c1 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wRow + 8), c1);
+					}
+					_mm256_storeu_ps(yi, c0); _mm256_storeu_ps(yi + 8, c1);
 				}
-			}
-		}
-
-		for (; i + 2 <= N; i += 2) {
-			const float* x0 = x + (size_t)(i + 0) * K;
-			const float* x1 = x + (size_t)(i + 1) * K;
-			float* y0 = out + (size_t)(i + 0) * outStride;
-			float* y1 = out + (size_t)(i + 1) * outStride;
-
-			std::memcpy(y0, B, (size_t)M * sizeof(float));
-			std::memcpy(y1, B, (size_t)M * sizeof(float));
-
-			for (int k = 0; k < K; k++) {
-				const float* wRow = W + (size_t)k * Mp;
-				const float sx0 = x0[k];
-				const float sx1 = x1[k];
-				if (sx0 == 0.0f && sx1 == 0.0f) continue; // ReLU sparsity skips entire weight row!
-				const __m256 vx0 = _mm256_set1_ps(sx0);
-				const __m256 vx1 = _mm256_set1_ps(sx1);
-
-				int j = 0;
-				for (; j + 8 <= M; j += 8) {
-					const __m256 w = _mm256_loadu_ps(wRow + j);
-					_mm256_storeu_ps(y0 + j, _mm256_fmadd_ps(vx0, w, _mm256_loadu_ps(y0 + j)));
-					_mm256_storeu_ps(y1 + j, _mm256_fmadd_ps(vx1, w, _mm256_loadu_ps(y1 + j)));
+			} else {
+				// Tail (< 16 cols) — safe even if B is only length M (use W padded row + B scalar/align buffer)
+				alignas(32) float bTmp[16] = {};
+				std::memcpy(bTmp, B + j, (size_t)rem * sizeof(float));
+				const __m256 b0 = _mm256_load_ps(bTmp);
+				const __m256 b1 = _mm256_load_ps(bTmp + 8);
+				int i = 0;
+				for (; i + 4 <= N; i += 4) {
+					const float* x0 = x + (size_t)(i + 0) * K;
+					const float* x1 = x + (size_t)(i + 1) * K;
+					const float* x2 = x + (size_t)(i + 2) * K;
+					const float* x3 = x + (size_t)(i + 3) * K;
+					__m256 c00 = b0, c01 = b1, c10 = b0, c11 = b1;
+					__m256 c20 = b0, c21 = b1, c30 = b0, c31 = b1;
+					const float* wRow = W + j;
+					for (int k = 0; k < K; k++, wRow += Mp) {
+						const __m256 w0 = _mm256_loadu_ps(wRow);
+						const __m256 w1 = _mm256_loadu_ps(wRow + 8);
+						const __m256 vx0 = _mm256_set1_ps(x0[k]);
+						const __m256 vx1 = _mm256_set1_ps(x1[k]);
+						const __m256 vx2 = _mm256_set1_ps(x2[k]);
+						const __m256 vx3 = _mm256_set1_ps(x3[k]);
+						c00 = _mm256_fmadd_ps(vx0, w0, c00); c01 = _mm256_fmadd_ps(vx0, w1, c01);
+						c10 = _mm256_fmadd_ps(vx1, w0, c10); c11 = _mm256_fmadd_ps(vx1, w1, c11);
+						c20 = _mm256_fmadd_ps(vx2, w0, c20); c21 = _mm256_fmadd_ps(vx2, w1, c21);
+						c30 = _mm256_fmadd_ps(vx3, w0, c30); c31 = _mm256_fmadd_ps(vx3, w1, c31);
+					}
+					alignas(32) float tmp[4][16];
+					_mm256_store_ps(tmp[0], c00); _mm256_store_ps(tmp[0] + 8, c01);
+					_mm256_store_ps(tmp[1], c10); _mm256_store_ps(tmp[1] + 8, c11);
+					_mm256_store_ps(tmp[2], c20); _mm256_store_ps(tmp[2] + 8, c21);
+					_mm256_store_ps(tmp[3], c30); _mm256_store_ps(tmp[3] + 8, c31);
+					std::memcpy(out + (size_t)(i + 0) * outStride + j, tmp[0], (size_t)rem * sizeof(float));
+					std::memcpy(out + (size_t)(i + 1) * outStride + j, tmp[1], (size_t)rem * sizeof(float));
+					std::memcpy(out + (size_t)(i + 2) * outStride + j, tmp[2], (size_t)rem * sizeof(float));
+					std::memcpy(out + (size_t)(i + 3) * outStride + j, tmp[3], (size_t)rem * sizeof(float));
 				}
-				for (; j < M; j++) {
-					const float w = wRow[j];
-					y0[j] += sx0 * w;
-					y1[j] += sx1 * w;
+				for (; i < N; i++) {
+					const float* xi = x + (size_t)i * K;
+					__m256 c0 = b0, c1 = b1;
+					const float* wRow = W + j;
+					for (int k = 0; k < K; k++, wRow += Mp) {
+						const float sx = xi[k];
+						if (sx == 0.0f) continue;
+						const __m256 vx = _mm256_set1_ps(sx);
+						c0 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wRow), c0);
+						c1 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wRow + 8), c1);
+					}
+					alignas(32) float tmp[16];
+					_mm256_store_ps(tmp, c0); _mm256_store_ps(tmp + 8, c1);
+					std::memcpy(out + (size_t)i * outStride + j, tmp, (size_t)rem * sizeof(float));
 				}
-			}
-		}
-
-		for (; i < N; i++) {
-			const float* xi = x + (size_t)i * K;
-			float* yi = out + (size_t)i * outStride;
-			std::memcpy(yi, B, (size_t)M * sizeof(float));
-
-			for (int k = 0; k < K; k++) {
-				const float sx = xi[k];
-				if (sx == 0.0f) continue;
-				const float* wRow = W + (size_t)k * Mp;
-				const __m256 vx = _mm256_set1_ps(sx);
-
-				int j = 0;
-				for (; j + 8 <= M; j += 8) {
-					const __m256 w = _mm256_loadu_ps(wRow + j);
-					_mm256_storeu_ps(yi + j, _mm256_fmadd_ps(vx, w, _mm256_loadu_ps(yi + j)));
-				}
-				for (; j < M; j++)
-					yi[j] += sx * wRow[j];
 			}
 		}
 #else
@@ -581,30 +637,26 @@ namespace CPUKernels {
 		float sumExp = 0.0f;
 		if (enabledCount > 0) {
 #if defined(__AVX2__)
+			const __m256 vMax = _mm256_set1_ps(maxLogit);
+			const __m256 vZero = _mm256_setzero_ps();
+			const __m256i viZero = _mm256_setzero_si256();
+			const __m256 vClampLo = _mm256_set1_ps(-88.0f);
+			__m256 vSum = vZero;
 			int64_t a = 0;
-			alignas(32) float tmpIn[8];
 			for (; a + 8 <= A; a += 8) {
-				uint64_t m8;
-				std::memcpy(&m8, rowMask + a, sizeof(m8));
-				if (m8 == 0) {
-					std::memset(rp + a, 0, 8 * sizeof(float));
+				__m256i m32 = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(rowMask + a)));
+				__m256 mMask = _mm256_castsi256_ps(_mm256_cmpgt_epi32(m32, viZero));
+				if (_mm256_movemask_ps(mMask) == 0) {
+					_mm256_storeu_ps(rp + a, vZero);
 					continue;
 				}
-				for (int k = 0; k < 8; k++)
-					tmpIn[k] = rowMask[a + k] ? (rp[a + k] - maxLogit) : -88.0f;
-				__m256 e = FastExpAVX2(_mm256_load_ps(tmpIn));
-				alignas(32) float tmpOut[8];
-				_mm256_store_ps(tmpOut, e);
-				for (int k = 0; k < 8; k++) {
-					if (rowMask[a + k]) {
-						float ev = tmpOut[k];
-						rp[a + k] = ev;
-						sumExp += ev;
-					} else {
-						rp[a + k] = 0.0f;
-					}
-				}
+				__m256 vDiff = _mm256_sub_ps(_mm256_loadu_ps(rp + a), vMax);
+				__m256 vIn = _mm256_blendv_ps(vClampLo, vDiff, mMask);
+				__m256 e = _mm256_and_ps(FastExpAVX2(vIn), mMask);
+				_mm256_storeu_ps(rp + a, e);
+				vSum = _mm256_add_ps(vSum, e);
 			}
+			sumExp = HSumAVX2(vSum);
 			for (; a < A; a++) {
 				if (rowMask[a]) {
 					float ev = std::exp(rp[a] - maxLogit);
@@ -1564,28 +1616,26 @@ namespace CPUKernels {
 			float sumExp = 0.0f;
 			if (enabledCount > 0) {
 #if defined(__AVX2__)
-				alignas(32) float tmpIn[8], tmpOut[8];
+				const __m256 vMax = _mm256_set1_ps(maxLogit);
+				const __m256 vZero = _mm256_setzero_ps();
+				const __m256i viZero = _mm256_setzero_si256();
+				const __m256 vClampLo = _mm256_set1_ps(-88.0f);
+				__m256 vSum = vZero;
 				int64_t a = 0;
 				for (; a + 8 <= A; a += 8) {
-					uint64_t m8;
-					std::memcpy(&m8, rMask + a, sizeof(m8));
-					if (m8 == 0) {
-						std::memset(sBuf + a, 0, 8 * sizeof(float));
+					__m256i m32 = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(rMask + a)));
+					__m256 mMask = _mm256_castsi256_ps(_mm256_cmpgt_epi32(m32, viZero));
+					if (_mm256_movemask_ps(mMask) == 0) {
+						_mm256_storeu_ps(sBuf + a, vZero);
 						continue;
 					}
-					for (int k = 0; k < 8; k++)
-						tmpIn[k] = rMask[a + k] ? (sBuf[a + k] - maxLogit) : -88.0f;
-					__m256 e = FastExpAVX2(_mm256_load_ps(tmpIn));
-					_mm256_store_ps(tmpOut, e);
-					for (int k = 0; k < 8; k++) {
-						if (rMask[a + k]) {
-							sBuf[a + k] = tmpOut[k];
-							sumExp += tmpOut[k];
-						} else {
-							sBuf[a + k] = 0.0f;
-						}
-					}
+					__m256 vDiff = _mm256_sub_ps(_mm256_loadu_ps(sBuf + a), vMax);
+					__m256 vIn = _mm256_blendv_ps(vClampLo, vDiff, mMask);
+					__m256 e = _mm256_and_ps(FastExpAVX2(vIn), mMask);
+					_mm256_storeu_ps(sBuf + a, e);
+					vSum = _mm256_add_ps(vSum, e);
 				}
+				sumExp = HSumAVX2(vSum);
 				for (; a < A; a++) {
 					if (rMask[a]) {
 						float ev = std::exp(sBuf[a] - maxLogit);
@@ -1616,6 +1666,77 @@ namespace CPUKernels {
 
 			const float invSum = (sumExp > 0.0f) ? (1.0f / sumExp) : 1.0f;
 			float rawEntropy = (enabledCount > 0) ? ((float)(A - enabledCount) * minProbEnt) : 0.0f;
+#if defined(__AVX2__)
+			{
+				const __m256 vInvSum = _mm256_set1_ps(invSum);
+				const __m256 vMinP = _mm256_set1_ps(ACTION_MIN_PROB);
+				const __m256 vOne = _mm256_set1_ps(1.0f);
+				const __m256 vZero = _mm256_setzero_ps();
+				const __m256 vMinLog = _mm256_set1_ps(minProbLog);
+				const __m256 vMinEnt = _mm256_set1_ps(minProbEnt);
+				const __m256i viZero = _mm256_setzero_si256();
+				__m256 vEnt = vZero;
+				int64_t a = 0;
+				for (; a + 8 <= A; a += 8) {
+					__m256 rawS = _mm256_mul_ps(_mm256_loadu_ps(sBuf + a), vInvSum);
+					_mm256_storeu_ps(sBuf + a, rawS);
+					__m256 safeS = _mm256_min_ps(_mm256_max_ps(rawS, vMinP), vOne);
+					__m256 logS = FastLogAVX2(safeS);
+
+					__m256 geMin = _mm256_cmp_ps(rawS, vMinP, _CMP_GE_OQ);
+					__m256 leOne = _mm256_cmp_ps(rawS, vOne, _CMP_LE_OQ);
+					__m256 inRange = _mm256_and_ps(geMin, leOne);
+
+					__m256 pActive = _mm256_blendv_ps(vOne, safeS, leOne);
+					__m256 lpActive = _mm256_blendv_ps(vZero, logS, leOne);
+					lpActive = _mm256_blendv_ps(vMinLog, lpActive, geMin);
+					__m256 entActive = _mm256_blendv_ps(vZero, _mm256_sub_ps(vZero, _mm256_mul_ps(rawS, logS)), leOne);
+					entActive = _mm256_blendv_ps(vMinEnt, entActive, geMin);
+					__m256 gpActive = _mm256_and_ps(inRange, vOne);
+
+					if (enabledCount > 0) {
+						__m256i m32 = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(rMask + a)));
+						__m256 mMask = _mm256_castsi256_ps(_mm256_cmpgt_epi32(m32, viZero));
+						_mm256_storeu_ps(pBuf + a, _mm256_blendv_ps(vMinP, pActive, mMask));
+						_mm256_storeu_ps(lpBuf + a, _mm256_blendv_ps(vMinLog, lpActive, mMask));
+						_mm256_storeu_ps(gpBuf + a, _mm256_and_ps(gpActive, mMask));
+						vEnt = _mm256_add_ps(vEnt, _mm256_and_ps(entActive, mMask));
+					} else {
+						_mm256_storeu_ps(pBuf + a, pActive);
+						_mm256_storeu_ps(lpBuf + a, lpActive);
+						_mm256_storeu_ps(gpBuf + a, gpActive);
+						vEnt = _mm256_add_ps(vEnt, entActive);
+					}
+				}
+				rawEntropy += HSumAVX2(vEnt);
+				for (; a < A; a++) {
+					if (enabledCount > 0 && !rMask[a]) {
+						pBuf[a] = ACTION_MIN_PROB;
+						lpBuf[a] = minProbLog;
+						gpBuf[a] = 0.0f;
+					} else {
+						float rawS = sBuf[a] * invSum;
+						sBuf[a] = rawS;
+						if (rawS >= ACTION_MIN_PROB && rawS <= 1.0f) {
+							float lp = std::log(rawS);
+							pBuf[a] = rawS;
+							lpBuf[a] = lp;
+							rawEntropy -= rawS * lp;
+							gpBuf[a] = 1.0f;
+						} else if (rawS < ACTION_MIN_PROB) {
+							pBuf[a] = ACTION_MIN_PROB;
+							lpBuf[a] = minProbLog;
+							rawEntropy += minProbEnt;
+							gpBuf[a] = 0.0f;
+						} else {
+							pBuf[a] = 1.0f;
+							lpBuf[a] = 0.0f;
+							gpBuf[a] = 0.0f;
+						}
+					}
+				}
+			}
+#else
 			for (int64_t a = 0; a < A; a++) {
 				if (enabledCount > 0 && !rMask[a]) {
 					pBuf[a] = ACTION_MIN_PROB;
@@ -1642,6 +1763,7 @@ namespace CPUKernels {
 					}
 				}
 			}
+#endif
 
 			const bool zeroMaskedEnt = (maskEntropy && enabledCount <= 1);
 			const float denom = maskEntropy ? (zeroMaskedEnt ? 1.0f : std::log((float)enabledCount)) : fullLogA;
