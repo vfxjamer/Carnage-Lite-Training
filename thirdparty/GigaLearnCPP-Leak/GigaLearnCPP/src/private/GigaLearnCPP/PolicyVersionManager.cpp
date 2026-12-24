@@ -912,12 +912,6 @@ void GGL::PolicyVersionManager::RunSkillMatches(PPOLearner* ppo, Report& report,
 		RG_LOG(" >  > " << ratingLine.str());
 
 		report["Rating/" + ratingKey] = b.newRating;
-		report["Rating/" + ratingKey + "_Delta"] = delta;
-		report["Rating/" + ratingKey + "_WinRate"] = winRate;
-		report["Rating/" + ratingKey + "_GoalDiff"] = goalDiff;
-		report["Rating/" + ratingKey + "_GoalsFor"] = (float)b.goalsFor;
-		report["Rating/" + ratingKey + "_GoalsAgainst"] = (float)b.goalsAgainst;
-		report["Rating/" + ratingKey + "_EvalSeconds"] = (float)evalSeconds;
 	}
 
 	skill.evalParity ^= 1;

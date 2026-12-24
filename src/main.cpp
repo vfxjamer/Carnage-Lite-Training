@@ -59,14 +59,7 @@ namespace {
 
 	struct ArenaCachedMetric {
 		std::string name;
-		std::string blueMeanPrefix;
-		std::string blueEpTotalPrefix;
-		std::string blueFirePrefix;
-		std::string blueSharePrefix;
-		std::string orangeMeanPrefix;
-		std::string orangeEpTotalPrefix;
-		std::string orangeFirePrefix;
-		std::string orangeSharePrefix;
+		std::string firePrefix;
 		EpisodeMetricReward* metric = nullptr;
 	};
 
@@ -369,16 +362,7 @@ namespace {
 					continue;
 				ArenaCachedMetric cached;
 				cached.name = metric->GetName();
-				const std::string bluePrefix = "Rewards/" + cached.name + "/Blue/";
-				const std::string orangePrefix = "Rewards/" + cached.name + "/Orange/";
-				cached.blueMeanPrefix = bluePrefix + "MeanPerPlayerStep";
-				cached.blueEpTotalPrefix = bluePrefix + "EpisodeTotalPerPlayer";
-				cached.blueFirePrefix = bluePrefix + "FirePercent";
-				cached.blueSharePrefix = bluePrefix + "ShareAbsoluteReward";
-				cached.orangeMeanPrefix = orangePrefix + "MeanPerPlayerStep";
-				cached.orangeEpTotalPrefix = orangePrefix + "EpisodeTotalPerPlayer";
-				cached.orangeFirePrefix = orangePrefix + "FirePercent";
-				cached.orangeSharePrefix = orangePrefix + "ShareAbsoluteReward";
+				cached.firePrefix = "FirePercent/" + cached.name;
 				cached.metric = metric;
 				dst.push_back(std::move(cached));
 			}
@@ -440,28 +424,27 @@ namespace {
 
 			if (rec.terminal) {
 				const auto& metrics = runtime.arenaMetrics[i];
-				std::array<double, 2> teamAbsoluteTotals = {};
 				const size_t n = std::min(metrics.size(), rec.episodeStats.size());
+				double totalWeightedReward = 0.0;
+				uint64_t totalPlayerCount = 0;
 				for (size_t k = 0; k < n; k++) {
 					const auto& episodeStats = rec.episodeStats[k];
 					runtime.rewardMetrics.AddEpisode(metrics[k].name, episodeStats);
-					for (int teamIndex = 0; teamIndex < 2; teamIndex++)
-						teamAbsoluteTotals[teamIndex] += episodeStats.teams[teamIndex].weightedAbsoluteTotal;
-				}
-				for (size_t k = 0; k < n; k++) {
+					uint64_t totalFired = 0;
+					uint64_t totalSamples = 0;
 					for (int teamIndex = 0; teamIndex < 2; teamIndex++) {
-						const auto& stats = rec.episodeStats[k].teams[teamIndex];
-						if (!stats.sampleCount)
-							continue;
-						const bool isBlue = (teamIndex == 0);
-						report.AddAvg(isBlue ? metrics[k].blueMeanPrefix : metrics[k].orangeMeanPrefix, stats.MeanPerPlayerStep());
-						report.AddAvg(isBlue ? metrics[k].blueEpTotalPrefix : metrics[k].orangeEpTotalPrefix, stats.EpisodeTotalPerPlayer());
-						report.AddAvg(isBlue ? metrics[k].blueFirePrefix : metrics[k].orangeFirePrefix, stats.FirePercent());
-						report.AddAvg(isBlue ? metrics[k].blueSharePrefix : metrics[k].orangeSharePrefix, teamAbsoluteTotals[teamIndex] > 0
-							? stats.weightedAbsoluteTotal / teamAbsoluteTotals[teamIndex]
-							: 0);
+						const auto& stats = episodeStats.teams[teamIndex];
+						totalFired += stats.firedCount;
+						totalSamples += stats.sampleCount;
+						totalWeightedReward += stats.weightedTotal;
+						if (k == 0)
+							totalPlayerCount += stats.playerCount;
 					}
+					if (totalSamples > 0)
+						report.AddAvg(metrics[k].firePrefix, 100.0 * static_cast<double>(totalFired) / static_cast<double>(totalSamples));
 				}
+				if (totalPlayerCount > 0)
+					report.AddAvg("Policy/Average Reward", static_cast<float>(totalWeightedReward / static_cast<double>(totalPlayerCount)));
 			}
 
 			const uint64_t currentTimesteps = runtime.countedTimesteps + collectedTimesteps;
@@ -786,9 +769,9 @@ int main(int argc, char* argv[]) {
 		config.writeCsvMetrics = resolvedWriteCsv;
 		config.savePolicyVersions = true;
 		config.skillTracker.enabled = true;
-		config.skillTracker.num1v1Arenas = 50;
-		config.skillTracker.num2v2Arenas = 50;
-		config.skillTracker.numArenas = 100;
+		config.skillTracker.num1v1Arenas = 100;
+		config.skillTracker.num2v2Arenas = 100;
+		config.skillTracker.numArenas = 200;
 		config.skillTracker.simTime = 300.f;
 		config.skillTracker.maxSimTime = 300.f;
 		config.skillTracker.ratingInc = 16.f;
@@ -858,7 +841,7 @@ int main(int argc, char* argv[]) {
 			<< (runtime.hasTeamSpiritOverride ? " (override)" : " (scheduled)")
 			<< " | zeroSumWrappers: " << runtime.zeroSumRewards.size()
 			<< " | wandb: " << (config.sendMetrics && !config.renderMode ? config.metricsProjectName : "off"));
-		RG_LOG("Checkpoint ELO: every 75,000,000 timesteps; built-in GGL self-play ratings (50x 300s 1v1 + 50x 300s 2v2, separate W&B metrics).");
+		RG_LOG("Checkpoint ELO: every 75,000,000 timesteps; built-in GGL self-play ratings (100x 300s 1v1 + 100x 300s 2v2, separate W&B metrics).");
 		RG_LOG("Reward metrics sink: " << (runtime.writeCsvMetrics ? runtime.rewardMetricsPath.string() : "W&B only (CSV disabled)"));
 
 		learner.Start();
