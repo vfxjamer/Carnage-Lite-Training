@@ -778,7 +778,7 @@ int main(int argc, char* argv[]) {
 		config.skillTracker.simTime = 300.f;
 		config.skillTracker.maxSimTime = 300.f;
 		config.skillTracker.ratingInc = 16.f;
-		config.skillTracker.initialRating = 450.f;
+		config.skillTracker.initialRating = 0.f;
 		config.skillTracker.deterministic = true;
 		config.skillTracker.updateOnNewVersion = true;
 		config.skillTracker.evalTimestepInterval = Carnage::Training::kEvalTimesteps;
