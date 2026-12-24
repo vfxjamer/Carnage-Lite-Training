@@ -82,7 +82,7 @@ namespace Carnage::Eval {
 #endif
 		RocketSim::Init(meshesPath);
 
-		auto obsBuilder = std::make_unique<RLGC::DefaultObsPadded>(2);
+		auto obsBuilder = std::make_unique<RLGC::DefaultObsPadded>(3);
 		auto actionParser = std::make_unique<RLGC::CarnageAction>();
 		std::unique_ptr<GGL::InferUnit> inferUnit;
 		std::string loadedPolicyDir;
@@ -122,7 +122,7 @@ namespace Carnage::Eval {
 			if (!inferUnit || loadedPolicyDir != policyDir) {
 				inferUnit = std::make_unique<GGL::InferUnit>(
 					obsBuilder.get(),
-					127,
+					165,
 					actionParser.get(),
 					GGL::PartialModelConfig{},
 					policyConfig,

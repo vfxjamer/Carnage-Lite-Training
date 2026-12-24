@@ -142,9 +142,9 @@ class TestRLBotV5Eval(unittest.TestCase):
         self.assertEqual(float(obs_orange[17 + 33]), 1.0)
         # Flip reset active for Blue player (self slot ends at index 17+34+19=70 -> flags at 66..69).
         self.assertEqual(float(obs_blue[68]), 1.0)  # HasFlipOrJump
-        # Teammate padding (70..89) is all zeros in 1v1; second opponent slot (108..127) is zero.
-        np.testing.assert_allclose(obs_blue[70:89], np.zeros(19, dtype=np.float32))
-        np.testing.assert_allclose(obs_blue[108:127], np.zeros(19, dtype=np.float32))
+        # Teammate padding (70..108) is all zeros in 1v1; second & third opponent slots (127..165) are zero.
+        np.testing.assert_allclose(obs_blue[70:108], np.zeros(38, dtype=np.float32))
+        np.testing.assert_allclose(obs_blue[127:165], np.zeros(38, dtype=np.float32))
 
     def test_roster_and_elo_math(self) -> None:
         roster = load_roster(REPO_ROOT / "rlbot_v5" / "roster.toml")

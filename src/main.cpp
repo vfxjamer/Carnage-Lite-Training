@@ -722,7 +722,7 @@ int main(int argc, char* argv[]) {
 				? std::make_shared<RLGC::KickoffOnlyContext>()
 				: nullptr;
 			result.actionParser = new CarnageAction();
-			result.obsBuilder = new DefaultObsPadded(2);
+			result.obsBuilder = new DefaultObsPadded(3);
 			result.stateSetter = MakeStateSetter(activePhase, replayDataset, kickoffOnlyCtx, forceKickoffOnly);
 			result.terminalConditions = {
 				new NoTouchCondition(8)
@@ -797,8 +797,11 @@ int main(int argc, char* argv[]) {
 		runtime.hasPolicyLROverride = (policyLROverride > 0);
 		config.ppo.sharedHead = {};
 		config.ppo.useHalfPrecision = precisionAmpOverride.value_or(deviceStr != "cpu");
-		config.ppo.policy.layerSizes = { 2048, 2048, 1024 };
-		config.ppo.critic.layerSizes = { 2048, 2048, 1024 };
+		const std::vector<int> hiddenLayers = (deviceStr == "cpu")
+			? std::vector<int>{ 64, 64 }
+			: std::vector<int>{ 2048, 2048, 1024 };
+		config.ppo.policy.layerSizes = hiddenLayers;
+		config.ppo.critic.layerSizes = hiddenLayers;
 		config.ppo.policy.addLayerNorm = true;
 		config.ppo.critic.addLayerNorm = true;
 		config.ppo.policy.activationType = ModelActivationType::RELU;

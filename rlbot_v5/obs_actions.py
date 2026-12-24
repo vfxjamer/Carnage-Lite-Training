@@ -15,7 +15,7 @@ CEILING_Z = 2044.0
 CAR_MAX_SPEED = 2300.0
 CAR_MAX_ANG_VEL = 5.5
 BOOST_LOCATIONS_AMOUNT = 34
-OBS_SIZE = 127
+OBS_SIZE = 165
 ACTION_COUNT = 108
 
 _POS_SCALE = np.array([1.0 / SIDE_WALL_X, 1.0 / BACK_WALL_Y, 1.0 / CEILING_Z], dtype=np.float32)
@@ -160,7 +160,7 @@ def _encode_player(player: Any, inverted: bool) -> np.ndarray:
 
 
 def build_carnage_obs(packet: Any, self_index: int, prev_action: np.ndarray) -> np.ndarray:
-    """Build DefaultObsPadded(2) 127-float observation vector from an RLBot v5 GamePacket."""
+    """Build DefaultObsPadded(3) 165-float observation vector from an RLBot v5 GamePacket."""
     players = packet.players
     if not (0 <= self_index < len(players)):
         raise IndexError(f"self_index {self_index} out of range for {len(players)} players")
@@ -211,14 +211,14 @@ def build_carnage_obs(packet: Any, self_index: int, prev_action: np.ndarray) -> 
         else:
             opponents.append(encoded)
 
-    # DefaultObsPadded(2): 1 teammate slot + 2 opponent slots, 19 floats each.
-    while len(teammates) < 1:
+    # DefaultObsPadded(3): 2 teammate slots + 3 opponent slots, 19 floats each.
+    while len(teammates) < 2:
         teammates.append(np.zeros(19, dtype=np.float32))
-    while len(opponents) < 2:
+    while len(opponents) < 3:
         opponents.append(np.zeros(19, dtype=np.float32))
 
-    parts.extend(teammates[:1])
-    parts.extend(opponents[:2])
+    parts.extend(teammates[:2])
+    parts.extend(opponents[:3])
 
     obs = np.concatenate(parts).astype(np.float32)
     if obs.shape != (OBS_SIZE,):

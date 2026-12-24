@@ -50,7 +50,7 @@ namespace {
 		RLGC::CarnageAction actionParser;
 		TEST_CHECK(actionParser.GetActionAmount() == 108);
 
-		RLGC::DefaultObsPadded obsBuilder(2);
+		RLGC::DefaultObsPadded obsBuilder(3);
 		RLGC::GameState state;
 		state.ball.pos = Vec(310.f, -1420.f, 240.f);
 		state.ball.vel = Vec(-500.f, 700.f, 120.f);
@@ -85,47 +85,54 @@ namespace {
 		const auto& orange = state.players[1];
 
 		const auto legacyBlue = obsBuilder.BuildObs(blue, state);
-		TEST_CHECK(legacyBlue.size() == 127);
+		TEST_CHECK(legacyBlue.size() == 165);
 
-		// Synchronize ::Math::GetRandEngine() state by seeding identically before BuildObs and BuildObsInto.
-		// Note: BuildObs uses std::shuffle while BuildObsInto uses (rng() & 1ULL) for 2-slot lists;
-		// verify exact bit-equality of non-shuffled prefix [0..88] and either 2-slot opponent permutation [89..126].
+		// Verify exact bit-equality of non-shuffled prefix [0..107] (self + 2 zero teammate slots)
+		// and exact permutation match across the 3 shuffled opponent slots [108..164].
 		auto checkObsParity = [](const RLGC::FList& expected, const std::vector<float>& fast) -> bool {
-			for (int i = 0; i < 89; i++) {
+			for (int i = 0; i < 108; i++) {
 				if (std::memcmp(&expected[i], &fast[i], sizeof(float)) != 0) {
 					std::cerr << "Prefix mismatch at i=" << i << " expected=" << expected[i] << " fast=" << fast[i] << '\n';
 					return false;
 				}
 			}
-			bool directMatch = true;
-			bool swappedMatch = true;
-			for (int j = 0; j < 19; j++) {
-				if (std::memcmp(&expected[89 + j], &fast[89 + j], sizeof(float)) != 0 ||
-					std::memcmp(&expected[108 + j], &fast[108 + j], sizeof(float)) != 0)
-					directMatch = false;
-				if (std::memcmp(&expected[89 + j], &fast[108 + j], sizeof(float)) != 0 ||
-					std::memcmp(&expected[108 + j], &fast[89 + j], sizeof(float)) != 0)
-					swappedMatch = false;
-			}
-			if (!directMatch && !swappedMatch) {
-				std::cerr << "Opponent slot mismatch (neither direct nor swapped)\n";
-				return false;
+			auto slotMatches = [&](int expIdx, int fastIdx) -> bool {
+				for (int j = 0; j < 19; j++) {
+					if (std::memcmp(&expected[108 + expIdx * 19 + j], &fast[108 + fastIdx * 19 + j], sizeof(float)) != 0)
+						return false;
+				}
+				return true;
+			};
+			bool used[3] = { false, false, false };
+			for (int e = 0; e < 3; e++) {
+				bool matched = false;
+				for (int f = 0; f < 3; f++) {
+					if (!used[f] && slotMatches(e, f)) {
+						used[f] = true;
+						matched = true;
+						break;
+					}
+				}
+				if (!matched) {
+					std::cerr << "Opponent slot mismatch for expected slot " << e << '\n';
+					return false;
+				}
 			}
 			return true;
 		};
 
 		::Math::GetRandEngine().seed(424242);
 		const RLGC::FList expectedBlue = obsBuilder.BuildObs(blue, state);
-		std::vector<float> fastBlue(127, 0.f);
+		std::vector<float> fastBlue(165, 0.f);
 		::Math::GetRandEngine().seed(424242);
-		obsBuilder.BuildObsInto(blue, state, fastBlue.data(), 127);
+		obsBuilder.BuildObsInto(blue, state, fastBlue.data(), 165);
 		TEST_CHECK(checkObsParity(expectedBlue, fastBlue));
 
 		::Math::GetRandEngine().seed(999999);
 		const RLGC::FList expectedOrange = obsBuilder.BuildObs(orange, state);
-		std::vector<float> fastOrange(127, 0.f);
+		std::vector<float> fastOrange(165, 0.f);
 		::Math::GetRandEngine().seed(999999);
-		obsBuilder.BuildObsInto(orange, state, fastOrange.data(), 127);
+		obsBuilder.BuildObsInto(orange, state, fastOrange.data(), 165);
 		TEST_CHECK(checkObsParity(expectedOrange, fastOrange));
 
 		return 0;
@@ -280,7 +287,7 @@ namespace {
 			res.arena->AddCar(Team::BLUE);
 			res.arena->AddCar(Team::ORANGE);
 			res.actionParser = new RLGC::CarnageAction();
-			res.obsBuilder = new RLGC::DefaultObsPadded(2);
+			res.obsBuilder = new RLGC::DefaultObsPadded(3);
 			res.stateSetter = new RLGC::KickoffState();
 			res.terminalConditions = { new RLGC::NoTouchCondition(10), new RLGC::GoalScoreCondition() };
 			res.rewards = { { new RLGC::TouchBallReward(), 1.0f } };
@@ -331,9 +338,9 @@ namespace {
 		uint64_t savedSteps = 0;
 		{
 			GGL::Learner learner(envCreateFunc, makeConfig(1));
-			TEST_CHECK(learner.obsSize == 127);
+			TEST_CHECK(learner.obsSize == 165);
 			TEST_CHECK(learner.numActions == 108);
-			TEST_CHECK(learner.GetModelParameterCount() == 13'245'549ULL);
+			TEST_CHECK(learner.GetModelParameterCount() == 13'401'197ULL);
 			TEST_CHECK(!at::autocast::is_autocast_enabled(at::kCUDA));
 			TEST_CHECK(!at::globalContext().allowTF32CuBLAS());
 			TEST_CHECK(!at::globalContext().allowTF32CuDNN());
@@ -381,7 +388,7 @@ namespace {
 			res.arena->AddCar(Team::BLUE);
 			res.arena->AddCar(Team::ORANGE);
 			res.actionParser = new RLGC::CarnageAction();
-			res.obsBuilder = new RLGC::DefaultObsPadded(2);
+			res.obsBuilder = new RLGC::DefaultObsPadded(3);
 			res.stateSetter = new RLGC::KickoffState();
 			res.terminalConditions = { new RLGC::NoTouchCondition(10), new RLGC::GoalScoreCondition() };
 			res.rewards = { { new RLGC::TouchBallReward(), 1.0f } };
@@ -480,7 +487,7 @@ namespace {
 			result.arena->AddCar(Team::BLUE);
 			result.arena->AddCar(Team::ORANGE);
 			result.actionParser = new RLGC::CarnageAction();
-			result.obsBuilder = new RLGC::DefaultObsPadded(2);
+			result.obsBuilder = new RLGC::DefaultObsPadded(3);
 			result.stateSetter = new RLGC::KickoffState();
 			result.terminalConditions = {
 				new RLGC::NoTouchCondition(10),
@@ -548,7 +555,7 @@ namespace {
 			result.arena->AddCar(Team::BLUE);
 			result.arena->AddCar(Team::ORANGE);
 			result.actionParser = new RLGC::CarnageAction();
-			result.obsBuilder = new RLGC::DefaultObsPadded(2);
+			result.obsBuilder = new RLGC::DefaultObsPadded(3);
 			result.stateSetter = new RLGC::KickoffState();
 			result.terminalConditions = {
 				new RLGC::NoTouchCondition(10),
@@ -771,7 +778,7 @@ namespace {
 			result.arena->AddCar(Team::BLUE);
 			result.arena->AddCar(Team::ORANGE);
 			result.actionParser = new RLGC::CarnageAction();
-			result.obsBuilder = new RLGC::DefaultObsPadded(2);
+			result.obsBuilder = new RLGC::DefaultObsPadded(3);
 			result.stateSetter = new RLGC::KickoffState();
 			result.terminalConditions = {
 				new RLGC::NoTouchCondition(10)
