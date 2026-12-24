@@ -495,7 +495,7 @@ int main(int argc, char* argv[]) {
 	bool disableWandb = false;
 	bool writeCsvMetrics = false;
 	std::string wandbProject = "Carnage-Lite-Training";
-	std::string wandbRunName = "Carnage-Lite-Training";
+	std::string wandbRunName = "Shadow-Necromancer";
 	std::string wandbRunID;
 	std::string wandbApiKey;
 	std::optional<bool> precisionAmpOverride;
