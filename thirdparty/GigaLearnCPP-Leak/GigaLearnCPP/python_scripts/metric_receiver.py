@@ -5,12 +5,18 @@ import json
 import os
 
 wandb_run = None
+_wandb_mod = None
+_fire_steps = []
+_fire_series = {}
+_MAX_FIRE_POINTS = 200
+_FIRE_PLOT_INTERVAL = 1
+_fire_call_count = 0
 
 # Takes in the python executable path, the three wandb init strings, and optionally the current run ID
 # Returns the ID of the run (either newly created or resumed)
 def init(py_exec_path, project, group, name, id = None):
 
-	global wandb_run
+	global wandb_run, _wandb_mod, _fire_steps, _fire_series, _fire_call_count
 	
 	# Fix the path of our interpreter so wandb doesn't run RLGym_PPO instead of Python
 	# Very strange fix for a very strange problem
@@ -25,6 +31,7 @@ def init(py_exec_path, project, group, name, id = None):
 			if site_packages_dir and os.path.isdir(site_packages_dir) and site_packages_dir not in sys.path:
 				site.addsitedir(site_packages_dir)
 		import wandb
+		_wandb_mod = wandb
 	except Exception as e:
 		raise Exception(f"""
 			FAILED to import wandb! Make sure GigaLearnCPP isn't using the wrong Python installation.
@@ -39,6 +46,9 @@ def init(py_exec_path, project, group, name, id = None):
 			return wandb_run.id
 		wandb_run.finish()
 		wandb_run = None
+	_fire_steps = []
+	_fire_series = {}
+	_fire_call_count = 0
 	if len(run_id) > 0:
 		wandb_run = wandb.init(project = project, group = group, name = name, id = run_id, resume = "allow")
 	else:
@@ -89,9 +99,53 @@ def filter_metrics(metrics):
 		or (key.startswith(ALLOWED_SINGLE_LEVEL_PREFIXES) and key.count("/") == 1)
 	}
 
+def _record_fire_percent(fire_values, x_value):
+	global _fire_steps, _fire_series
+	prev_len = len(_fire_steps)
+	_fire_steps.append(float(x_value))
+
+	for name in fire_values:
+		if name not in _fire_series:
+			_fire_series[name] = [0.0] * prev_len
+
+	for name, series in _fire_series.items():
+		series.append(float(fire_values.get(name, 0.0)))
+
+	if len(_fire_steps) > _MAX_FIRE_POINTS:
+		keep_indices = list(range(0, len(_fire_steps), 2))
+		if keep_indices[-1] != len(_fire_steps) - 1:
+			keep_indices.append(len(_fire_steps) - 1)
+		_fire_steps = [_fire_steps[i] for i in keep_indices]
+		for name, series in _fire_series.items():
+			_fire_series[name] = [series[i] for i in keep_indices]
+
 def add_metrics(metrics):
-	global wandb_run
-	if wandb_run is not None:
-		filtered = filter_metrics(metrics)
-		if filtered:
-			wandb_run.log(filtered)
+	global wandb_run, _fire_call_count
+	if wandb_run is None:
+		return
+
+	filtered = filter_metrics(metrics)
+	fire_values = {}
+	payload = {}
+	for key, value in filtered.items():
+		if key.startswith("FirePercent/"):
+			fire_values[key.split("/", 1)[1]] = value
+		else:
+			payload[key] = value
+
+	if fire_values and _wandb_mod is not None:
+		x_val = payload.get("Total Timesteps", len(_fire_steps) + 1)
+		_record_fire_percent(fire_values, x_val)
+		_fire_call_count += 1
+		if _fire_call_count % _FIRE_PLOT_INTERVAL == 0 and _fire_series:
+			names = sorted(_fire_series.keys())
+			payload["FirePercent"] = _wandb_mod.plot.line_series(
+				xs=_fire_steps,
+				ys=[_fire_series[name] for name in names],
+				keys=names,
+				title="FirePercent",
+				xname="Total Timesteps",
+			)
+
+	if payload:
+		wandb_run.log(payload)
