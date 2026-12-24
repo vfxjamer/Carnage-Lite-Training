@@ -886,7 +886,7 @@ int main(int argc, char* argv[]) {
 			<< " | wandb: " << (config.sendMetrics && !config.renderMode ? config.metricsProjectName : "off"));
 		RG_LOG("Checkpoint ELO: every 25,000,000 timesteps; "
 			<< ((nextoAnchor && nextoAnchor->IsLoaded())
-				? ("in-process Nexto anchor pinned at 1102 Elo (" + std::to_string(std::max(1, nextoGames)) + "x 300s 1v1).")
+				? ("in-process progressive anchor ladder [" + nextoAnchor->LadderSummary() + "] (" + std::to_string(std::max(1, nextoGames)) + "x 300s 1v1 per rung, stop on first fail).")
 				: "built-in anchored 1v1 self-play ELO (multi-anchor MLE, frozen anchor ratings)."));
 		RG_LOG("Reward metrics sink: " << (runtime.writeCsvMetrics ? runtime.rewardMetricsPath.string() : "W&B only (CSV disabled)"));
 
