@@ -1,5 +1,6 @@
 #include "DefaultObsPadded.h"
 #include "../Gamestates/StateUtil.h"
+#include <thread>
 
 RLGC::FList RLGC::DefaultObsPadded::BuildObs(const Player& player, const GameState& state) {
 	FList result = {};
@@ -141,26 +142,54 @@ void RLGC::DefaultObsPadded::BuildObsInto(const Player& player, const GameState&
 	for (int i = 0; i < numOppSlots; i++)
 		oppOrder[i] = i;
 
-	if (numTmSlots == 2) {
-		auto& rng = ::Math::GetRandEngine();
-		if (rng() & 1ULL) {
-			tmOrder[0] = 1;
-			tmOrder[1] = 0;
+	int tmTotal = 0, oppTotal = 0;
+	for (const auto& otherPlayer : state.players) {
+		if (otherPlayer.carId == player.carId)
+			continue;
+		if (otherPlayer.team == player.team)
+			tmTotal++;
+		else
+			oppTotal++;
+	}
+	if (tmTotal > numTmSlots)
+		RG_ERR_CLOSE("DefaultObsPadded: Too many teammates for Obs, maximum is " << numTmSlots);
+	if (oppTotal > numOppSlots)
+		RG_ERR_CLOSE("DefaultObsPadded: Too many opponents for Obs, maximum is " << numOppSlots);
+
+	// Fast thread-local RNG for padded slot permutation (zero std::shuffle / uniform_int_distribution overhead).
+	auto fastSlotRand = [](uint32_t bound) -> int {
+		thread_local uint64_t tlState = 0x9E3779B97F4A7C15ULL ^ (uint64_t)std::hash<std::thread::id>{}(std::this_thread::get_id());
+		uint64_t z = (tlState += 0x9E3779B97F4A7C15ULL);
+		z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+		z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+		z ^= (z >> 31);
+		return (int)(((uint32_t)z * (uint64_t)bound) >> 32);
+	};
+
+	if (tmTotal > 0) {
+		if (numTmSlots == 2) {
+			if (fastSlotRand(2)) {
+				tmOrder[0] = 1;
+				tmOrder[1] = 0;
+			}
+		} else if (numTmSlots > 2) {
+			for (int i = numTmSlots - 1; i > 0; i--)
+				std::swap(tmOrder[i], tmOrder[fastSlotRand((uint32_t)(i + 1))]);
 		}
-	} else if (numTmSlots > 2) {
-		auto& rng = ::Math::GetRandEngine();
-		std::shuffle(tmOrder, tmOrder + numTmSlots, rng);
 	}
 
-	if (numOppSlots == 2) {
-		auto& rng = ::Math::GetRandEngine();
-		if (rng() & 1ULL) {
-			oppOrder[0] = 1;
-			oppOrder[1] = 0;
+	if (oppTotal == 1 && numOppSlots > 1) {
+		oppOrder[0] = fastSlotRand((uint32_t)numOppSlots);
+	} else if (oppTotal > 0) {
+		if (numOppSlots == 2) {
+			if (fastSlotRand(2)) {
+				oppOrder[0] = 1;
+				oppOrder[1] = 0;
+			}
+		} else if (numOppSlots > 2) {
+			for (int i = numOppSlots - 1; i > 0; i--)
+				std::swap(oppOrder[i], oppOrder[fastSlotRand((uint32_t)(i + 1))]);
 		}
-	} else if (numOppSlots > 2) {
-		auto& rng = ::Math::GetRandEngine();
-		std::shuffle(oppOrder, oppOrder + numOppSlots, rng);
 	}
 
 	int tmCount = 0, oppCount = 0;
@@ -169,12 +198,8 @@ void RLGC::DefaultObsPadded::BuildObsInto(const Player& player, const GameState&
 			continue;
 
 		if (otherPlayer.team == player.team) {
-			if (tmCount >= maxPlayers - 1)
-				RG_ERR_CLOSE("DefaultObsPadded: Too many teammates for Obs, maximum is " << (maxPlayers - 1));
 			WritePlayerPadded(tmBase + (size_t)tmOrder[tmCount++] * DEF_PLAYER_FLOATS, otherPlayer, inv, posCoef, velCoef, angVelCoef);
 		} else {
-			if (oppCount >= maxPlayers)
-				RG_ERR_CLOSE("DefaultObsPadded: Too many opponents for Obs, maximum is " << maxPlayers);
 			WritePlayerPadded(oppBase + (size_t)oppOrder[oppCount++] * DEF_PLAYER_FLOATS, otherPlayer, inv, posCoef, velCoef, angVelCoef);
 		}
 	}

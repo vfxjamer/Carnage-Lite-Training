@@ -45,7 +45,8 @@ void* btDefaultVehicleRaycaster::castRay(const btVector3& from, const btVector3&
 				{
 					result.m_hitPointInWorld = hitPoint;
 					result.m_hitNormalInWorld = hitNormal;
-					result.m_hitNormalInWorld.normalize();
+					if (btFabs(result.m_hitNormalInWorld.length2() - btScalar(1.0)) > btScalar(1e-6))
+						result.m_hitNormalInWorld.normalize();
 					result.m_distFraction = hitFrac;
 					return (void*)body;
 				}

@@ -1794,6 +1794,45 @@ namespace CPUKernels {
 				const float gradLpAct = (useSurr1 && notLogClamped) ? (-wOverM * adv * ratio) : 0.0f;
 
 				float dot = 0.0f;
+#if defined(__AVX2__)
+				{
+					const __m256 vEntCoeff = _mm256_set1_ps(entCoeff);
+					const __m256 vOne = _mm256_set1_ps(1.0f);
+					const __m256 vZero = _mm256_setzero_ps();
+					const __m256i viZero = _mm256_setzero_si256();
+					__m256 vDotAcc = vZero;
+					int64_t a = 0;
+					for (; a + 8 <= A; a += 8) {
+						__m256i m32 = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(rMask + a)));
+						__m256 mMask = _mm256_castsi256_ps(_mm256_cmpgt_epi32(m32, viZero));
+						__m256 sA = _mm256_loadu_ps(sBuf + a);
+						__m256 cm = _mm256_loadu_ps(gpBuf + a);
+						__m256 lp1 = _mm256_add_ps(_mm256_loadu_ps(lpBuf + a), vOne);
+						__m256 wg = _mm256_mul_ps(sA, _mm256_mul_ps(_mm256_mul_ps(cm, vEntCoeff), lp1));
+						wg = _mm256_and_ps(wg, mMask);
+						_mm256_storeu_ps(gpBuf + a, wg);
+						vDotAcc = _mm256_add_ps(vDotAcc, wg);
+					}
+					dot = HSumAVX2(vDotAcc);
+					for (; a < A; a++) {
+						if (!rMask[a]) {
+							gpBuf[a] = 0.0f;
+							continue;
+						}
+						float wg = sBuf[a] * (gpBuf[a] * entCoeff * (lpBuf[a] + 1.0f));
+						gpBuf[a] = wg;
+						dot += wg;
+					}
+					if (actIdx >= 0 && actIdx < A && rMask[actIdx]) {
+						// Recover exact cm flag (was 1.0 if unClamped, 0.0 if clamped): check pBuf/sBuf range
+						const float rawS = sBuf[actIdx];
+						if (rawS >= ACTION_MIN_PROB && rawS <= 1.0f) {
+							gpBuf[actIdx] += gradLpAct;
+							dot += gradLpAct;
+						}
+					}
+				}
+#else
 				for (int64_t a = 0; a < A; a++) {
 					if (!rMask[a]) {
 						gpBuf[a] = 0.0f;
@@ -1807,6 +1846,7 @@ namespace CPUKernels {
 					gpBuf[a] = wg;
 					dot += wg;
 				}
+#endif
 
 				int64_t a = 0;
 #if defined(__AVX2__)
