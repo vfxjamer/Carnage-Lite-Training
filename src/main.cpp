@@ -771,7 +771,7 @@ int main(int argc, char* argv[]) {
 		config.metricsRunID = wandbRunID;
 		config.writeCsvMetrics = resolvedWriteCsv;
 		config.savePolicyVersions = true;
-		config.skillTracker.enabled = true;
+		config.skillTracker.enabled = (activePhase >= 2);
 		config.skillTracker.num1v1Arenas = 100;
 		config.skillTracker.num2v2Arenas = 0;
 		config.skillTracker.numArenas = 100;
@@ -782,13 +782,9 @@ int main(int argc, char* argv[]) {
 		config.skillTracker.deterministic = true;
 		config.skillTracker.updateOnNewVersion = true;
 		config.skillTracker.evalTimestepInterval = Carnage::Training::kEvalTimesteps;
-		if (nextoAnchor && nextoAnchor->IsLoaded()) {
-			GGL::PartialModelConfig evalPolicyCfg = config.ppo.policy;
-			config.skillTracker.runSelfPlayWithExternal = false;
-			config.skillTracker.externalEvaluator = [nextoAnchor, evalPolicyCfg](const GGL::ExternalSkillEvalRequest& req) {
-				return nextoAnchor->Evaluate(evalPolicyCfg, req);
-			};
-		} else if (tieredConfig.enabled) {
+		if (!config.skillTracker.enabled) {
+			config.skillTracker.externalEvaluator = {};
+		} else if (!(nextoAnchor && nextoAnchor->IsLoaded()) && tieredConfig.enabled) {
 			RG_LOG("Note: RLBot v5 external tiered ELO is disabled; using built-in anchored self-play ELO.");
 		}
 
@@ -833,6 +829,15 @@ int main(int argc, char* argv[]) {
 		config.ppo.critic.activationType = ModelActivationType::RELU;
 		config.ppo.policy.optimType = ModelOptimType::ADAM;
 		config.ppo.critic.optimType = ModelOptimType::ADAM;
+
+		// Capture config.ppo.policy only after layerSizes/addLayerNorm/activationType are finalized.
+		if (config.skillTracker.enabled && nextoAnchor && nextoAnchor->IsLoaded()) {
+			GGL::PartialModelConfig evalPolicyCfg = config.ppo.policy;
+			config.skillTracker.runSelfPlayWithExternal = false;
+			config.skillTracker.externalEvaluator = [nextoAnchor, evalPolicyCfg](const GGL::ExternalSkillEvalRequest& req) {
+				return nextoAnchor->Evaluate(evalPolicyCfg, req);
+			};
+		}
 
 		Learner learner(envCreateFunc, config);
 		InitArenaMetricCache(&learner);
@@ -884,10 +889,16 @@ int main(int argc, char* argv[]) {
 			<< (runtime.hasTeamSpiritOverride ? " (override)" : " (scheduled)")
 			<< " | zeroSumWrappers: " << runtime.zeroSumRewards.size()
 			<< " | wandb: " << (config.sendMetrics && !config.renderMode ? config.metricsProjectName : "off"));
-		RG_LOG("Checkpoint ELO: every 25,000,000 timesteps; "
-			<< ((nextoAnchor && nextoAnchor->IsLoaded())
-				? ("in-process progressive anchor ladder [" + nextoAnchor->LadderSummary() + "] (" + std::to_string(std::max(1, nextoGames)) + "x 300s 1v1 per rung, stop on first fail).")
-				: "built-in anchored 1v1 self-play ELO (multi-anchor MLE, frozen anchor ratings)."));
+		if (!config.skillTracker.enabled) {
+			RG_LOG("Checkpoint ELO: disabled in P" << activePhase << " (anchor ladder starts in P2 at "
+				<< Carnage::Training::kPhase1EndTimesteps << " steps, every "
+				<< Carnage::Training::kEvalTimesteps << " steps).");
+		} else {
+			RG_LOG("Checkpoint ELO: every " << Carnage::Training::kEvalTimesteps << " timesteps; "
+				<< ((nextoAnchor && nextoAnchor->IsLoaded())
+					? ("in-process progressive anchor ladder [" + nextoAnchor->LadderSummary() + "] (" + std::to_string(std::max(1, nextoGames)) + "x 300s 1v1 per rung, stop on first fail).")
+					: "built-in anchored 1v1 self-play ELO (multi-anchor MLE, frozen anchor ratings)."));
+		}
 		RG_LOG("Reward metrics sink: " << (runtime.writeCsvMetrics ? runtime.rewardMetricsPath.string() : "W&B only (CSV disabled)"));
 
 		learner.Start();
