@@ -1601,5 +1601,381 @@ int main() {
 		CHECK(std::abs(tmPenalty.GetReward(p, state, false)) < 1e-6f);
 	}
 
+	{
+		// TouchCooldownReward (P2 flat): first touch 1.0, <= 64 physics ticks -> 0.01 (rolling), > 64 -> 1.0.
+		RLGC::TouchCooldownReward p2Touch(64ULL, 0.01f, false);
+		RLGC::GameState state;
+		RLGC::Player p{};
+		p.carId = 1;
+		p.index = 0;
+		p.team = Team::BLUE;
+		p.ballTouchedStep = true;
+		p.ballHitInfo.tickCountWhenHit = 100;
+		state.lastTickCount = 100;
+		p2Touch.Reset(state);
+		CHECK(std::abs(p2Touch.GetReward(p, state, false) - 1.0f) < 1e-6f);
+
+		// Touch 64 ticks later (exact boundary) -> 0.01, refreshes window to tick 164.
+		p.ballHitInfo.tickCountWhenHit = 164;
+		state.lastTickCount = 164;
+		CHECK(std::abs(p2Touch.GetReward(p, state, false) - 0.01f) < 1e-6f);
+
+		// Touch 64 ticks after refreshed tick (228) -> still 0.01.
+		p.ballHitInfo.tickCountWhenHit = 228;
+		state.lastTickCount = 228;
+		CHECK(std::abs(p2Touch.GetReward(p, state, false) - 0.01f) < 1e-6f);
+
+		// Touch 65 ticks later (293) -> resets back to 1.0.
+		p.ballHitInfo.tickCountWhenHit = 293;
+		state.lastTickCount = 293;
+		CHECK(std::abs(p2Touch.GetReward(p, state, false) - 1.0f) < 1e-6f);
+
+		// TouchCooldownReward (P3 velocity-delta scaled): scales full hit by |dv_ball| / 130 kph.
+		RLGC::TouchCooldownReward p3Touch(64ULL, 0.01f, true, 130.f);
+		RLGC::Player q{};
+		q.carId = 2;
+		q.index = 1;
+		q.team = Team::ORANGE;
+		state.lastTickCount = 10;
+		state.ball.vel = Vec(0.f, 0.f, 0.f);
+		p3Touch.Reset(state);
+		p3Touch.PreStep(state);
+
+		// Half of 130 kph = 65 kph -> 0.50f on BOTH players seeing the same pre-step ball vel.
+		const float halfMax = RLGC::Math::KPHToVel(65.f);
+		state.lastTickCount = 18;
+		state.ball.vel = Vec(0.f, halfMax, 0.f);
+		p.ballHitInfo.tickCountWhenHit = 18;
+		q.ballTouchedStep = true;
+		q.ballHitInfo.tickCountWhenHit = 18;
+		p3Touch.PreStep(state);
+		CHECK(std::abs(p3Touch.GetReward(p, state, false) - 0.5f) < 1e-4f);
+		CHECK(std::abs(p3Touch.GetReward(q, state, false) - 0.5f) < 1e-4f);
+
+		// Within 64-tick cooldown -> 0.01f regardless of velocity delta.
+		state.lastTickCount = 40;
+		state.ball.vel = Vec(0.f, RLGC::Math::KPHToVel(130.f), 0.f);
+		p.ballHitInfo.tickCountWhenHit = 40;
+		p3Touch.PreStep(state);
+		CHECK(std::abs(p3Touch.GetReward(p, state, false) - 0.01f) < 1e-6f);
+	}
+
+	{
+		// AerialGoalBonusReward: scales linearly from 0.0 at GOAL_HEIGHT to 1.0 at CEILING_Z - BALL_RADIUS.
+		constexpr float kMinZ = RLGC::CommonValues::GOAL_HEIGHT;
+		constexpr float kMaxZ = RLGC::CommonValues::CEILING_Z - RLGC::CommonValues::BALL_RADIUS;
+		RLGC::AerialGoalBonusReward aerialGoal(-0.8f, 720ULL);
+		RLGC::GameState state;
+		RLGC::Player blue{}, orange{};
+		blue.carId = 1;
+		blue.index = 0;
+		blue.team = Team::BLUE;
+		orange.carId = 2;
+		orange.index = 1;
+		orange.team = Team::ORANGE;
+		state.players = { blue, orange };
+		aerialGoal.Reset(state);
+
+		// Ceiling touch -> full +1.0 / -0.8.
+		state.lastTickCount = 100;
+		state.ball.pos = Vec(0.f, 0.f, kMaxZ);
+		state.ball.vel = Vec(0.f, 1000.f, 0.f);
+		state.players[0].ballTouchedStep = true;
+		CHECK(aerialGoal.GetReward(state.players[0], state, false) == 0.f);
+		CHECK(aerialGoal.GetReward(state.players[1], state, false) == 0.f);
+		state.players[0].ballTouchedStep = false;
+		state.lastTickCount = 300;
+		state.goalScored = true;
+		state.ball.pos = Vec(0.f, 5200.f, 200.f);
+		CHECK(std::abs(aerialGoal.GetReward(state.players[0], state, true) - 1.0f) < 1e-6f);
+		CHECK(std::abs(aerialGoal.GetReward(state.players[1], state, true) - (-0.8f)) < 1e-6f);
+
+		// Midpoint height between crossbar and ceiling -> +0.5 / -0.4.
+		aerialGoal.Reset(state);
+		state.goalScored = false;
+		state.lastTickCount = 100;
+		state.ball.pos = Vec(0.f, 0.f, 0.5f * (kMinZ + kMaxZ));
+		state.players[0].ballTouchedStep = true;
+		aerialGoal.GetReward(state.players[0], state, false);
+		state.players[0].ballTouchedStep = false;
+		state.lastTickCount = 160;
+		state.goalScored = true;
+		state.ball.pos = Vec(0.f, 5200.f, 200.f);
+		CHECK(std::abs(aerialGoal.GetReward(state.players[0], state, true) - 0.5f) < 1e-5f);
+		CHECK(std::abs(aerialGoal.GetReward(state.players[1], state, true) - (-0.4f)) < 1e-5f);
+
+		// Lower follow-up touch keeps prior higher armed scale (ceiling 1.0 preserved over mid 0.5).
+		aerialGoal.Reset(state);
+		state.goalScored = false;
+		state.lastTickCount = 100;
+		state.ball.pos = Vec(0.f, 0.f, kMaxZ);
+		state.players[0].ballTouchedStep = true;
+		aerialGoal.GetReward(state.players[0], state, false);
+		state.lastTickCount = 120;
+		state.ball.pos = Vec(0.f, 0.f, 0.5f * (kMinZ + kMaxZ));
+		aerialGoal.GetReward(state.players[0], state, false);
+		state.players[0].ballTouchedStep = false;
+		state.lastTickCount = 160;
+		state.goalScored = true;
+		state.ball.pos = Vec(0.f, 5200.f, 200.f);
+		CHECK(std::abs(aerialGoal.GetReward(state.players[0], state, true) - 1.0f) < 1e-5f);
+
+		// Crossbar height or below -> goal pays 0.
+		aerialGoal.Reset(state);
+		state.goalScored = false;
+		state.lastTickCount = 100;
+		state.ball.pos = Vec(0.f, 0.f, kMinZ);
+		state.players[0].ballTouchedStep = true;
+		aerialGoal.GetReward(state.players[0], state, false);
+		state.players[0].ballTouchedStep = false;
+		state.lastTickCount = 150;
+		state.goalScored = true;
+		state.ball.pos = Vec(0.f, 5200.f, 200.f);
+		CHECK(aerialGoal.GetReward(state.players[0], state, true) == 0.f);
+
+		// Opponent touch clears arming -> goal pays 0.
+		aerialGoal.Reset(state);
+		state.goalScored = false;
+		state.lastTickCount = 100;
+		state.ball.pos = Vec(0.f, 0.f, kMaxZ);
+		state.players[0].ballTouchedStep = true;
+		aerialGoal.GetReward(state.players[0], state, false);
+		state.players[0].ballTouchedStep = false;
+		state.players[1].ballTouchedStep = true;
+		state.lastTickCount = 120;
+		aerialGoal.GetReward(state.players[0], state, false);
+		state.players[1].ballTouchedStep = false;
+		state.lastTickCount = 160;
+		state.goalScored = true;
+		state.ball.pos = Vec(0.f, 5200.f, 200.f);
+		CHECK(aerialGoal.GetReward(state.players[0], state, true) == 0.f);
+
+		// Dead floor roll (> 120 ticks) clears arming -> goal pays 0.
+		aerialGoal.Reset(state);
+		state.goalScored = false;
+		state.lastTickCount = 100;
+		state.ball.pos = Vec(0.f, 0.f, kMaxZ);
+		state.players[0].ballTouchedStep = true;
+		aerialGoal.GetReward(state.players[0], state, false);
+		state.players[0].ballTouchedStep = false;
+		state.ball.pos = Vec(0.f, 0.f, 95.f);
+		state.ball.vel = Vec(0.f, 500.f, 0.f);
+		for (int i = 0; i < 18; i++) {
+			state.lastTickCount += 8;
+			aerialGoal.GetReward(state.players[0], state, false);
+		}
+		state.goalScored = true;
+		state.ball.pos = Vec(0.f, 5200.f, 200.f);
+		CHECK(aerialGoal.GetReward(state.players[0], state, true) == 0.f);
+
+		// Own goal after Blue aerial hit -> 0.
+		aerialGoal.Reset(state);
+		state.goalScored = false;
+		state.lastTickCount = 100;
+		state.ball.pos = Vec(0.f, 0.f, kMaxZ);
+		state.players[0].ballTouchedStep = true;
+		aerialGoal.GetReward(state.players[0], state, false);
+		state.players[0].ballTouchedStep = false;
+		state.lastTickCount = 140;
+		state.goalScored = true;
+		state.ball.pos = Vec(0.f, -5200.f, 200.f);
+		CHECK(aerialGoal.GetReward(state.players[0], state, true) == 0.f);
+		CHECK(aerialGoal.GetReward(state.players[1], state, true) == 0.f);
+	}
+
+	{
+		// SpeedFlipReward: exact boosted diagonal cancel -> supersonic = 1.0f; slight miss -> partial;
+		// pure front-flip / uncancelled diagonal / boost-only -> 0.0f; cooldown blocks immediate repeat.
+		RLGC::SpeedFlipReward sf;
+		RLGC::GameState state;
+		auto makeBase = []() {
+			RLGC::Player p{};
+			p.carId = 1;
+			p.index = 0;
+			p.team = Team::BLUE;
+			p.rotMat = RotMat(Vec(0.f, 1.f, 0.f), Vec(-1.f, 0.f, 0.f), Vec(0.f, 0.f, 1.f));
+			p.vel = Vec(0.f, 1000.f, 0.f);
+			p.boost = 100.f;
+			p.isOnGround = true;
+			return p;
+		};
+
+		// 1. Exact speed-flip (pitch=-1, yaw=0.6 -> ~31 deg diagonal, immediate cancel, boosted, supersonic).
+		RLGC::Player prev = makeBase();
+		RLGC::Player cur = prev;
+		sf.Reset(state);
+		// Takeoff
+		state.lastTickCount = 100;
+		cur.prev = &prev;
+		cur.updateCounter = 1;
+		cur.isOnGround = false;
+		cur.hasFlipped = true;
+		cur.isFlipping = true;
+		cur.lastControls.jump = 1.f;
+		cur.lastControls.pitch = -1.f;
+		cur.lastControls.yaw = 0.6f;
+		cur.lastControls.boost = 1.f;
+		cur.boost = 95.f;
+		CHECK(sf.GetReward(cur, state, false) == 0.f);
+
+		// Cancel step while airborne
+		prev = cur;
+		cur.prev = &prev;
+		cur.updateCounter = 9;
+		state.lastTickCount = 108;
+		cur.lastControls.jump = 0.f;
+		cur.lastControls.pitch = 1.f;
+		cur.lastControls.yaw = 0.f;
+		cur.lastControls.boost = 1.f;
+		cur.boost = 90.f;
+		CHECK(sf.GetReward(cur, state, false) == 0.f);
+
+		// Clean upright straight supersonic landing
+		prev = cur;
+		cur.prev = &prev;
+		cur.updateCounter = 17;
+		state.lastTickCount = 180; // 80 ticks = 0.67s
+		cur.isOnGround = true;
+		cur.isSupersonic = true;
+		cur.vel = Vec(0.f, 2250.f, 0.f);
+		cur.boost = 80.f;
+		CHECK(std::abs(sf.GetReward(cur, state, false) - 1.0f) < 1e-4f);
+
+		// Repeat inside 180-tick cooldown -> 0.0f.
+		prev = makeBase();
+		prev.boost = 80.f;
+		cur = prev;
+		cur.prev = &prev;
+		cur.updateCounter = 25;
+		state.lastTickCount = 200;
+		cur.isOnGround = false;
+		cur.hasFlipped = true;
+		cur.isFlipping = true;
+		cur.lastControls.jump = 1.f;
+		cur.lastControls.pitch = -1.f;
+		cur.lastControls.yaw = 0.6f;
+		cur.lastControls.boost = 1.f;
+		cur.boost = 75.f;
+		sf.GetReward(cur, state, false);
+		prev = cur;
+		cur.prev = &prev;
+		cur.updateCounter = 33;
+		state.lastTickCount = 208;
+		cur.lastControls.pitch = 1.f;
+		cur.boost = 70.f;
+		sf.GetReward(cur, state, false);
+		prev = cur;
+		cur.prev = &prev;
+		cur.updateCounter = 41;
+		state.lastTickCount = 260;
+		cur.isOnGround = true;
+		cur.isSupersonic = true;
+		cur.vel = Vec(0.f, 2250.f, 0.f);
+		CHECK(sf.GetReward(cur, state, false) == 0.f);
+
+		// 2. Slightly imperfect speed-flip (off-angle 55 deg, late cancel, near-supersonic 2050 uu/s) -> small partial > 0, < 0.5.
+		sf.Reset(state);
+		prev = makeBase();
+		cur = prev;
+		state.lastTickCount = 100;
+		cur.prev = &prev;
+		cur.updateCounter = 1;
+		cur.isOnGround = false;
+		cur.hasFlipped = true;
+		cur.isFlipping = true;
+		cur.lastControls.jump = 1.f;
+		cur.lastControls.pitch = -0.7f;
+		cur.lastControls.yaw = 1.0f; // ~55 deg
+		cur.lastControls.boost = 1.f;
+		cur.boost = 95.f;
+		sf.GetReward(cur, state, false);
+		prev = cur;
+		cur.prev = &prev;
+		cur.updateCounter = 9;
+		state.lastTickCount = 132; // 32 ticks late cancel
+		cur.lastControls.jump = 0.f;
+		cur.lastControls.pitch = 1.f;
+		cur.lastControls.yaw = 0.f;
+		cur.boost = 85.f;
+		sf.GetReward(cur, state, false);
+		prev = cur;
+		cur.prev = &prev;
+		cur.updateCounter = 17;
+		state.lastTickCount = 180;
+		cur.isOnGround = true;
+		cur.isSupersonic = false;
+		cur.vel = Vec(0.f, 2050.f, 0.f);
+		cur.boost = 75.f;
+		const float partial = sf.GetReward(cur, state, false);
+		CHECK(partial > 0.f && partial < 0.5f);
+
+		// 3. Pure front-flip (yaw=0, roll=0) -> 0.0f.
+		sf.Reset(state);
+		prev = makeBase();
+		cur = prev;
+		state.lastTickCount = 100;
+		cur.prev = &prev;
+		cur.updateCounter = 1;
+		cur.isOnGround = false;
+		cur.hasFlipped = true;
+		cur.lastControls.jump = 1.f;
+		cur.lastControls.pitch = -1.f;
+		cur.lastControls.boost = 1.f;
+		cur.boost = 95.f;
+		sf.GetReward(cur, state, false);
+		prev = cur;
+		cur.prev = &prev;
+		cur.updateCounter = 9;
+		state.lastTickCount = 108;
+		cur.lastControls.pitch = 1.f;
+		cur.boost = 90.f;
+		sf.GetReward(cur, state, false);
+		prev = cur;
+		cur.prev = &prev;
+		cur.updateCounter = 17;
+		state.lastTickCount = 180;
+		cur.isOnGround = true;
+		cur.isSupersonic = true;
+		cur.vel = Vec(0.f, 2250.f, 0.f);
+		CHECK(sf.GetReward(cur, state, false) == 0.f);
+
+		// 4. Uncancelled diagonal flip -> 0.0f.
+		sf.Reset(state);
+		prev = makeBase();
+		cur = prev;
+		state.lastTickCount = 100;
+		cur.prev = &prev;
+		cur.updateCounter = 1;
+		cur.isOnGround = false;
+		cur.hasFlipped = true;
+		cur.lastControls.jump = 1.f;
+		cur.lastControls.pitch = -1.f;
+		cur.lastControls.yaw = 0.6f;
+		cur.lastControls.boost = 1.f;
+		cur.boost = 95.f;
+		sf.GetReward(cur, state, false);
+		prev = cur;
+		cur.prev = &prev;
+		cur.updateCounter = 9;
+		state.lastTickCount = 180;
+		cur.isOnGround = true;
+		cur.isSupersonic = true;
+		cur.vel = Vec(0.f, 2250.f, 0.f);
+		cur.lastControls.pitch = -1.f;
+		CHECK(sf.GetReward(cur, state, false) == 0.f);
+
+		// 5. Boost-only supersonic (no dodge) -> 0.0f.
+		sf.Reset(state);
+		prev = makeBase();
+		cur = prev;
+		state.lastTickCount = 100;
+		cur.prev = &prev;
+		cur.updateCounter = 1;
+		cur.lastControls.boost = 1.f;
+		cur.isSupersonic = true;
+		cur.vel = Vec(0.f, 2250.f, 0.f);
+		CHECK(sf.GetReward(cur, state, false) == 0.f);
+	}
+
 	return 0;
 }

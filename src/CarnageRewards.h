@@ -135,6 +135,448 @@ namespace RLGC {
 	};
 
 	/**
+	 * Ball touch reward with a rolling cooldown window:
+	 * - First touch in an episode (or after > cooldownTicks physics ticks) pays 1.0f,
+	 *   or clamp(|ball.vel - prevBallVel| / maxVelDelta, 0, 1) when scaleByBallVelDelta is enabled.
+	 * - Any touch inside <= cooldownTicks (default 64 ticks = 8 decision steps at tickSkip=8)
+	 *   pays cooldownReward (0.01f) and refreshes the cooldown window.
+	 */
+	class TouchCooldownReward : public Reward {
+		struct TouchState {
+			std::uint64_t tick = 0;
+			bool valid = false;
+		};
+
+		std::uint64_t cooldownTicks;
+		float cooldownReward;
+		bool scaleByBallVelDelta;
+		float maxVelDelta;
+
+		detail::InlineCarMap<TouchState> previousTouchTicks;
+		Vec prevBallVel = Vec(0.f, 0.f, 0.f);
+		Vec prevBallVelBeforeStep = Vec(0.f, 0.f, 0.f);
+		std::uint64_t lastSyncTick = 0;
+		bool hasSyncSample = false;
+		bool hasPrevBallVel = false;
+
+		void SyncStep(const GameState& state) {
+			if (!hasSyncSample || state.lastTickCount < lastSyncTick) {
+				prevBallVel = state.ball.vel;
+				prevBallVelBeforeStep = Vec(0.f, 0.f, 0.f);
+				lastSyncTick = state.lastTickCount;
+				hasSyncSample = true;
+				hasPrevBallVel = false;
+				return;
+			}
+
+			if (state.lastTickCount > lastSyncTick) {
+				prevBallVelBeforeStep = prevBallVel;
+				prevBallVel = state.ball.vel;
+				lastSyncTick = state.lastTickCount;
+				hasPrevBallVel = true;
+			}
+		}
+
+		float FullTouchValue(const GameState& state) const {
+			if (!scaleByBallVelDelta)
+				return 1.f;
+			if (!hasPrevBallVel || maxVelDelta <= 1e-4f)
+				return 0.f;
+			const float deltaSpeed = (state.ball.vel - prevBallVelBeforeStep).Length();
+			return RS_CLAMP(deltaSpeed / maxVelDelta, 0.f, 1.f);
+		}
+
+	public:
+		explicit TouchCooldownReward(
+			std::uint64_t cooldownTicks = 64ULL,
+			float cooldownReward = 0.01f,
+			bool scaleByBallVelDelta = false,
+			float maxVelDeltaKPH = 130.f
+		) : cooldownTicks(cooldownTicks),
+			cooldownReward(cooldownReward),
+			scaleByBallVelDelta(scaleByBallVelDelta),
+			maxVelDelta(RLGC::Math::KPHToVel(maxVelDeltaKPH)) {}
+
+		void Reset(const GameState& initialState) override {
+			previousTouchTicks.clear();
+			prevBallVel = initialState.ball.vel;
+			prevBallVelBeforeStep = Vec(0.f, 0.f, 0.f);
+			lastSyncTick = initialState.lastTickCount;
+			hasSyncSample = true;
+			hasPrevBallVel = false;
+		}
+
+		void PreStep(const GameState& state) override {
+			SyncStep(state);
+		}
+
+		float GetReward(const Player& player, const GameState& state, bool) override {
+			SyncStep(state);
+
+			if (!player.ballTouchedStep || player.isDemoed)
+				return 0.f;
+
+			const std::uint64_t touchTick = player.ballHitInfo.tickCountWhenHit > 0
+				? player.ballHitInfo.tickCountWhenHit
+				: state.lastTickCount;
+			auto& previousTouch = previousTouchTicks.get_or_create(player);
+
+			if (!previousTouch.valid || touchTick < previousTouch.tick) {
+				previousTouch.tick = touchTick;
+				previousTouch.valid = true;
+				return FullTouchValue(state);
+			}
+
+			const std::uint64_t elapsed = touchTick - previousTouch.tick;
+			previousTouch.tick = touchTick;
+			if (elapsed <= cooldownTicks)
+				return cooldownReward;
+
+			return FullTouchValue(state);
+		}
+	};
+
+	/**
+	 * Completion bonus for scoring within graceTicks (default 6.0s at 120Hz) after a player on the
+	 * scoring team touched the ball strictly above crossbar height (GOAL_HEIGHT = 642.775 uu).
+	 * Scales linearly with the highest valid touch height from 0.0 at GOAL_HEIGHT up to 1.0 at ceiling
+	 * (CEILING_Z - BALL_RADIUS). Pays +scale to the scoring team and concedeScale * scale to the conceding team.
+	 * Clears arming on opponent ball touch, demo, or dead floor roll (z < 180, |vz| < 80 for > 1.0s).
+	 */
+	class AerialGoalBonusReward : public Reward {
+		static constexpr float kMinAerialZ = CommonValues::GOAL_HEIGHT;
+		static constexpr float kMaxAerialZ = CommonValues::CEILING_Z - CommonValues::BALL_RADIUS;
+		static constexpr float kMinDeadFloorZ = 180.f;
+		static constexpr float kMaxDeadFloorVelZ = 80.f;
+		static constexpr std::uint64_t kMaxDeadFloorTicks = 120ULL; // 1.0s at 120Hz
+
+		struct HitTrack {
+			std::uint64_t armedUntilTick = 0;
+			std::uint64_t lastTick = 0;
+			std::uint64_t deadFloorTicks = 0;
+			float heightScale = 0.f;
+			bool armed = false;
+		};
+
+		float concedeScale;
+		std::uint64_t graceTicks;
+		detail::InlineCarMap<HitTrack> tracks;
+
+		static float HeightToScale(float ballZ) {
+			constexpr float span = kMaxAerialZ - kMinAerialZ;
+			if (span <= 1e-4f || ballZ <= kMinAerialZ)
+				return 0.f;
+			return RS_CLAMP((ballZ - kMinAerialZ) / span, 0.f, 1.f);
+		}
+
+	public:
+		explicit AerialGoalBonusReward(
+			float concedeScale = -0.8f,
+			std::uint64_t graceTicks = 720ULL
+		) : concedeScale(concedeScale), graceTicks(graceTicks) {}
+
+		void Reset(const GameState&) override {
+			tracks.clear();
+		}
+
+		float GetReward(const Player& player, const GameState& state, bool) override {
+			auto& entry = tracks.get_or_create(player);
+
+			if (state.lastTickCount < entry.lastTick)
+				entry = {};
+			entry.lastTick = state.lastTickCount;
+
+			if (!state.goalScored) {
+				if (player.isDemoed) {
+					entry.armed = false;
+					entry.armedUntilTick = 0;
+					entry.heightScale = 0.f;
+					entry.deadFloorTicks = 0;
+					return 0.f;
+				}
+
+				// Opponent touch cancels any prior arming on this player.
+				for (const auto& other : state.players) {
+					if (other.carId != player.carId && other.team != player.team && other.ballTouchedStep) {
+						entry.armed = false;
+						entry.armedUntilTick = 0;
+						entry.heightScale = 0.f;
+						entry.deadFloorTicks = 0;
+						break;
+					}
+				}
+
+				if (player.ballTouchedStep && state.ball.pos.z > kMinAerialZ) {
+					const float newScale = HeightToScale(state.ball.pos.z);
+					const bool stillValid = entry.armed && (entry.armedUntilTick >= state.lastTickCount);
+					entry.heightScale = stillValid ? RS_MAX(entry.heightScale, newScale) : newScale;
+					entry.armed = true;
+					entry.armedUntilTick = state.lastTickCount + graceTicks;
+					entry.deadFloorTicks = 0;
+				} else if (entry.armed) {
+					if (state.ball.pos.z < kMinDeadFloorZ && std::abs(state.ball.vel.z) < kMaxDeadFloorVelZ) {
+						const std::uint64_t stepTicks = (player.prev && player.updateCounter > player.prev->updateCounter)
+							? (player.updateCounter - player.prev->updateCounter)
+							: 8ULL;
+						entry.deadFloorTicks += stepTicks;
+						if (entry.deadFloorTicks > kMaxDeadFloorTicks) {
+							entry.armed = false;
+							entry.armedUntilTick = 0;
+							entry.heightScale = 0.f;
+						}
+					} else {
+						entry.deadFloorTicks = 0;
+					}
+				}
+				return 0.f;
+			}
+
+			const Team concededTeam = RS_TEAM_FROM_Y(state.ball.pos.y);
+			float bestScale = 0.f;
+			if (state.players.empty()) {
+				if (player.team != concededTeam && entry.armed && entry.armedUntilTick >= state.lastTickCount)
+					bestScale = entry.heightScale;
+			} else {
+				for (const auto& candidate : state.players) {
+					if (candidate.team == concededTeam)
+						continue;
+					const auto* track = tracks.find(candidate.carId);
+					if (track && track->armed && track->armedUntilTick >= state.lastTickCount)
+						bestScale = RS_MAX(bestScale, track->heightScale);
+				}
+			}
+
+			if (bestScale <= 0.f)
+				return 0.f;
+
+			return (player.team != concededTeam) ? bestScale : (concedeScale * bestScale);
+		}
+	};
+
+	/**
+	 * Graded exact-execution speed-flip reward in [0, 1]:
+	 * - Hard gates: forward diagonal dodge (20..45 deg ideal, 0 at 0/70 deg),
+	 *   pitch cancel (opposite pitch >= 0.5 within 42 ticks / 0.35s), and meaningful speed gain.
+	 * - Quality factors: boost continuity across the flip window and upright/straight landing alignment.
+	 * - Textbook execution pays 1.0f; slight deviations pay a small partial score; plain flips /
+	 *   boost-only supersonic pay 0.0f. Enforces a 1.5s (180-tick) cooldown.
+	 */
+	class SpeedFlipReward : public Reward {
+		static constexpr float kDegToRad = 3.14159265f / 180.f;
+		static constexpr float kRadToDeg = 180.f / 3.14159265f;
+		static constexpr float kIdealDiagMinDeg = 20.f;
+		static constexpr float kIdealDiagMaxDeg = 45.f;
+		static constexpr float kMaxDiagDeg = 70.f;
+		static constexpr float kMaxPreFlipSpeed = 1550.f;
+		static constexpr float kMinSpeedGain = 450.f;
+		static constexpr float kPartialMinSpeed = 1800.f;
+		static constexpr std::uint64_t kMaxGroundGapTicks = 18ULL;    // 0.15s
+		static constexpr std::uint64_t kCancelIdealTicks = 16ULL;     // 0.13s
+		static constexpr std::uint64_t kCancelMaxTicks = 42ULL;       // 0.35s
+		static constexpr std::uint64_t kSupersonicIdealTicks = 114ULL;// 0.95s
+		static constexpr std::uint64_t kMaxWindowTicks = 156ULL;      // 1.30s
+		static constexpr std::uint64_t kCooldownTicks = 180ULL;       // 1.50s
+
+		struct AttemptState {
+			bool active = false;
+			bool hasGroundSample = false;
+			bool hasRewarded = false;
+			std::uint64_t lastGroundTick = 0;
+			std::uint64_t startTick = 0;
+			std::uint64_t lastTick = 0;
+			std::uint64_t lastRewardTick = 0;
+			float preFlipSpeed = 0.f;
+			Vec preFlipForward = Vec(1.f, 0.f, 0.f);
+			float angleScore = 0.f;
+			float cancelScore = 0.f;
+			int totalSteps = 0;
+			int boostSteps = 0;
+		};
+
+		detail::InlineCarMap<AttemptState> attempts;
+
+		static float ScoreDiagonalAngle(float pitch, float yaw, float roll) {
+			if (pitch >= -0.1f)
+				return 0.f; // Must have forward pitch component.
+			const float lat = RS_MAX(std::abs(yaw), std::abs(roll));
+			if (lat < 0.05f)
+				return 0.f; // Pure front-flip.
+			const float angleDeg = std::atan2(lat, -pitch) * kRadToDeg;
+			if (angleDeg >= kIdealDiagMinDeg && angleDeg <= kIdealDiagMaxDeg)
+				return 1.f;
+			if (angleDeg < kIdealDiagMinDeg)
+				return RS_CLAMP(angleDeg / kIdealDiagMinDeg, 0.f, 1.f);
+			if (angleDeg <= kMaxDiagDeg)
+				return RS_CLAMP((kMaxDiagDeg - angleDeg) / (kMaxDiagDeg - kIdealDiagMaxDeg), 0.f, 1.f);
+			return 0.f;
+		}
+
+		template <typename ControlsT>
+		static float ControlsAngleScore(const ControlsT& c) {
+			if (c.jump <= 0)
+				return 0.f;
+			return ScoreDiagonalAngle(c.pitch, c.yaw, c.roll);
+		}
+
+		static float BestTakeoffAngleScore(const Player& player) {
+			float best = ControlsAngleScore(player.lastControls);
+			best = RS_MAX(best, ControlsAngleScore(player.prevAction));
+			if (player.prev) {
+				best = RS_MAX(best, ControlsAngleScore(player.prev->lastControls));
+				best = RS_MAX(best, ControlsAngleScore(player.prev->prevAction));
+			}
+			return best;
+		}
+
+		static bool HasCancelPitch(const Player& player) {
+			return player.lastControls.pitch >= 0.5f || player.prevAction.pitch >= 0.5f;
+		}
+
+		static bool UsedBoostStep(const Player& player) {
+			if (player.prev && player.prev->boost > player.boost + 1e-4f)
+				return true;
+			return player.boost > 0.f && (player.timeSpentBoosting > 0.f || player.lastControls.boost);
+		}
+
+		static float ScoreCancelTiming(std::uint64_t elapsedTicks) {
+			if (elapsedTicks <= kCancelIdealTicks)
+				return 1.f;
+			if (elapsedTicks > kCancelMaxTicks)
+				return 0.f;
+			const float t = static_cast<float>(elapsedTicks - kCancelIdealTicks)
+				/ static_cast<float>(kCancelMaxTicks - kCancelIdealTicks);
+			return 1.f - 0.85f * RS_CLAMP(t, 0.f, 1.f);
+		}
+
+	public:
+		void Reset(const GameState&) override {
+			attempts.clear();
+		}
+
+		float GetReward(const Player& player, const GameState& state, bool) override {
+			auto& st = attempts.get_or_create(player);
+
+			if (!player.prev || player.isDemoed || player.prev->isDemoed
+				|| player.eventState.bumped || player.prev->eventState.bumped
+				|| player.updateCounter <= player.prev->updateCounter
+				|| state.lastTickCount < st.lastTick) {
+				const bool keepCooldown = st.hasRewarded && state.lastTickCount >= st.lastRewardTick;
+				const std::uint64_t prevRewardTick = st.lastRewardTick;
+				st = {};
+				if (keepCooldown) {
+					st.hasRewarded = true;
+					st.lastRewardTick = prevRewardTick;
+				}
+				st.lastTick = state.lastTickCount;
+				return 0.f;
+			}
+			st.lastTick = state.lastTickCount;
+
+			if (player.prev->isOnGround) {
+				st.hasGroundSample = true;
+				st.lastGroundTick = state.lastTickCount;
+			}
+
+			const bool inCooldown = st.hasRewarded
+				&& (state.lastTickCount - st.lastRewardTick) < kCooldownTicks;
+
+			if (!st.active) {
+				const bool startedFlip = (!player.prev->hasFlipped && player.hasFlipped)
+					|| (!player.prev->isFlipping && player.isFlipping);
+				const bool eligibleFromGround = st.hasGroundSample
+					&& (state.lastTickCount - st.lastGroundTick) <= kMaxGroundGapTicks;
+				const float preSpeed = player.prev->vel.Length();
+
+				if (startedFlip && !inCooldown && eligibleFromGround && preSpeed < kMaxPreFlipSpeed) {
+					const float angleScore = BestTakeoffAngleScore(player);
+					const Vec fwdXY(player.prev->rotMat.forward.x, player.prev->rotMat.forward.y, 0.f);
+					if (angleScore > 0.f && fwdXY.LengthSq() > 1e-4f) {
+						st.active = true;
+						st.startTick = state.lastTickCount;
+						st.preFlipSpeed = preSpeed;
+						st.preFlipForward = fwdXY.Normalized();
+						st.angleScore = angleScore;
+						st.cancelScore = HasCancelPitch(player) ? 1.f : 0.f;
+						st.totalSteps = 1;
+						st.boostSteps = UsedBoostStep(player) ? 1 : 0;
+					}
+				}
+				return 0.f;
+			}
+
+			const std::uint64_t elapsedTicks = state.lastTickCount - st.startTick;
+			if (elapsedTicks > kMaxWindowTicks) {
+				st.active = false;
+				return 0.f;
+			}
+
+			st.totalSteps++;
+			if (UsedBoostStep(player))
+				st.boostSteps++;
+			if (st.cancelScore <= 0.f && elapsedTicks <= kCancelMaxTicks && HasCancelPitch(player))
+				st.cancelScore = ScoreCancelTiming(elapsedTicks);
+
+			const bool landed = player.isOnGround && !player.prev->isOnGround;
+			if (!landed)
+				return 0.f;
+
+			st.active = false;
+
+			if (st.angleScore <= 0.f || st.cancelScore <= 0.f)
+				return 0.f;
+
+			const float landingSpeed = player.vel.Length();
+			if (landingSpeed - st.preFlipSpeed < kMinSpeedGain || landingSpeed < kPartialMinSpeed)
+				return 0.f;
+
+			float speedScore = 0.f;
+			const bool isSupersonic = player.isSupersonic || landingSpeed >= CommonValues::SUPERSONIC_THRESHOLD;
+			if (isSupersonic) {
+				if (elapsedTicks <= kSupersonicIdealTicks) {
+					speedScore = 1.f;
+				} else {
+					const float t = static_cast<float>(elapsedTicks - kSupersonicIdealTicks)
+						/ static_cast<float>(kMaxWindowTicks - kSupersonicIdealTicks);
+					speedScore = 1.f - 0.75f * RS_CLAMP(t, 0.f, 1.f);
+				}
+			} else {
+				const float span = CommonValues::SUPERSONIC_THRESHOLD - kPartialMinSpeed;
+				speedScore = RS_CLAMP((landingSpeed - kPartialMinSpeed) / span, 0.f, 1.f) * 0.5f;
+			}
+
+			if (speedScore <= 0.f)
+				return 0.f;
+
+			const float upright = RS_CLAMP((player.rotMat.up.z - 0.70f) / 0.20f, 0.f, 1.f);
+			const Vec velXY(player.vel.x, player.vel.y, 0.f);
+			float align = 0.f;
+			if (velXY.LengthSq() > 1e-4f) {
+				const float dot = velXY.Normalized().Dot(st.preFlipForward);
+				align = RS_CLAMP((dot - 0.75f) / 0.21f, 0.f, 1.f);
+			}
+			const float recoveryScore = upright * align;
+			if (recoveryScore <= 0.f)
+				return 0.f;
+
+			const float boostRatio = st.totalSteps > 0
+				? static_cast<float>(st.boostSteps) / static_cast<float>(st.totalSteps)
+				: 0.f;
+			const float boostScore = RS_CLAMP(boostRatio / 0.70f, 0.f, 1.f);
+			const float reward = RS_CLAMP(
+				st.angleScore * st.cancelScore * recoveryScore * (0.35f + 0.65f * boostScore) * speedScore,
+				0.f,
+				1.f
+			);
+
+			if (reward > 0.f) {
+				st.hasRewarded = true;
+				st.lastRewardTick = state.lastTickCount;
+			}
+			return reward;
+		}
+	};
+
+	/**
 	 * Rewards acceleration transitions into supersonic (2200 uu/s = 79.2 kph) in any direction.
 	 * Grants full 1.0 for 0 -> supersonic within peakTimeSeconds (0.5s), decays linearly
 	 * down to minTimeFactor (0.2) at maxWindowSeconds (1.3s), and stops once already supersonic.

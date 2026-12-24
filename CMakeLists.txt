@@ -96,8 +96,8 @@ endif()
 # Do not link Torch::Torch here: the bundled GigaLearnCPP CMake target already
 # links the Torch libraries and the pip wheel may not export Torch::Torch as an
 # imported target on all Linux/Colab configurations.
-target_link_libraries(Carnage PRIVATE GigaLearnCPP RLBotCPP)
-target_include_directories(Carnage PRIVATE "src")
+target_link_libraries(Carnage PRIVATE GigaLearnCPP RLBotCPP "${TORCH_LIBRARIES}")
+target_include_directories(Carnage PRIVATE "src" ${TORCH_INCLUDE_DIRS})
 if(UNIX AND DEFINED CARNAGE_TORCH_LIB_DIR AND EXISTS "${CARNAGE_TORCH_LIB_DIR}")
     set_property(TARGET GigaLearnCPP APPEND PROPERTY BUILD_RPATH "${CARNAGE_TORCH_LIB_DIR}")
     set_property(TARGET Carnage APPEND PROPERTY BUILD_RPATH "${CARNAGE_TORCH_LIB_DIR}")

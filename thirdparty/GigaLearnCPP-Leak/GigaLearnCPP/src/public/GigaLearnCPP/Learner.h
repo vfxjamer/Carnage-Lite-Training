@@ -37,6 +37,7 @@ namespace GGL {
 		uint64_t
 			totalTimesteps = 0,
 			totalIterations = 0;
+		float lastPolicyEntropy = -1.f;
 
 		StepCallbackFn stepCallback = NULL;
 		FusedStepCallbackFn fusedStepCallback = NULL;

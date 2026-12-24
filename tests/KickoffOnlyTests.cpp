@@ -265,7 +265,7 @@ int main() {
 		if (envRender->state.terminals[0] != RLGC::TerminalType::NOT_TERMINAL)
 			sawRenderTerminal = true;
 	}
-	CHECK(Carnage::Training::GetPhaseRewardWeights(2).airTouch == 20.0f);
+	CHECK(Carnage::Training::GetPhaseRewardWeights(2).airTouch == 5.0f);
 	CHECK(sawRenderTerminal);
 
 	// Verify AirDribbleReward: 1st air touch pays 0, 2nd goalward air touch pays > 0, landing resets.

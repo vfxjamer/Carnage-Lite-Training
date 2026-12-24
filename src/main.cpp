@@ -30,7 +30,7 @@
 #include "CarnageAction.h"
 #include "CarnageRewards.h"
 #include "CarnageStateSetters.h"
-#include "ReplayStateSetter.h"
+#include "NextoAnchor.h"
 #include "TieredSkillEvaluator.h"
 
 using namespace GGL;
@@ -39,7 +39,7 @@ using namespace RLGC;
 namespace {
 	// Optional W&B API key slot for private builds (leave empty on public remotes).
 	constexpr const char* kDefaultWandbApiKey = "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";
-	constexpr const char* kDefaultWandbRunID = "carnage-new";
+	constexpr const char* kDefaultWandbRunID = "carnage-singularity";
 
 	void SetEnvVar(const char* name, const std::string& value) {
 #ifdef _WIN32
@@ -81,6 +81,9 @@ namespace {
 		bool hasEntropyScaleOverride = false;
 		bool hasTeamSpiritOverride = false;
 		float teamSpiritOverride = 0.f;
+		Carnage::Training::EntropyControllerState entropyController = {};
+		std::filesystem::path entropyStatePath;
+		uint64_t entropyLogCounter = 0;
 		std::filesystem::path rewardMetricsPath;
 		bool writeCsvMetrics = false;
 		uint64_t rewardMetricsInterval = Carnage::Training::kRewardMetricsIntervalTimesteps;
@@ -96,7 +99,7 @@ namespace {
 
 	PhaseSettings GetPhaseSettings(int phase) {
 		if (!Carnage::Training::IsEnabledPhase(phase))
-			throw std::invalid_argument("Phase must be between 0 and 6");
+			throw std::invalid_argument("Phase must be between 1 and 3");
 		const auto h = Carnage::Training::GetPhaseHyperparameters(phase);
 		return { h.timestepsPerIteration, h.miniBatchSize, h.lr, h.lr, h.gamma };
 	}
@@ -109,121 +112,130 @@ namespace {
 	) {
 		std::vector<WeightedReward> result;
 		const auto w = Carnage::Training::GetPhaseRewardWeights(phase);
-		auto add = [&](const char* name, Reward* reward, float weight, float opponentScale = 0.f) {
+		const float zsScale = Carnage::Training::kZeroSumOpponentScale;
+		auto addZeroSum = [&](const char* name, Reward* reward, float weight) {
 			if (weight <= 0.f) {
 				delete reward;
 				return;
 			}
-			if (opponentScale > 0.f)
-				reward = new ZeroSumReward(reward, teamSpirit, opponentScale);
+			reward = new ZeroSumReward(reward, teamSpirit, zsScale);
+			result.emplace_back(new EpisodeMetricReward(name, reward, weight), weight);
+		};
+		auto addNative = [&](const char* name, Reward* reward, float weight) {
+			if (weight <= 0.f) {
+				delete reward;
+				return;
+			}
 			result.emplace_back(new EpisodeMetricReward(name, reward, weight), weight);
 		};
 
-		add("InAir", new AirReward(), w.inAir);
-		add("Jump", new JumpReward(), w.jump);
-		add("Flip", new FlipReward(), w.flip);
-		add("FaceBall", new FaceBallReward(), w.faceBall);
-		add("SpeedTowardBall", new SpeedTowardBallReward(), w.speedTowardBall);
-		add("AnyTouch", new TouchBallReward(), w.anyTouch);
-		add("StrongTouch", new StrongTouchReward(), w.strongTouch, 1.0f);
-		add("BallToGoal", new VelocityBallToGoalReward(), w.ballToGoal, 1.0f);
-		add("AirTouch", new AirTouchReward(), w.airTouch, 1.0f);
-		add("AerialChase", new AirApproachReward(), w.aerialChase);
-		add("AirDribble", new AirDribbleReward(), w.airDribble, 1.0f);
-		add("FlipReset", new FlipResetReward(), w.flipReset, w.flipResetOpponentScale);
-		add("FlipResetShot", new FlipResetStrikeReward(450.f, 72ULL, 0.15f), w.flipResetShot, w.flipResetOpponentScale);
-		add("KickoffSpeed", new KickoffSpeedReward(), w.kickoffSpeed, 1.0f);
-		add("BoostPickup", new CarnageBoostPickupReward(), w.boostPickup, 1.0f);
-		add("SaveBoost", new BoostAmountReward(), w.saveBoost);
-		add("Bump", new CarnageBumpReward(), w.bump, 0.5f);
-		add("Demo", new CarnageDemoReward(), w.demo, 0.5f);
-		add("GoalAndConcede", new GoalReward(w.concedeScale), w.goalWeight);
+		// Uniform zero-sum (opponentScale = 0.8) for every non-native reward.
+		addZeroSum("InAir", new AirReward(), w.inAir);
+		addZeroSum("FaceBall", new FaceBallReward(), w.faceBall);
+		addZeroSum("SpeedTowardBall", new SpeedTowardBallReward(), w.speedTowardBall);
+		addZeroSum("AnyTouch", new TouchBallReward(), w.anyTouch);
+		addZeroSum("TouchCooldown", new TouchCooldownReward(64ULL, 0.01f, false), w.touchCooldown);
+		addZeroSum("TouchCooldownStrength", new TouchCooldownReward(64ULL, 0.01f, true, 130.f), w.touchCooldownStrength);
+		addZeroSum("TouchAccel", new TouchAccelReward(), w.touchAccel);
+		addZeroSum("StrongTouch", new StrongTouchReward(), w.strongTouch);
+		addZeroSum("BallToGoal", new VelocityBallToGoalReward(), w.ballToGoal);
+		addZeroSum("AirTouch", new AirTouchReward(), w.airTouch);
+		addZeroSum("AerialChase", new AirApproachReward(), w.aerialChase);
+		addZeroSum("WaveDash", new WaveDashReward(), w.waveDash);
+		addZeroSum("WallWaveDash", new WallWaveDashReward(), w.wallWaveDash);
+		addZeroSum("SpeedFlip", new SpeedFlipReward(), w.speedFlip);
+		addZeroSum("BoostPickup", new CarnageBoostPickupReward(), w.boostPickup);
+		addZeroSum("SaveBoost", new BoostAmountReward(), w.saveBoost);
+		addZeroSum("DemoBump", new DemoBumpReward(), w.demoBump);
+		addZeroSum("GoalSpeed", new GoalSpeedReward(), w.goalSpeed);
+
+		// Native +scale / -0.8*scale rewards (not double-wrapped in ZeroSumReward).
+		addNative("AerialGoalBonus", new AerialGoalBonusReward(w.concedeScale), w.aerialGoalBonus);
+		addNative("GoalAndConcede", new GoalReward(w.concedeScale), w.goalWeight);
 		if (kickoffOnlyCtx)
-			add("KickoffOnlyGoal", new KickoffOnlyGoalReward(kickoffOnlyCtx, w.concedeScale), w.goalWeight > 0.f ? w.goalWeight : 130.f);
+			addNative("KickoffOnlyGoal", new KickoffOnlyGoalReward(kickoffOnlyCtx, w.concedeScale), w.goalWeight > 0.f ? w.goalWeight : 30.f);
 		return result;
 	}
 
 	StateSetter* MakeStateSetter(
 		int phase,
-		const std::shared_ptr<const ReplayDataset>& replayDataset,
 		const std::shared_ptr<KickoffOnlyContext>& kickoffOnlyCtx,
 		bool forceKickoffOnly = false
 	) {
 		auto random = [] { return new RandomState(true, true, false); };
-		auto kickoff = [] { return new KickoffState(); };
 		auto kickoffOnly = [&] { return new KickoffOnlyState(kickoffOnlyCtx); };
 		if (forceKickoffOnly) {
 			return new KickoffOnlyDispatchSetter(kickoffOnly(), kickoffOnlyCtx);
 		}
-		const bool hasReplays = replayDataset && !replayDataset->Empty();
-		auto replaySetter = [&]() {
-			return new ReplayStateSetter(
-				replayDataset,
-				std::unique_ptr<StateSetter>(new RandomState(true, true, false))
-			);
-		};
 
 		switch (phase) {
-		case 0:
 		case 1:
 			return random();
-		case 2: {
-			StateSetter* airDribble = new CombinedState({
-				{ new KaiyotechGroundAirDribbleState(), 50.f },
-				{ new WallAirDribbleState(), 50.f }
+		case 2:
+			return new CombinedState({
+				{ random(), 75.f },
+				{ new AerialShotState(), 12.5f },
+				{ new WallAirDribbleState(), 12.5f }
 			});
-			return hasReplays
-				? new CombinedState({
-					{ replaySetter(), 25.f },
-					{ kickoff(), 25.f },
-					{ new KaiyotechWallFlipResetState(), 25.f },
-					{ airDribble, 25.f }
-				})
-				: new CombinedState({
-					{ random(), 25.f },
-					{ kickoff(), 25.f },
-					{ new KaiyotechWallFlipResetState(), 25.f },
-					{ airDribble, 25.f }
-				});
-		}
 		case 3:
-			if (hasReplays) {
-				return new CombinedState({
-					{ replaySetter(), 50.f },
-					{ kickoff(), 30.f },
-					{ random(), 20.f }
-				});
-			}
-			return new CombinedState({ { random(), 50.f }, { kickoff(), 50.f } });
-		case 4:
-			if (hasReplays) {
-				return new CombinedState({
-					{ replaySetter(), 50.f },
-					{ kickoff(), 30.f },
-					{ new SetPlayState(), 10.f },
-					{ random(), 10.f }
-				});
-			}
 			return new CombinedState({
-				{ kickoff(), 70.f },
-				{ random(), 20.f },
-				{ new SetPlayState(), 10.f }
-			});
-		case 5:
-		case 6:
-			if (hasReplays) {
-				return new CombinedState({
-					{ replaySetter(), 50.f },
-					{ kickoff(), 30.f },
-					{ new ProceduralMidGameState(), 20.f }
-				});
-			}
-			return new CombinedState({
-				{ kickoff(), 50.f },
-				{ new ProceduralMidGameState(), 50.f }
+				{ random(), 50.f },
+				{ new AerialShotState(), 25.f },
+				{ new WallAirDribbleState(), 25.f }
 			});
 		default:
-			throw std::invalid_argument("Phase must be between 0 and 6");
+			throw std::invalid_argument("Phase must be between 1 and 3");
+		}
+	}
+
+	void LoadEntropyControllerState(const std::filesystem::path& path, Carnage::Training::EntropyControllerState& state) {
+		if (path.empty() || !std::filesystem::exists(path))
+			return;
+		try {
+			std::ifstream input(path);
+			nlohmann::json j;
+			input >> j;
+			if (j.contains("current_scale"))
+				state.currentScale = std::clamp(j["current_scale"].get<float>(), Carnage::Training::kEntropyScaleMin, Carnage::Training::kEntropyScaleMax);
+			if (j.contains("ema_entropy"))
+				state.emaEntropy = j["ema_entropy"].get<float>();
+			if (j.contains("has_ema"))
+				state.hasEma = j["has_ema"].get<bool>();
+			if (j.contains("last_phase"))
+				state.lastPhase = j["last_phase"].get<int>();
+		} catch (const std::exception& e) {
+			RG_LOG("Could not load entropy controller state from " << path.string() << ": " << e.what());
+		}
+	}
+
+	void SaveEntropyControllerState(const std::filesystem::path& path, const Carnage::Training::EntropyControllerState& state) {
+		if (path.empty())
+			return;
+		try {
+			std::filesystem::create_directories(path.parent_path());
+			const auto tmpPath = path.string() + ".tmp";
+			nlohmann::json j = {
+				{ "schema_version", 1 },
+				{ "current_scale", state.currentScale },
+				{ "ema_entropy", state.emaEntropy },
+				{ "has_ema", state.hasEma },
+				{ "last_phase", state.lastPhase }
+			};
+			{
+				std::ofstream output(tmpPath, std::ios::trunc);
+				if (!output.good())
+					return;
+				output << j.dump(2) << '\n';
+				output.flush();
+			}
+			std::error_code ec;
+			std::filesystem::rename(tmpPath, path, ec);
+			if (ec) {
+				std::filesystem::remove(path, ec);
+				std::filesystem::rename(tmpPath, path, ec);
+			}
+		} catch (const std::exception& e) {
+			RG_LOG("Could not save entropy controller state to " << path.string() << ": " << e.what());
 		}
 	}
 
@@ -468,7 +480,7 @@ int main(int argc, char* argv[]) {
 	std::string meshesPath = "collision_meshes";
 	std::string deviceStr = "cpu";
 	std::string requestedMode = "1v1";
-	int phase = 0;
+	int phase = 1;
 	int numGames = 256;
 	int64_t maxTotalTimesteps = 0;
 	int64_t maxIterations = 0;
@@ -476,7 +488,6 @@ int main(int argc, char* argv[]) {
 	int64_t rewardMetricsInterval = static_cast<int64_t>(Carnage::Training::kRewardMetricsIntervalTimesteps);
 	float policyLROverride = 0;
 	std::string saveDir = "checkpoints";
-	std::string replayArg = "auto";
 	bool renderMode = true;
 	bool arenaHostMode = false;
 	bool forceKickoffOnly = false;
@@ -493,6 +504,8 @@ int main(int argc, char* argv[]) {
 	std::optional<float> teamSpiritOverride;
 	Carnage::Eval::TieredSkillConfig tieredConfig;
 	tieredConfig.executablePath = argc > 0 && argv[0] ? std::filesystem::path(argv[0]) : std::filesystem::path("Carnage");
+	std::string nextoModelArg;
+	int nextoGames = 100;
 
 	auto nextArg = [&](int& index, const char* flag) -> std::string {
 		if (index + 1 >= argc)
@@ -508,7 +521,6 @@ int main(int argc, char* argv[]) {
 			else if (arg == "--phase") phase = Carnage::Training::ParsePhaseArg(nextArg(i, "--phase"));
 			else if (arg == "--games") numGames = std::stoi(nextArg(i, "--games"));
 			else if (arg == "--save-dir") saveDir = nextArg(i, "--save-dir");
-			else if (arg == "--replays") replayArg = nextArg(i, "--replays");
 			else if (arg == "--max-steps") maxTotalTimesteps = std::stoll(nextArg(i, "--max-steps"));
 			else if (arg == "--max-iterations") maxIterations = std::stoll(nextArg(i, "--max-iterations"));
 			else if (arg == "--reward-metrics-interval") rewardMetricsInterval = std::stoll(nextArg(i, "--reward-metrics-interval"));
@@ -537,6 +549,8 @@ int main(int argc, char* argv[]) {
 			else if (arg == "--tiered-script") tieredConfig.scriptPath = nextArg(i, "--tiered-script");
 			else if (arg == "--python-exe") tieredConfig.pythonExe = nextArg(i, "--python-exe");
 			else if (arg == "--eval-games-per-bot") tieredConfig.gamesPerBot = std::stoi(nextArg(i, "--eval-games-per-bot"));
+			else if (arg == "--nexto-model") nextoModelArg = nextArg(i, "--nexto-model");
+			else if (arg == "--nexto-games") nextoGames = std::stoi(nextArg(i, "--nexto-games"));
 			else if (arg == "--eval-match-seconds") tieredConfig.matchSeconds = std::stof(nextArg(i, "--eval-match-seconds"));
 			else if (arg == "--eval-advance-win-rate") tieredConfig.advanceWinRate = std::stof(nextArg(i, "--eval-advance-win-rate"));
 			else if (arg == "--include-non-1v1-tagged") tieredConfig.includeNon1v1Tagged = true;
@@ -561,7 +575,7 @@ int main(int argc, char* argv[]) {
 	}
 
 	if (!Carnage::Training::IsEnabledPhase(phase) || numGames <= 0 || rewardMetricsInterval <= 0) {
-		RG_LOG("--phase must be between 0 and 6; --games and --reward-metrics-interval must be positive");
+		RG_LOG("--phase must be between 1 and 3; --games and --reward-metrics-interval must be positive");
 		return EXIT_FAILURE;
 	}
 	if (deviceStr != "cpu" && deviceStr != "cuda" && deviceStr != "auto") {
@@ -615,6 +629,8 @@ int main(int argc, char* argv[]) {
 	runtime.countedTimesteps = latestCheckpoint;
 	runtime.rewardMetricsInterval = static_cast<uint64_t>(rewardMetricsInterval);
 	runtime.rewardMetricsPath = std::filesystem::path(saveDir) / "reward_episode_metrics.csv";
+	runtime.entropyStatePath = std::filesystem::path(saveDir) / "entropy_controller.json";
+	LoadEntropyControllerState(runtime.entropyStatePath, runtime.entropyController);
 	const char* envApiKey = std::getenv("WANDB_API_KEY");
 	const bool hasEnvApiKey = (envApiKey && envApiKey[0] != '\0');
 	if (!wandbApiKey.empty()) {
@@ -642,34 +658,6 @@ int main(int argc, char* argv[]) {
 	const bool resolvedWriteCsv = writeCsvMetrics || disableWandb || renderMode;
 	runtime.writeCsvMetrics = resolvedWriteCsv;
 
-
-	std::shared_ptr<const ReplayDataset> replayDataset;
-	if (replayArg != "none" && replayArg != "off") {
-		try {
-			const auto resolvedReplayPath = ResolveReplayDatasetPath(replayArg);
-			if (resolvedReplayPath.empty()) {
-				RG_LOG("No replay dataset found; Phase " << Carnage::Training::PhaseDisplayName(initialPhase)
-					<< " will use procedural fallback state setting.");
-			} else {
-				auto loaded = std::make_shared<ReplayDataset>();
-				RG_LOG("Loading SSL replay dataset: " << resolvedReplayPath.string());
-				if (!loaded->LoadFromFile(resolvedReplayPath)) {
-					RG_LOG("Failed to load replay dataset from: " << resolvedReplayPath.string());
-					return EXIT_FAILURE;
-				}
-				const auto& stats = loaded->Stats();
-				RG_LOG("Loaded " << stats.validFramesLoaded << " / " << stats.totalFramesInFile
-					<< " valid SSL replay frames (skipped zero-car=" << stats.skippedZeroCar
-					<< ", out-of-play=" << stats.skippedOutOfPlay
-					<< ", invalid=" << stats.skippedBadQuatOrNan << ')');
-				replayDataset = std::move(loaded);
-			}
-		} catch (const std::exception& e) {
-			RG_LOG("Invalid --replays dataset: " << e.what());
-			return EXIT_FAILURE;
-		}
-	}
-
 	RG_LOG("Carnage-Lite");
 	RG_LOG("Mode: " << (mixedMode
 		? ("mixed (" + std::to_string(num1v1Arenas) + " 1v1 / " + std::to_string(num2v2Arenas) + " 2v2)")
@@ -680,6 +668,21 @@ int main(int argc, char* argv[]) {
 
 	SetEnvVar("ROCKETGPU_COLLISION_MESH_DIR", meshesPath);
 	RocketSim::Init(meshesPath);
+
+	std::shared_ptr<Carnage::Eval::NextoAnchorEvaluator> nextoAnchor;
+	if (nextoModelArg != "none" && nextoModelArg != "off") {
+		Carnage::Eval::NextoAnchorConfig nCfg;
+		nCfg.modelPath = nextoModelArg;
+		nCfg.anchorElo = Carnage::Eval::kNextoAnchorElo;
+		nCfg.numArenas = std::max(1, nextoGames);
+		nCfg.matchSeconds = 300.f;
+		nCfg.tickSkip = 8;
+		nCfg.actionDelay = 7;
+		nCfg.useGPU = (deviceStr != "cpu");
+		auto evaluator = std::make_shared<Carnage::Eval::NextoAnchorEvaluator>(nCfg);
+		if (evaluator->IsLoaded())
+			nextoAnchor = std::move(evaluator);
+	}
 
 	const uint64_t runMaxTimesteps = Carnage::Training::BoundedRunTimesteps(maxTotalTimesteps);
 	uint64_t iterationsRan = 0;
@@ -703,17 +706,17 @@ int main(int argc, char* argv[]) {
 
 		if (forceKickoffOnly) {
 			RG_LOG("State setter: 100% StateSetter.Kickoff.Only");
-		} else if (activePhase == 0 || activePhase == 1) {
-			RG_LOG("State setter: 100% Random");
+		} else if (activePhase == 1) {
+			RG_LOG("State setter: 100% RandomState(true, true, false)");
 		} else if (activePhase == 2) {
-			RG_LOG("State setter: " << (replayDataset && !replayDataset->Empty()
-				? "25% SSL replays / 25% Kickoff / 25% KaiyotechFlipReset / 25% AirDribble"
-				: "25% Random / 25% Kickoff / 25% KaiyotechFlipReset / 25% AirDribble"));
+			RG_LOG("State setter: 75% RandomState / 12.5% AerialShot / 12.5% WallAirDribble");
+		} else if (activePhase == 3) {
+			RG_LOG("State setter: 50% RandomState / 25% AerialShot / 25% WallAirDribble");
 		}
 
 		const uint64_t stageStartTimesteps = runtime.countedTimesteps;
 		const bool useLightArenas = (deviceStr == "cpu");
-		auto envCreateFunc = [activePhase, num1v1Arenas, activeTeamSpirit, replayDataset, forceKickoffOnly, stageStartTimesteps, useLightArenas](int arenaIdx) -> EnvCreateResult {
+		auto envCreateFunc = [activePhase, num1v1Arenas, activeTeamSpirit, forceKickoffOnly, stageStartTimesteps, useLightArenas](int arenaIdx) -> EnvCreateResult {
 			EnvCreateResult result = {};
 			ArenaConfig arenaCfg = {};
 			if (useLightArenas)
@@ -729,13 +732,11 @@ int main(int argc, char* argv[]) {
 				: nullptr;
 			result.actionParser = new CarnageAction();
 			result.obsBuilder = new DefaultObsPadded(3);
-			result.stateSetter = MakeStateSetter(activePhase, replayDataset, kickoffOnlyCtx, forceKickoffOnly);
+			result.stateSetter = MakeStateSetter(activePhase, kickoffOnlyCtx, forceKickoffOnly);
 			result.terminalConditions = {
-				new NoTouchCondition(8)
+				new NoTouchCondition(10),
+				new GoalScoreCondition()
 			};
-			// Phase 0 has no GoalReward; terminating on goals would create an implicit -gamma*V(s') goal penalty.
-			if (activePhase != 0)
-				result.terminalConditions.push_back(new GoalScoreCondition());
 			if (kickoffOnlyCtx)
 				result.terminalConditions.push_back(new KickoffOnlyTerminalCondition(kickoffOnlyCtx));
 			result.rewards = MakeRewards(activePhase, kickoffOnlyCtx, activeTeamSpirit, stageStartTimesteps);
@@ -781,19 +782,35 @@ int main(int argc, char* argv[]) {
 		config.skillTracker.deterministic = true;
 		config.skillTracker.updateOnNewVersion = true;
 		config.skillTracker.evalTimestepInterval = Carnage::Training::kEvalTimesteps;
-		if (tieredConfig.enabled) {
-			RG_LOG("Note: RLBot v5 external tiered ELO is disabled; using built-in GGL 1v1 ratings only.");
+		if (nextoAnchor && nextoAnchor->IsLoaded()) {
+			GGL::PartialModelConfig evalPolicyCfg = config.ppo.policy;
+			config.skillTracker.runSelfPlayWithExternal = false;
+			config.skillTracker.externalEvaluator = [nextoAnchor, evalPolicyCfg](const GGL::ExternalSkillEvalRequest& req) {
+				return nextoAnchor->Evaluate(evalPolicyCfg, req);
+			};
+		} else if (tieredConfig.enabled) {
+			RG_LOG("Note: RLBot v5 external tiered ELO is disabled; using built-in anchored self-play ELO.");
 		}
 
 		const auto phaseSettings = GetPhaseSettings(activePhase);
+		if (phaseSettings.timestepsPerIteration % phaseSettings.miniBatchSize != 0) {
+			RG_LOG("Invalid PPO batch configuration: batchSize (" << phaseSettings.timestepsPerIteration
+				<< ") must be divisible by miniBatchSize (" << phaseSettings.miniBatchSize << ")");
+			return EXIT_FAILURE;
+		}
 		config.ppo.tsPerItr = phaseSettings.timestepsPerIteration;
 		config.ppo.batchSize = phaseSettings.timestepsPerIteration;
 		config.ppo.miniBatchSize = phaseSettings.miniBatchSize;
 		config.ppo.epochs = phaseHyper.epochs;
 		runtime.hasEntropyScaleOverride = entropyScaleOverride.has_value();
-		config.ppo.entropyScale = entropyScaleOverride.value_or(
-			Carnage::Training::ScheduledEntropyScale(activePhase, runtime.countedTimesteps)
-		);
+		const float initialEntropyScale = entropyScaleOverride.has_value()
+			? *entropyScaleOverride
+			: (activePhase == 1
+				? Carnage::Training::kPhase1EntropyScale
+				: (runtime.entropyController.lastPhase == activePhase
+					? runtime.entropyController.currentScale
+					: std::max(runtime.entropyController.currentScale, Carnage::Training::kEntropyScaleSeedOnClimb)));
+		config.ppo.entropyScale = initialEntropyScale;
 		config.ppo.maskEntropy = true;
 		runtime.hasPolicyTempOverride = policyTempOverride.has_value();
 		config.ppo.policyTemperature = policyTempOverride.value_or(1.0f);
@@ -827,8 +844,23 @@ int main(int argc, char* argv[]) {
 			UpdateTeamSpirit(targetTeamSpirit);
 			report["Training/TeamSpirit"] = targetTeamSpirit;
 			if (!runtime.hasEntropyScaleOverride && activeLearner) {
-				const float targetEntropyScale = Carnage::Training::ScheduledEntropyScale(activePhase, totalTs);
+				const float prevScale = runtime.entropyController.currentScale;
+				const float targetEntropyScale = Carnage::Training::StepEntropyController(
+					runtime.entropyController,
+					activePhase,
+					totalTs,
+					activeLearner->lastPolicyEntropy
+				);
 				activeLearner->SetEntropyScale(targetEntropyScale);
+				const float targetH = Carnage::Training::ScheduledTargetEntropy(activePhase, totalTs);
+				if (targetH >= 0.f && (targetEntropyScale != prevScale || (++runtime.entropyLogCounter % 10ULL == 0ULL))) {
+					RG_LOG("EntropyCtrl | phase=" << activePhase
+						<< " H_target=" << targetH
+						<< " H_ema=" << (runtime.entropyController.hasEma ? runtime.entropyController.emaEntropy : -1.f)
+						<< " entropyScale=" << targetEntropyScale);
+				}
+				if (targetEntropyScale != prevScale)
+					SaveEntropyControllerState(runtime.entropyStatePath, runtime.entropyController);
 			}
 		});
 		runtime.countedTimesteps = learner.totalTimesteps;
@@ -852,10 +884,15 @@ int main(int argc, char* argv[]) {
 			<< (runtime.hasTeamSpiritOverride ? " (override)" : " (scheduled)")
 			<< " | zeroSumWrappers: " << runtime.zeroSumRewards.size()
 			<< " | wandb: " << (config.sendMetrics && !config.renderMode ? config.metricsProjectName : "off"));
-		RG_LOG("Checkpoint ELO: every 75,000,000 timesteps; built-in GGL 1v1 self-play ratings (100x 300s 1v1).");
+		RG_LOG("Checkpoint ELO: every 75,000,000 timesteps; "
+			<< ((nextoAnchor && nextoAnchor->IsLoaded())
+				? ("in-process Nexto anchor pinned at 1500 Elo (" + std::to_string(std::max(1, nextoGames)) + "x 300s 1v1).")
+				: "built-in anchored 1v1 self-play ELO (multi-anchor MLE, frozen anchor ratings)."));
 		RG_LOG("Reward metrics sink: " << (runtime.writeCsvMetrics ? runtime.rewardMetricsPath.string() : "W&B only (CSV disabled)"));
 
 		learner.Start();
+		if (!runtime.hasEntropyScaleOverride)
+			SaveEntropyControllerState(runtime.entropyStatePath, runtime.entropyController);
 		runtime.countedTimesteps = learner.totalTimesteps;
 		iterationsRan += (learner.totalIterations - startIterations);
 		FlushRewardInterval(runtime.countedTimesteps);

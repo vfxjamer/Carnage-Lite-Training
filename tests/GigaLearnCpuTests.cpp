@@ -10,6 +10,7 @@
 
 #include <ATen/autocast_mode.h>
 #include <torch/torch.h>
+#include <private/GigaLearnCPP/PolicyVersionManager.h>
 #include <private/GigaLearnCPP/Util/CPUKernels.h>
 #include <private/GigaLearnCPP/Util/WelfordStat.h>
 
@@ -765,6 +766,48 @@ namespace {
 		return 0;
 	}
 
+	int TestAnchoredMleEloAndStratifiedSelection() {
+		// Stratified anchor selection: 0, 1, 2, 4, 10 versions (maxAnchors=4).
+		TEST_CHECK(GGL::SelectStratifiedAnchorIndices(0, 4).empty());
+		auto i1 = GGL::SelectStratifiedAnchorIndices(1, 4);
+		TEST_CHECK(i1.size() == 1 && i1[0] == 0);
+		auto i2 = GGL::SelectStratifiedAnchorIndices(2, 4);
+		TEST_CHECK(i2.size() == 2 && i2[0] == 0 && i2[1] == 1);
+		auto i4 = GGL::SelectStratifiedAnchorIndices(4, 4);
+		TEST_CHECK(i4.size() == 4 && i4[0] == 0 && i4[1] == 1 && i4[2] == 2 && i4[3] == 3);
+		auto i10 = GGL::SelectStratifiedAnchorIndices(10, 4);
+		TEST_CHECK(i10.size() == 4 && i10[0] == 0 && i10[1] == 3 && i10[2] == 6 && i10[3] == 9);
+
+		// Empty matches -> keeps prevRating.
+		TEST_CHECK(std::abs(GGL::SolveAnchoredMleElo({}, 450.f) - 450.f) < 1e-4f);
+
+		// Order independence & exact 50/50 vs 500 anchor -> ~500.
+		std::vector<GGL::AnchorMatchSample> orderA = {
+			{ 500.f, 1.f }, { 500.f, 1.f }, { 500.f, 0.f }, { 500.f, 0.f }
+		};
+		std::vector<GGL::AnchorMatchSample> orderB = {
+			{ 500.f, 0.f }, { 500.f, 1.f }, { 500.f, 0.f }, { 500.f, 1.f }
+		};
+		const float rA = GGL::SolveAnchoredMleElo(orderA, 500.f);
+		const float rB = GGL::SolveAnchoredMleElo(orderB, 500.f);
+		TEST_CHECK(std::abs(rA - 500.f) < 1e-2f);
+		TEST_CHECK(std::abs(rA - rB) < 1e-4f);
+
+		// 75% win rate vs 600 -> rating well above 600 (~+190 Elo minus tiny prior).
+		std::vector<GGL::AnchorMatchSample> win75;
+		for (int i = 0; i < 30; i++) win75.push_back({ 600.f, 1.f });
+		for (int i = 0; i < 10; i++) win75.push_back({ 600.f, 0.f });
+		const float r75 = GGL::SolveAnchoredMleElo(win75, 600.f);
+		TEST_CHECK(r75 > 730.f && r75 < 820.f);
+
+		// All wins vs 450 -> finite, clamped <= 1050 (450 + 600).
+		std::vector<GGL::AnchorMatchSample> sweep;
+		for (int i = 0; i < 20; i++) sweep.push_back({ 450.f, 1.f });
+		const float rSweep = GGL::SolveAnchoredMleElo(sweep, 450.f);
+		TEST_CHECK(std::isfinite(rSweep) && rSweep > 600.f && rSweep <= 1050.f);
+		return 0;
+	}
+
 	int TestLearnerUpgradedConfigAndEntropyStep() {
 		if (RocketSim::GetStage() != RocketSimStage::INITIALIZED)
 			RocketSim::Init("collision_meshes", true);
@@ -869,6 +912,8 @@ int main() {
 	if (TestWelfordIncrementBatchStatsParity() != 0)
 		return 1;
 	if (TestCPUKernelsGemmLoopSwapAndFusedAdamScale() != 0)
+		return 1;
+	if (TestAnchoredMleEloAndStratifiedSelection() != 0)
 		return 1;
 	if (TestLearnerUpgradedConfigAndEntropyStep() != 0)
 		return 1;

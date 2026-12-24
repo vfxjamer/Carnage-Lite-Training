@@ -1165,6 +1165,8 @@ void GGL::Learner::Start() {
 
 				Timer learnTimer = {};
 				ppo->Learn(experience, report, isFirstIteration);
+				if (report.Has("Policy Entropy"))
+					lastPolicyEntropy = static_cast<float>(report["Policy Entropy"]);
 				report["PPO Learn Time"] = learnTimer.Elapsed();
 
 				// Update returnStat after Learn() and apply PopArt-lite critic rescaling so critic matches next iter's returnStd.
@@ -1573,6 +1575,8 @@ void GGL::Learner::StartCPU() {
 			at::set_num_threads(learnTorchThreads);
 			Timer learnTimer = {};
 			ppo->Learn(experience, report, isFirstIteration);
+			if (report.Has("Policy Entropy"))
+				lastPolicyEntropy = static_cast<float>(report["Policy Entropy"]);
 			report["PPO Learn Time"] = learnTimer.Elapsed();
 			at::set_num_threads(1);
 
