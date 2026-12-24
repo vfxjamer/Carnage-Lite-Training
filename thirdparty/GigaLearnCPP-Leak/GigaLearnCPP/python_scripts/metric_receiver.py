@@ -45,7 +45,53 @@ def init(py_exec_path, project, group, name, id = None):
 		wandb_run = wandb.init(project = project, group = group, name = name)
 	return wandb_run.id
 
+ALLOWED_METRICS = frozenset({
+	"Total Timesteps",
+	"Total Iterations",
+	"SB3 Clip Fraction",
+	"Policy Update Magnitude",
+	"Policy Loss",
+	"Policy Entropy",
+	"Mean KL Divergence",
+	"All Episode Length",
+	"Episode Length",
+	"Critic Update Magnitude",
+	"Critic Loss",
+	"GAE Time",
+	"Consumption Time",
+	"Collection Time",
+	"Collected Timesteps",
+	"Clipped Reward Portion",
+	"Average Step Reward",
+	"Collection Steps/Second",
+	"Consumption Steps/Second",
+	"Overall Steps/Second",
+	"GAE/Returns STD",
+	"GAE/Avg Return",
+	"GAE/Avg Advantage",
+	"GAE/Avg Val Target",
+	"GAE/Explained Variance",
+	"Policy/Average Reward",
+	"Rating/1v1",
+	"Rating/2v2",
+})
+
+ALLOWED_SINGLE_LEVEL_PREFIXES = (
+	"Rewards/",
+	"FirePercent/",
+)
+
+def filter_metrics(metrics):
+	return {
+		key: value
+		for key, value in metrics.items()
+		if key in ALLOWED_METRICS
+		or (key.startswith(ALLOWED_SINGLE_LEVEL_PREFIXES) and key.count("/") == 1)
+	}
+
 def add_metrics(metrics):
 	global wandb_run
 	if wandb_run is not None:
-		wandb_run.log(metrics)
+		filtered = filter_metrics(metrics)
+		if filtered:
+			wandb_run.log(filtered)
