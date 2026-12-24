@@ -25,7 +25,7 @@ namespace Carnage::Training {
 	inline constexpr std::uint64_t kCheckpointTimesteps = 100'000'000ULL;
 	inline constexpr int kCheckpointsToKeep = 20;
 	inline constexpr int kMaxOldVersions = 32;
-	inline constexpr std::uint64_t kEvalTimesteps = 75'000'000ULL;
+	inline constexpr std::uint64_t kEvalTimesteps = 25'000'000ULL;
 	inline constexpr std::uint64_t kRewardMetricsIntervalTimesteps = 5'000'000ULL;
 
 	inline constexpr int kPPOEpochs = 1;
