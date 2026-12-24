@@ -96,7 +96,7 @@ namespace {
 
 	PhaseSettings GetPhaseSettings(int phase) {
 		if (!Carnage::Training::IsEnabledPhase(phase))
-			throw std::invalid_argument("Phase must be between 0 and 9");
+			throw std::invalid_argument("Phase must be between 0 and 6");
 		const auto h = Carnage::Training::GetPhaseHyperparameters(phase);
 		return { h.timestepsPerIteration, h.miniBatchSize, h.lr, h.lr, h.gamma };
 	}
@@ -209,9 +209,6 @@ namespace {
 			});
 		case 5:
 		case 6:
-		case 7:
-		case 8:
-		case 9:
 			if (hasReplays) {
 				return new CombinedState({
 					{ replaySetter(), 50.f },
@@ -224,7 +221,7 @@ namespace {
 				{ new ProceduralMidGameState(), 50.f }
 			});
 		default:
-			throw std::invalid_argument("Phase must be between 0 and 9");
+			throw std::invalid_argument("Phase must be between 0 and 6");
 		}
 	}
 
@@ -468,7 +465,7 @@ namespace {
 int main(int argc, char* argv[]) {
 	std::string meshesPath = "collision_meshes";
 	std::string deviceStr = "cpu";
-	std::string requestedMode = "auto";
+	std::string requestedMode = "1v1";
 	int phase = 0;
 	int numGames = 256;
 	int64_t maxTotalTimesteps = 0;
@@ -562,15 +559,19 @@ int main(int argc, char* argv[]) {
 	}
 
 	if (!Carnage::Training::IsEnabledPhase(phase) || numGames <= 0 || rewardMetricsInterval <= 0) {
-		RG_LOG("--phase must be between 0 and 9; --games and --reward-metrics-interval must be positive");
+		RG_LOG("--phase must be between 0 and 6; --games and --reward-metrics-interval must be positive");
 		return EXIT_FAILURE;
 	}
 	if (deviceStr != "cpu" && deviceStr != "cuda" && deviceStr != "auto") {
 		RG_LOG("--device must be cpu, cuda, or auto");
 		return EXIT_FAILURE;
 	}
-	if (requestedMode != "auto" && requestedMode != "mixed" && requestedMode != "1v1" && requestedMode != "2v2") {
-		RG_LOG("--mode must be auto, mixed, 1v1, or 2v2");
+	if (requestedMode == "2v2") {
+		RG_LOG("This build is 1v1-only; use --mode 1v1 (or omit --mode).");
+		return EXIT_FAILURE;
+	}
+	if (requestedMode != "auto" && requestedMode != "mixed" && requestedMode != "1v1") {
+		RG_LOG("--mode must be 1v1, auto, or mixed");
 		return EXIT_FAILURE;
 	}
 	if (entropyScaleOverride.has_value() && (!std::isfinite(*entropyScaleOverride) || *entropyScaleOverride < 0.f)) {
@@ -586,25 +587,20 @@ int main(int argc, char* argv[]) {
 		return EXIT_FAILURE;
 	}
 
-	const bool mixedMode = (requestedMode == "auto" || requestedMode == "mixed");
+	const bool mixedMode = false;
 	const uint64_t latestCheckpoint = FindLatestCheckpointStep(saveDir);
 	const int initialPhase = Carnage::Training::EffectivePhaseAt(phase, latestCheckpoint, autoPhase);
-	auto computeNum1v1Arenas = [&](int activePhase) -> int {
-		if (requestedMode == "2v2") return 0;
-		if (requestedMode == "1v1") return numGames;
-		const double oneVOneShare = 1.0 - Carnage::Training::GetPhaseHyperparameters(activePhase).twoVTwoShare;
-		return static_cast<int>(std::lround(static_cast<double>(numGames) * oneVOneShare));
+	auto computeNum1v1Arenas = [&](int) -> int {
+		return numGames;
 	};
-	int num1v1Arenas = computeNum1v1Arenas(initialPhase);
-	int num2v2Arenas = numGames - num1v1Arenas;
+	int num1v1Arenas = numGames;
+	int num2v2Arenas = 0;
 	runtime.hasTeamSpiritOverride = teamSpiritOverride.has_value();
 	runtime.teamSpiritOverride = teamSpiritOverride.value_or(0.f);
 	const float teamSpirit = runtime.hasTeamSpiritOverride
 		? runtime.teamSpiritOverride
-		: Carnage::Training::GetPhaseHyperparameters(initialPhase).teamSpirit;
-	runtime.mode = (requestedMode == "2v2" || (mixedMode && initialPhase >= 7))
-		? Carnage::Training::GameMode::TwoVTwo
-		: Carnage::Training::GameMode::OneVOne;
+		: 0.f;
+	runtime.mode = Carnage::Training::GameMode::OneVOne;
 	runtime.phase = initialPhase;
 	try {
 		runtime.modeStartTimesteps = (num2v2Arenas > 0 && requestedMode == "2v2")
@@ -770,8 +766,8 @@ int main(int argc, char* argv[]) {
 		config.savePolicyVersions = true;
 		config.skillTracker.enabled = true;
 		config.skillTracker.num1v1Arenas = 100;
-		config.skillTracker.num2v2Arenas = 100;
-		config.skillTracker.numArenas = 200;
+		config.skillTracker.num2v2Arenas = 0;
+		config.skillTracker.numArenas = 100;
 		config.skillTracker.simTime = 300.f;
 		config.skillTracker.maxSimTime = 300.f;
 		config.skillTracker.ratingInc = 16.f;
@@ -780,7 +776,7 @@ int main(int argc, char* argv[]) {
 		config.skillTracker.updateOnNewVersion = true;
 		config.skillTracker.evalTimestepInterval = Carnage::Training::kEvalTimesteps;
 		if (tieredConfig.enabled) {
-			RG_LOG("Note: RLBot v5 external tiered ELO is disabled; using built-in GGL 1v1 and 2v2 ratings only.");
+			RG_LOG("Note: RLBot v5 external tiered ELO is disabled; using built-in GGL 1v1 ratings only.");
 		}
 
 		const auto phaseSettings = GetPhaseSettings(activePhase);
@@ -841,7 +837,7 @@ int main(int argc, char* argv[]) {
 			<< (runtime.hasTeamSpiritOverride ? " (override)" : " (scheduled)")
 			<< " | zeroSumWrappers: " << runtime.zeroSumRewards.size()
 			<< " | wandb: " << (config.sendMetrics && !config.renderMode ? config.metricsProjectName : "off"));
-		RG_LOG("Checkpoint ELO: every 75,000,000 timesteps; built-in GGL self-play ratings (100x 300s 1v1 + 100x 300s 2v2, separate W&B metrics).");
+		RG_LOG("Checkpoint ELO: every 75,000,000 timesteps; built-in GGL 1v1 self-play ratings (100x 300s 1v1).");
 		RG_LOG("Reward metrics sink: " << (runtime.writeCsvMetrics ? runtime.rewardMetricsPath.string() : "W&B only (CSV disabled)"));
 
 		learner.Start();

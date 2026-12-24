@@ -83,7 +83,6 @@ ALLOWED_METRICS = frozenset({
 	"GAE/Explained Variance",
 	"Policy/Average Reward",
 	"Rating/1v1",
-	"Rating/2v2",
 })
 
 ALLOWED_SINGLE_LEVEL_PREFIXES = (
