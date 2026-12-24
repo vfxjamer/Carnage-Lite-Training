@@ -265,8 +265,86 @@ int main() {
 		if (envRender->state.terminals[0] != RLGC::TerminalType::NOT_TERMINAL)
 			sawRenderTerminal = true;
 	}
-	CHECK(Carnage::Training::GetEarlyPhaseRewardWeights(2).airTouch == 5.0f);
+	CHECK(Carnage::Training::GetPhaseRewardWeights(2).airTouch == 20.0f);
 	CHECK(sawRenderTerminal);
+
+	// Verify AirDribbleReward: 1st air touch pays 0, 2nd goalward air touch pays > 0, landing resets.
+	{
+		RLGC::AirDribbleReward airDribble;
+		RLGC::GameState adState;
+		RLGC::Player p{};
+		p.carId = 1;
+		p.index = 0;
+		p.team = Team::BLUE;
+		p.isOnGround = false;
+		p.ballTouchedStep = true;
+		adState.ball.pos = Vec(0.f, 0.f, 600.f);
+		adState.ball.vel = Vec(0.f, 1150.f, 100.f);
+		adState.lastTickCount = 10;
+		CHECK(std::abs(airDribble.GetReward(p, adState, false)) < 1e-6f);
+		adState.lastTickCount = 18;
+		CHECK(airDribble.GetReward(p, adState, false) > 0.f);
+		// Away from opponent goal pays 0.
+		adState.ball.vel = Vec(0.f, -1150.f, 100.f);
+		adState.lastTickCount = 26;
+		CHECK(std::abs(airDribble.GetReward(p, adState, false)) < 1e-6f);
+		// Landing resets touch count.
+		p.isOnGround = true;
+		p.ballTouchedStep = false;
+		adState.lastTickCount = 34;
+		airDribble.GetReward(p, adState, false);
+		p.isOnGround = false;
+		p.ballTouchedStep = true;
+		adState.ball.vel = Vec(0.f, 1150.f, 100.f);
+		adState.lastTickCount = 42;
+		CHECK(std::abs(airDribble.GetReward(p, adState, false)) < 1e-6f);
+	}
+
+	// Verify KickoffSpeedReward: fires only at stationary center ball and only for closest teammate.
+	{
+		RLGC::KickoffSpeedReward koSpeed;
+		RLGC::GameState koState;
+		koState.ball.pos = Vec(0.f, 0.f, RLGC::CommonValues::BALL_RADIUS);
+		koState.ball.vel = Vec(0.f, 0.f, 0.f);
+		RLGC::Player closeBlue{}, farBlue{};
+		closeBlue.carId = 1;
+		closeBlue.team = Team::BLUE;
+		closeBlue.pos = Vec(0.f, -2000.f, 17.f);
+		closeBlue.vel = Vec(0.f, 1150.f, 0.f);
+		farBlue.carId = 2;
+		farBlue.team = Team::BLUE;
+		farBlue.pos = Vec(0.f, -3500.f, 17.f);
+		farBlue.vel = Vec(0.f, 1150.f, 0.f);
+		koState.players = { closeBlue, farBlue };
+		CHECK(koSpeed.GetReward(closeBlue, koState, false) > 0.f);
+		CHECK(std::abs(koSpeed.GetReward(farBlue, koState, false)) < 1e-6f);
+		koState.ball.vel = Vec(0.f, 100.f, 0.f);
+		CHECK(std::abs(koSpeed.GetReward(closeBlue, koState, false)) < 1e-6f);
+	}
+
+	// Verify FlipResetReward rejects wall/ceiling-adjacent resets.
+	{
+		RLGC::FlipResetReward fr;
+		RLGC::GameState frState;
+		RLGC::Player prevP{}, curP{};
+		prevP.carId = 1;
+		prevP.isOnGround = false;
+		prevP.hasJumped = true;
+		prevP.hasDoubleJumped = true;
+		curP = prevP;
+		curP.prev = &prevP;
+		curP.updateCounter = 1;
+		curP.ballTouchedStep = true;
+		curP.hasJumped = false;
+		curP.hasDoubleJumped = false;
+		frState.ball.pos = Vec(0.f, 0.f, 900.f);
+		frState.ball.vel = Vec(0.f, 500.f, 0.f);
+		CHECK(fr.GetReward(curP, frState, false) > 0.f);
+		frState.ball.pos = Vec(RLGC::CommonValues::SIDE_WALL_X - 100.f, 0.f, 900.f);
+		CHECK(std::abs(fr.GetReward(curP, frState, false)) < 1e-6f);
+		frState.ball.pos = Vec(0.f, 0.f, RLGC::CommonValues::CEILING_Z - 100.f);
+		CHECK(std::abs(fr.GetReward(curP, frState, false)) < 1e-6f);
+	}
 
 	return 0;
 }

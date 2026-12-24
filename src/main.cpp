@@ -102,88 +102,49 @@ namespace {
 	}
 
 	PhaseSettings GetPhaseSettings(int phase) {
-		switch (phase) {
-		case 1: return { 50'000, 25'000, 2e-4f, 2e-4f, 0.99f };
-		case 2: return { 300'000, 25'000, Carnage::Training::kPhase2PolicyLR, Carnage::Training::kPhase2EarlyCriticLR, 0.993f };
-		case 3: return { 200'000, 25'000, 1e-4f, 1e-4f, 0.99f };
-		case 4: return { 300'000, 25'000, 0.8e-4f, 0.8e-4f, 0.995f };
-		case 5: return { 400'000, 25'000, 0.8e-4f, 0.8e-4f, 0.999f };
-		default: throw std::invalid_argument("Phase must be between 1 and 5");
-		}
+		if (!Carnage::Training::IsEnabledPhase(phase))
+			throw std::invalid_argument("Phase must be between 0 and 9");
+		const auto h = Carnage::Training::GetPhaseHyperparameters(phase);
+		return { h.timestepsPerIteration, h.miniBatchSize, h.lr, h.lr, h.gamma };
 	}
 
 	std::vector<WeightedReward> MakeRewards(
 		int phase,
 		const std::shared_ptr<KickoffOnlyContext>& kickoffOnlyCtx,
 		float teamSpirit,
-		uint64_t totalTimesteps = 0
+		uint64_t = 0
 	) {
 		std::vector<WeightedReward> result;
-		const auto earlyWeights = Carnage::Training::GetEarlyPhaseRewardWeights(phase);
+		const auto w = Carnage::Training::GetPhaseRewardWeights(phase);
 		auto add = [&](const char* name, Reward* reward, float weight, float opponentScale = 0.f) {
+			if (weight <= 0.f) {
+				delete reward;
+				return;
+			}
 			if (opponentScale > 0.f)
 				reward = new ZeroSumReward(reward, teamSpirit, opponentScale);
 			result.emplace_back(new EpisodeMetricReward(name, reward, weight), weight);
 		};
 
-		if (phase == 1) {
-			add("TouchBall", new TouchBallReward(), earlyWeights.touchBall);
-			add("SpeedTowardBall", new SpeedTowardBallReward(), earlyWeights.speedTowardBall);
-			add("FaceBall", new FaceBallReward(), earlyWeights.faceBall);
-			add("InAir", new AirReward(), earlyWeights.inAir);
-			if (kickoffOnlyCtx)
-				add("KickoffOnlyGoal", new KickoffOnlyGoalReward(kickoffOnlyCtx, earlyWeights.concedeScale), 130.f);
-			return result;
-		}
-
-		if (phase == 2) {
-			const float waveDashWeight = Carnage::Training::ScheduledWaveDashWeight(totalTimesteps);
-			const float wallWaveDashWeight = Carnage::Training::ScheduledWallWaveDashWeight(totalTimesteps);
-			add("TouchBall", new StrongTouchReward(), earlyWeights.touchBall, 1.0f);
-			if (earlyWeights.inAir > 0.f)
-				add("InAir", new AirReward(), earlyWeights.inAir);
-			add("Energy", new EnergyReward(), 0.2f);
-			add("GoalAndConcede", new GoalReward(earlyWeights.concedeScale), earlyWeights.goalWeight);
-			if (kickoffOnlyCtx)
-				add("KickoffOnlyGoal", new KickoffOnlyGoalReward(kickoffOnlyCtx, earlyWeights.concedeScale), earlyWeights.goalWeight);
-			add("GoalSpeed", new GoalSpeedReward(), 25.0f);
-			add("SaveBoost", new BoostAmountReward(), 0.1f);
-			add("AirDribbleGoal", new AirDribbleGoalReward(-0.8f, true), 20.0f);
-			add("BoostPickup", new CarnageBoostPickupReward(), 10.0f, 1.0f);
-			add("wave dash", new WaveDashReward(), waveDashWeight);
-			add("wall wavedash", new WallWaveDashReward(), wallWaveDashWeight);
-			add("SupersonicBurst", new SupersonicBurstTickDecayReward(), 2.0f);
-			add("SupersonicBoostWaste", new SupersonicBoostWastePenalty(), 0.25f);
-			add("WallClimbCarry", new LowBoostAboveCrossbarGate(new WallClimbCarryReward(300.f), 0.f), 0.5f, 0.8f);
-			add("WallAirDribbleSetup", new LowBoostAboveCrossbarGate(new WallAirDribbleSetupReward(300.f), 0.f), 3.0f, 0.8f);
-			add("AirDribbleChase", new LowBoostAboveCrossbarGate(new AirDribbleChaseReward(250.f, true), 0.f), 1.0f, 0.8f);
-			add("AirTouch", new AerialContactReward(), earlyWeights.airTouch, 0.8f);
-			add("Demo", new CarnageDemoReward(), 8.0f, 0.8f);
-			add("Bump", new CarnageBumpReward(), 4.0f, 0.8f);
-			add("TeammateBump", new TeammateBumpPenalty(), 0.25f);
-			return result;
-		}
-
-		const bool phase3 = phase == 3;
-		const bool phase4 = phase == 4;
-		add("StrongTouch", new StrongTouchReward(), phase3 ? 15.f : phase4 ? 10.f : 8.f);
-		add("SpeedTowardBall", new SpeedTowardBallReward(), phase3 ? 0.3f : 0.2f);
-		add("FaceBall", new FaceBallReward(), phase3 ? 0.03f : 0.02f);
-		add("Energy", new EnergyReward(), 0.10f, 1.0f);
-		add("BallVelocityTowardGoal", new VelocityBallToGoalReward(), 1.5f);
-		add("GoalAndConcede", new GoalReward(-0.8f), 60.f);
-		add("GoalSpeed", new GoalSpeedReward(), 10.f);
-		add("AirDribbleGoal", new AirDribbleGoalReward(-0.8f, true), 25.f);
-		add("BoostPickup", new PickupBoostReward(), 3.f);
-		add("SupersonicSpeedup", new SupersonicSpeedupReward(), 5.0f);
-		add("SupersonicBoostWaste", new SupersonicBoostWastePenalty(), 0.1f);
-		add("AirShot", new AirShotReward(), 15.f, 0.8f);
-		add("FlipReset", new FlipResetReward(), 6.0f);
-		add("FlipResetStrike", new FlipResetStrikeReward(450.f, 72ULL, 0.15f), 15.f);
-		add("AirTouch", new AerialContactReward(), phase3 || phase4 ? 18.75f : 11.25f, 0.8f);
-		add("DemoOrBump", new DemoBumpReward(), 10.f);
+		add("InAir", new AirReward(), w.inAir);
+		add("FaceBall", new FaceBallReward(), w.faceBall);
+		add("SpeedTowardBall", new SpeedTowardBallReward(), w.speedTowardBall);
+		add("AnyTouch", new TouchBallReward(), w.anyTouch);
+		add("StrongTouch", new StrongTouchReward(), w.strongTouch, 1.0f);
+		add("BallToGoal", new VelocityBallToGoalReward(), w.ballToGoal, 1.0f);
+		add("AirTouch", new AirTouchReward(), w.airTouch, 1.0f);
+		add("AerialChase", new AirApproachReward(), w.aerialChase);
+		add("AirDribble", new AirDribbleReward(), w.airDribble, 1.0f);
+		add("FlipReset", new FlipResetReward(), w.flipReset, w.flipResetOpponentScale);
+		add("FlipResetShot", new FlipResetStrikeReward(450.f, 72ULL, 0.15f), w.flipResetShot, w.flipResetOpponentScale);
+		add("KickoffSpeed", new KickoffSpeedReward(), w.kickoffSpeed, 1.0f);
+		add("BoostPickup", new CarnageBoostPickupReward(), w.boostPickup, 1.0f);
+		add("SaveBoost", new BoostAmountReward(), w.saveBoost);
+		add("Bump", new CarnageBumpReward(), w.bump, 0.5f);
+		add("Demo", new CarnageDemoReward(), w.demo, 0.5f);
+		add("GoalAndConcede", new GoalReward(w.concedeScale), w.goalWeight);
 		if (kickoffOnlyCtx)
-			add("KickoffOnlyGoal", new KickoffOnlyGoalReward(kickoffOnlyCtx, -0.8f), 60.f);
+			add("KickoffOnlyGoal", new KickoffOnlyGoalReward(kickoffOnlyCtx, w.concedeScale), w.goalWeight > 0.f ? w.goalWeight : 130.f);
 		return result;
 	}
 
@@ -208,6 +169,7 @@ namespace {
 		};
 
 		switch (phase) {
+		case 0:
 		case 1:
 			return random();
 		case 2: {
@@ -253,6 +215,10 @@ namespace {
 				{ new SetPlayState(), 10.f }
 			});
 		case 5:
+		case 6:
+		case 7:
+		case 8:
+		case 9:
 			if (hasReplays) {
 				return new CombinedState({
 					{ replaySetter(), 50.f },
@@ -265,7 +231,7 @@ namespace {
 				{ new ProceduralMidGameState(), 50.f }
 			});
 		default:
-			throw std::invalid_argument("Phase must be between 1 and 5");
+			throw std::invalid_argument("Phase must be between 0 and 9");
 		}
 	}
 
@@ -513,19 +479,6 @@ namespace {
 		}
 
 		runtime.countedTimesteps += collectedTimesteps;
-		if (runtime.phase == 2 && learner) {
-			if (!runtime.hasPolicyTempOverride) {
-				learner->SetPolicyTemperature(
-					Carnage::Training::Phase2PolicyTemperature(runtime.countedTimesteps)
-				);
-			}
-			if (!runtime.hasPolicyLROverride) {
-				const float targetCriticLR =
-					Carnage::Training::Phase2CriticLR(runtime.countedTimesteps);
-				if (learner->config.ppo.criticLR != targetCriticLR)
-					learner->SetLearningRates(learner->config.ppo.policyLR, targetCriticLR);
-			}
-		}
 	}
 }
 
@@ -533,7 +486,7 @@ int main(int argc, char* argv[]) {
 	std::string meshesPath = "collision_meshes";
 	std::string deviceStr = "cpu";
 	std::string requestedMode = "auto";
-	int phase = 1;
+	int phase = 0;
 	int numGames = 256;
 	int64_t maxTotalTimesteps = 0;
 	int64_t maxIterations = 0;
@@ -545,7 +498,7 @@ int main(int argc, char* argv[]) {
 	bool renderMode = true;
 	bool arenaHostMode = false;
 	bool forceKickoffOnly = false;
-	bool autoPhase = false;
+	bool autoPhase = true;
 	bool disableWandb = false;
 	bool writeCsvMetrics = false;
 	std::string wandbProject = "Carnage-Lite-Training";
@@ -626,7 +579,7 @@ int main(int argc, char* argv[]) {
 	}
 
 	if (!Carnage::Training::IsEnabledPhase(phase) || numGames <= 0 || rewardMetricsInterval <= 0) {
-		RG_LOG("--phase must be between 1 and 5; --games and --reward-metrics-interval must be positive");
+		RG_LOG("--phase must be between 0 and 9; --games and --reward-metrics-interval must be positive");
 		return EXIT_FAILURE;
 	}
 	if (deviceStr != "cpu" && deviceStr != "cuda" && deviceStr != "auto") {
@@ -652,24 +605,23 @@ int main(int argc, char* argv[]) {
 
 	const bool mixedMode = (requestedMode == "auto" || requestedMode == "mixed");
 	const uint64_t latestCheckpoint = FindLatestCheckpointStep(saveDir);
-	auto computeNum1v1Arenas = [&](uint64_t totalTimesteps) -> int {
+	const int initialPhase = Carnage::Training::EffectivePhaseAt(phase, latestCheckpoint, autoPhase);
+	auto computeNum1v1Arenas = [&](int activePhase) -> int {
 		if (requestedMode == "2v2") return 0;
 		if (requestedMode == "1v1") return numGames;
-		return static_cast<int>(std::lround(
-			static_cast<double>(numGames) * Carnage::Training::MixedMode1v1Fraction(totalTimesteps)
-		));
+		const double oneVOneShare = 1.0 - Carnage::Training::GetPhaseHyperparameters(activePhase).twoVTwoShare;
+		return static_cast<int>(std::lround(static_cast<double>(numGames) * oneVOneShare));
 	};
-	int num1v1Arenas = computeNum1v1Arenas(latestCheckpoint);
+	int num1v1Arenas = computeNum1v1Arenas(initialPhase);
 	int num2v2Arenas = numGames - num1v1Arenas;
 	runtime.hasTeamSpiritOverride = teamSpiritOverride.has_value();
 	runtime.teamSpiritOverride = teamSpiritOverride.value_or(0.f);
 	const float teamSpirit = runtime.hasTeamSpiritOverride
 		? runtime.teamSpiritOverride
-		: Carnage::Training::ScheduledTeamSpirit(latestCheckpoint);
-	runtime.mode = (requestedMode == "2v2")
+		: Carnage::Training::GetPhaseHyperparameters(initialPhase).teamSpirit;
+	runtime.mode = (requestedMode == "2v2" || (mixedMode && initialPhase >= 7))
 		? Carnage::Training::GameMode::TwoVTwo
 		: Carnage::Training::GameMode::OneVOne;
-	const int initialPhase = Carnage::Training::EffectivePhaseAt(phase, latestCheckpoint, autoPhase);
 	runtime.phase = initialPhase;
 	try {
 		runtime.modeStartTimesteps = (num2v2Arenas > 0 && requestedMode == "2v2")
@@ -754,21 +706,15 @@ int main(int argc, char* argv[]) {
 	while (runMaxTimesteps == 0 || runtime.countedTimesteps < runMaxTimesteps) {
 		const int activePhase = Carnage::Training::EffectivePhaseAt(phase, runtime.countedTimesteps, autoPhase);
 		runtime.phase = activePhase;
-		num1v1Arenas = computeNum1v1Arenas(runtime.countedTimesteps);
+		const auto phaseHyper = Carnage::Training::GetPhaseHyperparameters(activePhase);
+		const float activeTeamSpirit = runtime.hasTeamSpiritOverride
+			? runtime.teamSpiritOverride
+			: phaseHyper.teamSpirit;
+		num1v1Arenas = computeNum1v1Arenas(activePhase);
 		num2v2Arenas = numGames - num1v1Arenas;
 		uint64_t stageMaxTimesteps = Carnage::Training::PhaseRunLimitTimesteps(
 			activePhase, runMaxTimesteps, autoPhase
 		);
-		if (mixedMode
-			&& runtime.countedTimesteps < Carnage::Training::kMixedSplitChangeTimesteps
-			&& (stageMaxTimesteps == 0 || stageMaxTimesteps > Carnage::Training::kMixedSplitChangeTimesteps)) {
-			stageMaxTimesteps = Carnage::Training::kMixedSplitChangeTimesteps;
-		}
-		if (activePhase == 2
-			&& runtime.countedTimesteps < Carnage::Training::kDashBoostEndTimesteps
-			&& (stageMaxTimesteps == 0 || stageMaxTimesteps > Carnage::Training::kDashBoostEndTimesteps)) {
-			stageMaxTimesteps = Carnage::Training::kDashBoostEndTimesteps;
-		}
 		if (mixedMode) {
 			RG_LOG("Mixed arena split: " << num1v1Arenas << " 1v1 / " << num2v2Arenas << " 2v2"
 				<< " (at " << runtime.countedTimesteps << " timesteps; stage limit " << stageMaxTimesteps << ")");
@@ -776,7 +722,7 @@ int main(int argc, char* argv[]) {
 
 		if (forceKickoffOnly) {
 			RG_LOG("State setter: 100% StateSetter.Kickoff.Only");
-		} else if (activePhase == 1) {
+		} else if (activePhase == 0 || activePhase == 1) {
 			RG_LOG("State setter: 100% Random");
 		} else if (activePhase == 2) {
 			RG_LOG("State setter: " << (replayDataset && !replayDataset->Empty()
@@ -785,7 +731,7 @@ int main(int argc, char* argv[]) {
 		}
 
 		const uint64_t stageStartTimesteps = runtime.countedTimesteps;
-		auto envCreateFunc = [activePhase, num1v1Arenas, teamSpirit, replayDataset, forceKickoffOnly, stageStartTimesteps](int arenaIdx) -> EnvCreateResult {
+		auto envCreateFunc = [activePhase, num1v1Arenas, activeTeamSpirit, replayDataset, forceKickoffOnly, stageStartTimesteps](int arenaIdx) -> EnvCreateResult {
 			EnvCreateResult result = {};
 			result.arena = Arena::Create(GameMode::SOCCAR);
 			const int arenaPlayersPerTeam = (arenaIdx < num1v1Arenas) ? 1 : 2;
@@ -802,12 +748,12 @@ int main(int argc, char* argv[]) {
 			result.terminalConditions = {
 				new NoTouchCondition(8)
 			};
-			// Phase 1 has no GoalReward; terminating on goals would create an implicit -gamma*V(s') goal penalty.
-			if (activePhase != 1)
+			// Phase 0 has no GoalReward; terminating on goals would create an implicit -gamma*V(s') goal penalty.
+			if (activePhase != 0)
 				result.terminalConditions.push_back(new GoalScoreCondition());
 			if (kickoffOnlyCtx)
 				result.terminalConditions.push_back(new KickoffOnlyTerminalCondition(kickoffOnlyCtx));
-			result.rewards = MakeRewards(activePhase, kickoffOnlyCtx, teamSpirit, stageStartTimesteps);
+			result.rewards = MakeRewards(activePhase, kickoffOnlyCtx, activeTeamSpirit, stageStartTimesteps);
 			return result;
 		};
 
@@ -819,10 +765,12 @@ int main(int argc, char* argv[]) {
 		config.actionDelay = config.tickSkip - 1;
 		config.numGames = numGames;
 		config.checkpointFolder = saveDir;
-		config.checkpointsToKeep = 10;
+		config.checkpointsToKeep = Carnage::Training::kCheckpointsToKeep;
 		config.tsPerSave = Carnage::Training::kCheckpointTimesteps;
-		config.tsPerVersion = Carnage::Training::kCheckpointTimesteps;
-		config.maxOldVersions = 32;
+		config.tsPerVersion = static_cast<int64_t>(phaseHyper.tsPerVersion);
+		config.maxOldVersions = Carnage::Training::kMaxOldVersions;
+		config.trainAgainstOldVersions = (phaseHyper.oldVersionChance > 0.f);
+		config.trainAgainstOldChance = phaseHyper.oldVersionChance;
 		config.maxTotalTimesteps = static_cast<int64_t>(stageMaxTimesteps);
 		config.maxIterations = maxIterations > 0
 			? std::max<int64_t>(1, maxIterations - static_cast<int64_t>(iterationsRan))
@@ -856,23 +804,17 @@ int main(int argc, char* argv[]) {
 		config.ppo.tsPerItr = phaseSettings.timestepsPerIteration;
 		config.ppo.batchSize = phaseSettings.timestepsPerIteration;
 		config.ppo.miniBatchSize = phaseSettings.miniBatchSize;
-		config.ppo.epochs = 2;
+		config.ppo.epochs = phaseHyper.epochs;
 		runtime.hasEntropyScaleOverride = entropyScaleOverride.has_value();
-		config.ppo.entropyScale = entropyScaleOverride.value_or(activePhase == 2 ? 0.025f : 0.02f);
-		config.ppo.maskEntropy = (activePhase == 2);
+		config.ppo.entropyScale = entropyScaleOverride.value_or(phaseHyper.entropyScale);
+		config.ppo.maskEntropy = true;
 		runtime.hasPolicyTempOverride = policyTempOverride.has_value();
-		config.ppo.policyTemperature = policyTempOverride.value_or(
-			activePhase == 2
-				? Carnage::Training::Phase2PolicyTemperature(runtime.countedTimesteps)
-				: 1.0f
-		);
-		config.ppo.clipRange = 0.2f;
+		config.ppo.policyTemperature = policyTempOverride.value_or(1.0f);
+		config.ppo.clipRange = Carnage::Training::kPPOClipRange;
 		config.ppo.gaeGamma = phaseSettings.gamma;
-		config.ppo.gaeLambda = 0.95f;
+		config.ppo.gaeLambda = Carnage::Training::kGAELambda;
 		config.ppo.policyLR = policyLROverride > 0 ? policyLROverride : phaseSettings.policyLR;
-		config.ppo.criticLR = policyLROverride > 0
-			? policyLROverride
-			: (activePhase == 2 ? Carnage::Training::Phase2CriticLR(runtime.countedTimesteps) : phaseSettings.criticLR);
+		config.ppo.criticLR = policyLROverride > 0 ? policyLROverride : phaseSettings.criticLR;
 		runtime.hasPolicyLROverride = (policyLROverride > 0);
 		config.ppo.sharedHead = {};
 		config.ppo.useHalfPrecision = precisionAmpOverride.value_or(deviceStr != "cpu");
@@ -888,36 +830,30 @@ int main(int argc, char* argv[]) {
 		Learner learner(envCreateFunc, config);
 		InitArenaMetricCache(&learner);
 		learner.SetFusedStepHooks(RecordArenaStepHook, FusedStepCallback);
-		learner.SetBeforeIterCallback([](Learner*, uint64_t totalTimesteps, Report& report) {
+		learner.SetBeforeIterCallback([activePhase](Learner*, uint64_t, Report& report) {
 			const float targetTeamSpirit = runtime.hasTeamSpiritOverride
 				? runtime.teamSpiritOverride
-				: Carnage::Training::ScheduledTeamSpirit(totalTimesteps);
+				: Carnage::Training::GetPhaseHyperparameters(activePhase).teamSpirit;
 			UpdateTeamSpirit(targetTeamSpirit);
 			report["Training/TeamSpirit"] = targetTeamSpirit;
 		});
 		runtime.countedTimesteps = learner.totalTimesteps;
-		const float activeTeamSpirit = runtime.hasTeamSpiritOverride
-			? runtime.teamSpiritOverride
-			: Carnage::Training::ScheduledTeamSpirit(runtime.countedTimesteps);
 		UpdateTeamSpirit(activeTeamSpirit);
 		const uint64_t startIterations = learner.totalIterations;
-		if (activePhase == 2) {
-			if (!runtime.hasPolicyTempOverride)
-				learner.SetPolicyTemperature(Carnage::Training::Phase2PolicyTemperature(runtime.countedTimesteps));
-			if (!runtime.hasPolicyLROverride)
-				learner.SetLearningRates(config.ppo.policyLR, config.ppo.criticLR);
-		}
 		const uint64_t parameterCount = learner.GetModelParameterCount();
 		RG_LOG("Phase " << Carnage::Training::PhaseDisplayName(activePhase)
 			<< " | Observation size: " << learner.obsSize
 			<< " | action count: " << learner.numActions);
 		RG_LOG("Policy + critic parameters: " << parameterCount
+			<< " | epochs: " << learner.config.ppo.epochs
+			<< " | minibatch: " << learner.config.ppo.miniBatchSize
 			<< " | entropyScale: " << learner.config.ppo.entropyScale
+			<< " | gamma: " << learner.config.ppo.gaeGamma
 			<< " | policyTemp: " << learner.config.ppo.policyTemperature
 			<< " | batch: " << learner.config.ppo.batchSize
 			<< " | LR: " << learner.config.ppo.policyLR << "/" << learner.config.ppo.criticLR
-			<< " | waveDash: " << Carnage::Training::ScheduledWaveDashWeight(runtime.countedTimesteps)
-			<< " | wallWaveDash: " << Carnage::Training::ScheduledWallWaveDashWeight(runtime.countedTimesteps)
+			<< " | oldVersionChance: " << learner.config.trainAgainstOldChance
+			<< " | tsPerVersion: " << learner.config.tsPerVersion
 			<< " | teamSpirit: " << activeTeamSpirit
 			<< (runtime.hasTeamSpiritOverride ? " (override)" : " (scheduled)")
 			<< " | zeroSumWrappers: " << runtime.zeroSumRewards.size()
@@ -930,7 +866,8 @@ int main(int argc, char* argv[]) {
 		iterationsRan += (learner.totalIterations - startIterations);
 		FlushRewardInterval(runtime.countedTimesteps);
 		runtime.rewardMetrics = {};
-		const bool canAdvanceStage = (mixedMode || activePhase == 2)
+		const bool canAdvanceStage = autoPhase
+			&& activePhase < Carnage::Training::kMaxPhase
 			&& stageMaxTimesteps > 0
 			&& (runMaxTimesteps == 0 || stageMaxTimesteps < runMaxTimesteps)
 			&& runtime.countedTimesteps >= stageMaxTimesteps

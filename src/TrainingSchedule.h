@@ -9,41 +9,268 @@ namespace Carnage::Training {
 		TwoVTwo
 	};
 
-	inline constexpr std::uint64_t kOneVOneTimesteps = 100'000'000'000ULL;
-	inline constexpr std::uint64_t kTwoVTwoTimesteps = 20'000'000'000ULL;
-	inline constexpr int kPhase1_5Id = 15;
-	inline constexpr std::uint64_t kPhase1Timesteps = 100'000'000ULL;
-	inline constexpr std::uint64_t kPhase1_5Timesteps = 10'000'000'000ULL;
-	inline constexpr std::uint64_t kCurrentRunTimesteps = 60'000'000'000ULL;
-	inline constexpr std::uint64_t kCheckpointTimesteps = 5'000'000ULL;
+	inline constexpr int kMinPhase = 0;
+	inline constexpr int kMaxPhase = 9;
+
+	inline constexpr std::uint64_t kPhase0EndTimesteps = 100'000'000ULL;
+	inline constexpr std::uint64_t kPhase1EndTimesteps = 2'000'000'000ULL;
+	inline constexpr std::uint64_t kPhase2EndTimesteps = 10'000'000'000ULL;
+	inline constexpr std::uint64_t kPhase3EndTimesteps = 40'000'000'000ULL;
+	inline constexpr std::uint64_t kPhase4EndTimesteps = 100'000'000'000ULL;
+	inline constexpr std::uint64_t kPhase5EndTimesteps = 200'000'000'000ULL;
+	inline constexpr std::uint64_t kPhase6EndTimesteps = 300'000'000'000ULL;
+	inline constexpr std::uint64_t kPhase7EndTimesteps = 320'000'000'000ULL;
+	inline constexpr std::uint64_t kPhase8EndTimesteps = 400'000'000'000ULL;
+	inline constexpr std::uint64_t kPhase9EndTimesteps = 500'000'000'000ULL;
+
+	inline constexpr std::uint64_t kOneVOneTimesteps = kPhase6EndTimesteps;
+	inline constexpr std::uint64_t kTwoVTwoTimesteps = kPhase9EndTimesteps - kPhase6EndTimesteps;
+	inline constexpr std::uint64_t kCurrentRunTimesteps = kPhase9EndTimesteps;
+	inline constexpr std::uint64_t kCheckpointTimesteps = 100'000'000ULL;
+	inline constexpr int kCheckpointsToKeep = 20;
+	inline constexpr int kMaxOldVersions = 32;
 	inline constexpr std::uint64_t kEvalTimesteps = 75'000'000ULL;
 	inline constexpr std::uint64_t kRewardMetricsIntervalTimesteps = 5'000'000ULL;
 
+	inline constexpr int kPPOEpochs = 1;
+	inline constexpr std::int64_t kPPOMiniBatchSize = 50'000;
+	inline constexpr float kPPOClipRange = 0.2f;
+	inline constexpr float kGAELambda = 0.95f;
+	inline constexpr float kConcedeScale = -0.8f;
+
+	struct PhaseHyperparameters {
+		std::uint64_t startTimesteps;
+		std::uint64_t endTimesteps;
+		std::int64_t timestepsPerIteration;
+		std::int64_t miniBatchSize;
+		int epochs;
+		float lr;
+		float gamma;
+		float entropyScale;
+		float oldVersionChance;
+		float teamSpirit;
+		double twoVTwoShare;
+		std::uint64_t tsPerVersion;
+	};
+
+	struct PhaseRewardWeights {
+		float inAir = 0.f;
+		float faceBall = 0.f;
+		float speedTowardBall = 0.f;
+		float anyTouch = 0.f;
+		float strongTouch = 0.f;       // ZS (1.0)
+		float ballToGoal = 0.f;        // ZS (1.0)
+		float airTouch = 0.f;          // ZS (1.0)
+		float aerialChase = 0.f;       // non-ZS
+		float airDribble = 0.f;        // ZS (1.0)
+		float flipReset = 0.f;         // non-ZS in P4, ZS from P5
+		float flipResetShot = 0.f;     // non-ZS in P4, ZS from P5
+		float flipResetOpponentScale = 0.f;
+		float kickoffSpeed = 0.f;      // ZS (1.0)
+		float boostPickup = 0.f;       // ZS (1.0)
+		float saveBoost = 0.f;         // non-ZS
+		float bump = 0.f;              // half ZS (0.5)
+		float demo = 0.f;              // half ZS (0.5)
+		float goalWeight = 0.f;        // GoalReward(concedeScale)
+		float concedeScale = kConcedeScale;
+	};
+
 	constexpr bool IsEnabledPhase(int phase) {
-		return phase >= 1 && phase <= 5;
+		return phase >= kMinPhase && phase <= kMaxPhase;
 	}
 
 	constexpr int ParsePhaseArg(std::string_view arg) {
-		if (arg == "1") return 1;
-		if (arg == "2") return 2;
-		if (arg == "3") return 3;
-		if (arg == "4") return 4;
-		if (arg == "5") return 5;
-		return 0;
+		if (arg.size() == 1 && arg[0] >= '0' && arg[0] <= '9')
+			return static_cast<int>(arg[0] - '0');
+		return -1;
 	}
 
 	constexpr const char* PhaseDisplayName(int phase) {
 		switch (phase) {
-		case 1: return "1";
-		case 2: return "2";
-		case 3: return "3";
-		case 4: return "4";
-		case 5: return "5";
+		case 0: return "0 (Touch)";
+		case 1: return "1 (Score)";
+		case 2: return "2 (Basics)";
+		case 3: return "3 (Aerials)";
+		case 4: return "4 (Mechanics)";
+		case 5: return "5 (Winning)";
+		case 6: return "6 (1v1 polish)";
+		case 7: return "7 (2v2 adapt)";
+		case 8: return "8 (Teamplay)";
+		case 9: return "9 (2v2 polish)";
 		default: return "unknown";
 		}
 	}
 
-	/// Clamps requestedTimesteps to (0, kCurrentRunTimesteps], defaulting to kCurrentRunTimesteps (60B).
+	constexpr PhaseHyperparameters GetPhaseHyperparameters(int phase) {
+		switch (phase) {
+		case 0: return { 0ULL, kPhase0EndTimesteps, 50'000, kPPOMiniBatchSize, kPPOEpochs, 2e-4f, 0.99f, 0.035f, 0.00f, 0.0f, 0.00, 100'000'000ULL };
+		case 1: return { kPhase0EndTimesteps, kPhase1EndTimesteps, 100'000, kPPOMiniBatchSize, kPPOEpochs, 1.5e-4f, 0.99f, 0.035f, 0.00f, 0.0f, 0.00, 100'000'000ULL };
+		case 2: return { kPhase1EndTimesteps, kPhase2EndTimesteps, 200'000, kPPOMiniBatchSize, kPPOEpochs, 1e-4f, 0.993f, 0.035f, 0.15f, 0.0f, 0.10, 250'000'000ULL };
+		case 3: return { kPhase2EndTimesteps, kPhase3EndTimesteps, 300'000, kPPOMiniBatchSize, kPPOEpochs, 8e-5f, 0.995f, 0.035f, 0.15f, 0.0f, 0.10, 500'000'000ULL };
+		case 4: return { kPhase3EndTimesteps, kPhase4EndTimesteps, 300'000, kPPOMiniBatchSize, kPPOEpochs, 6e-5f, 0.996f, 0.035f, 0.15f, 0.0f, 0.10, 1'000'000'000ULL };
+		case 5: return { kPhase4EndTimesteps, kPhase5EndTimesteps, 400'000, kPPOMiniBatchSize, kPPOEpochs, 4e-5f, 0.997f, 0.030f, 0.20f, 0.0f, 0.10, 2'000'000'000ULL };
+		case 6: return { kPhase5EndTimesteps, kPhase6EndTimesteps, 600'000, kPPOMiniBatchSize, kPPOEpochs, 2e-5f, 0.9975f, 0.025f, 0.20f, 0.0f, 0.10, 3'000'000'000ULL };
+		case 7: return { kPhase6EndTimesteps, kPhase7EndTimesteps, 400'000, kPPOMiniBatchSize, kPPOEpochs, 6e-5f, 0.996f, 0.032f, 0.10f, 0.3f, 0.80, 500'000'000ULL };
+		case 8: return { kPhase7EndTimesteps, kPhase8EndTimesteps, 400'000, kPPOMiniBatchSize, kPPOEpochs, 4e-5f, 0.997f, 0.030f, 0.20f, 0.6f, 0.80, 2'000'000'000ULL };
+		case 9: return { kPhase8EndTimesteps, kPhase9EndTimesteps, 600'000, kPPOMiniBatchSize, kPPOEpochs, 2e-5f, 0.9975f, 0.025f, 0.20f, 0.9f, 0.80, 3'000'000'000ULL };
+		default: return {};
+		}
+	}
+
+	constexpr PhaseRewardWeights GetPhaseRewardWeights(int phase) {
+		PhaseRewardWeights w = {};
+		w.concedeScale = kConcedeScale;
+		switch (phase) {
+		case 0: // Touch
+			w.inAir = 0.15f;
+			w.faceBall = 1.0f;
+			w.speedTowardBall = 5.0f;
+			w.anyTouch = 50.0f;
+			break;
+		case 1: // Score
+			w.inAir = 0.15f;
+			w.faceBall = 0.25f;
+			w.speedTowardBall = 4.0f;
+			w.strongTouch = 60.0f;
+			w.ballToGoal = 2.0f;
+			w.kickoffSpeed = 2.0f;
+			w.boostPickup = 10.0f;
+			w.saveBoost = 0.2f;
+			w.goalWeight = 100.0f;
+			break;
+		case 2: // Basics
+			w.inAir = 0.10f;
+			w.faceBall = 0.25f;
+			w.speedTowardBall = 2.0f;
+			w.strongTouch = 50.0f;
+			w.ballToGoal = 2.0f;
+			w.airTouch = 20.0f;
+			w.aerialChase = 1.5f;
+			w.kickoffSpeed = 3.0f;
+			w.boostPickup = 10.0f;
+			w.saveBoost = 0.3f;
+			w.bump = 10.0f;
+			w.demo = 30.0f;
+			w.goalWeight = 150.0f;
+			break;
+		case 3: // Aerials
+			w.inAir = 0.05f;
+			w.faceBall = 0.10f;
+			w.speedTowardBall = 1.5f;
+			w.strongTouch = 40.0f;
+			w.ballToGoal = 2.0f;
+			w.airTouch = 40.0f;
+			w.aerialChase = 1.0f;
+			w.airDribble = 10.0f;
+			w.kickoffSpeed = 3.0f;
+			w.boostPickup = 10.0f;
+			w.saveBoost = 0.4f;
+			w.bump = 10.0f;
+			w.demo = 30.0f;
+			w.goalWeight = 150.0f;
+			break;
+		case 4: // Mechanics
+			w.inAir = 0.02f;
+			w.faceBall = 0.05f;
+			w.speedTowardBall = 0.75f;
+			w.strongTouch = 35.0f;
+			w.ballToGoal = 2.0f;
+			w.airTouch = 30.0f;
+			w.aerialChase = 0.3f;
+			w.airDribble = 20.0f;
+			w.flipReset = 15.0f;
+			w.flipResetShot = 40.0f;
+			w.flipResetOpponentScale = 0.0f;
+			w.kickoffSpeed = 3.0f;
+			w.boostPickup = 10.0f;
+			w.saveBoost = 0.4f;
+			w.bump = 10.0f;
+			w.demo = 30.0f;
+			w.goalWeight = 150.0f;
+			break;
+		case 5: // Winning
+			w.speedTowardBall = 0.25f;
+			w.strongTouch = 30.0f;
+			w.ballToGoal = 1.5f;
+			w.airTouch = 20.0f;
+			w.airDribble = 10.0f;
+			w.flipReset = 8.0f;
+			w.flipResetShot = 30.0f;
+			w.flipResetOpponentScale = 1.0f;
+			w.kickoffSpeed = 2.0f;
+			w.boostPickup = 8.0f;
+			w.saveBoost = 0.4f;
+			w.bump = 10.0f;
+			w.demo = 30.0f;
+			w.goalWeight = 200.0f;
+			break;
+		case 6: // 1v1 polish
+			w.strongTouch = 20.0f;
+			w.ballToGoal = 1.0f;
+			w.airTouch = 10.0f;
+			w.airDribble = 5.0f;
+			w.flipReset = 4.0f;
+			w.flipResetShot = 20.0f;
+			w.flipResetOpponentScale = 1.0f;
+			w.kickoffSpeed = 2.0f;
+			w.boostPickup = 6.0f;
+			w.saveBoost = 0.4f;
+			w.bump = 8.0f;
+			w.demo = 25.0f;
+			w.goalWeight = 250.0f;
+			break;
+		case 7: // 2v2 adapt
+			w.strongTouch = 30.0f;
+			w.ballToGoal = 1.5f;
+			w.airTouch = 20.0f;
+			w.airDribble = 10.0f;
+			w.flipReset = 8.0f;
+			w.flipResetShot = 25.0f;
+			w.flipResetOpponentScale = 1.0f;
+			w.kickoffSpeed = 2.0f;
+			w.boostPickup = 10.0f;
+			w.saveBoost = 0.5f;
+			w.bump = 10.0f;
+			w.demo = 30.0f;
+			w.goalWeight = 150.0f;
+			break;
+		case 8: // Teamplay
+			w.strongTouch = 25.0f;
+			w.ballToGoal = 1.5f;
+			w.airTouch = 15.0f;
+			w.airDribble = 8.0f;
+			w.flipReset = 6.0f;
+			w.flipResetShot = 25.0f;
+			w.flipResetOpponentScale = 1.0f;
+			w.kickoffSpeed = 2.0f;
+			w.boostPickup = 8.0f;
+			w.saveBoost = 0.5f;
+			w.bump = 10.0f;
+			w.demo = 30.0f;
+			w.goalWeight = 200.0f;
+			break;
+		case 9: // 2v2 polish
+			w.strongTouch = 20.0f;
+			w.ballToGoal = 1.0f;
+			w.airTouch = 10.0f;
+			w.airDribble = 5.0f;
+			w.flipReset = 4.0f;
+			w.flipResetShot = 20.0f;
+			w.flipResetOpponentScale = 1.0f;
+			w.kickoffSpeed = 2.0f;
+			w.boostPickup = 6.0f;
+			w.saveBoost = 0.4f;
+			w.bump = 8.0f;
+			w.demo = 25.0f;
+			w.goalWeight = 250.0f;
+			break;
+		default:
+			break;
+		}
+		return w;
+	}
+
+	/// Clamps requestedTimesteps to (0, kCurrentRunTimesteps], defaulting to kCurrentRunTimesteps (500B).
 	constexpr std::uint64_t BoundedRunTimesteps(std::int64_t requestedTimesteps) {
 		if (requestedTimesteps <= 0
 			|| static_cast<std::uint64_t>(requestedTimesteps) > kCurrentRunTimesteps)
@@ -51,55 +278,40 @@ namespace Carnage::Training {
 		return static_cast<std::uint64_t>(requestedTimesteps);
 	}
 
-	/// Returns the active training phase for totalTimesteps when autoPhase is enabled (1 -> 1.5 at 100M -> 2 at 10B).
+	/// Maps totalTimesteps to the corresponding phase index in [0, 9].
+	constexpr int PhaseAtTimesteps(std::uint64_t totalTimesteps) {
+		if (totalTimesteps < kPhase0EndTimesteps) return 0;
+		if (totalTimesteps < kPhase1EndTimesteps) return 1;
+		if (totalTimesteps < kPhase2EndTimesteps) return 2;
+		if (totalTimesteps < kPhase3EndTimesteps) return 3;
+		if (totalTimesteps < kPhase4EndTimesteps) return 4;
+		if (totalTimesteps < kPhase5EndTimesteps) return 5;
+		if (totalTimesteps < kPhase6EndTimesteps) return 6;
+		if (totalTimesteps < kPhase7EndTimesteps) return 7;
+		if (totalTimesteps < kPhase8EndTimesteps) return 8;
+		return 9;
+	}
+
+	/// Returns the active training phase for totalTimesteps when autoPhase is enabled (only advances forward).
 	constexpr int EffectivePhaseAt(int requestedPhase, std::uint64_t totalTimesteps, bool autoPhase) {
 		if (!autoPhase)
 			return requestedPhase;
-		if (requestedPhase == 1) {
-			if (totalTimesteps < kPhase1Timesteps)
-				return 1;
-			if (totalTimesteps < kPhase1_5Timesteps)
-				return kPhase1_5Id;
-			return 2;
-		}
-		if (requestedPhase == kPhase1_5Id) {
-			return totalTimesteps < kPhase1_5Timesteps ? kPhase1_5Id : 2;
-		}
-		return requestedPhase;
+		const int scheduledPhase = PhaseAtTimesteps(totalTimesteps);
+		return scheduledPhase > requestedPhase ? scheduledPhase : requestedPhase;
 	}
 
-	/// Caps Phase 1 at 100M and Phase 1.5 at 10B when autoPhase will advance afterward.
+	/// Caps the active phase at its scheduled end boundary when autoPhase will advance afterward.
 	constexpr std::uint64_t PhaseRunLimitTimesteps(
 		int activePhase,
 		std::uint64_t runMaxTimesteps,
 		bool autoPhase
 	) {
-		if (!autoPhase)
+		if (!autoPhase || !IsEnabledPhase(activePhase))
 			return runMaxTimesteps;
-		if (activePhase == 1 && (runMaxTimesteps == 0 || runMaxTimesteps > kPhase1Timesteps))
-			return kPhase1Timesteps;
-		if (activePhase == kPhase1_5Id && (runMaxTimesteps == 0 || runMaxTimesteps > kPhase1_5Timesteps))
-			return kPhase1_5Timesteps;
+		const std::uint64_t phaseEnd = GetPhaseHyperparameters(activePhase).endTimesteps;
+		if (activePhase < kMaxPhase && (runMaxTimesteps == 0 || runMaxTimesteps > phaseEnd))
+			return phaseEnd;
 		return runMaxTimesteps;
-	}
-
-	struct EarlyPhaseRewardWeights {
-		float touchBall;
-		float speedTowardBall;
-		float faceBall;
-		float inAir;
-		float ballVelocityTowardGoal;
-		float goalWeight;
-		float concedeScale;
-		float airTouch = 0.f;
-	};
-
-	constexpr EarlyPhaseRewardWeights GetEarlyPhaseRewardWeights(int phase) {
-		if (phase == 1)
-			return { 50.f, 5.f, 1.f, 0.15f, 0.f, 0.f, -0.8f, 0.f };
-		if (phase == 2)
-			return { 3.f, 0.f, 0.f, 0.f, 0.f, 80.f, -0.8f, 5.0f };
-		return {};
 	}
 
 	constexpr bool IsNumericCheckpointName(std::string_view name) {
@@ -124,101 +336,11 @@ namespace Carnage::Training {
 			&& totalTimesteps / checkpointInterval > previousTimesteps / checkpointInterval;
 	}
 
-	inline constexpr std::uint64_t kPhase2TempRampStartTimesteps = 10'580'000'000ULL;
-	inline constexpr std::uint64_t kPhase2TempRampEndTimesteps = 11'080'000'000ULL;
-	inline constexpr float kPhase2TempStart = 1.05f;
-	inline constexpr float kPhase2TempEnd = 1.10f;
-
-	inline constexpr std::uint64_t kEntropyDecayStartTimesteps = 10'000'000'000ULL;
-	inline constexpr std::uint64_t kEntropyDecayEndTimesteps = 30'000'000'000ULL;
-	inline constexpr float kEntropyScaleStart = 0.050f;
-	inline constexpr float kEntropyScaleEnd = 0.020f;
-
-	/// Holds high exploration (0.050) through Phase 1.5, then linearly decays to 0.020 across [10B, 30B].
-	constexpr float ScheduledEntropyScale(std::uint64_t totalTimesteps) {
-		if (totalTimesteps <= kEntropyDecayStartTimesteps)
-			return kEntropyScaleStart;
-		if (totalTimesteps >= kEntropyDecayEndTimesteps)
-			return kEntropyScaleEnd;
-		const double progress = static_cast<double>(totalTimesteps - kEntropyDecayStartTimesteps)
-			/ static_cast<double>(kEntropyDecayEndTimesteps - kEntropyDecayStartTimesteps);
-		return static_cast<float>(kEntropyScaleStart + (kEntropyScaleEnd - kEntropyScaleStart) * progress);
-	}
-
-	inline constexpr std::uint64_t kPhase2CriticDropTimesteps = 8'000'000'000ULL;
-	inline constexpr float kPhase2PolicyLR = 0.8e-4f;
-	inline constexpr float kPhase2EarlyCriticLR = 2.0e-4f;
-
-	inline constexpr std::uint64_t kDashBoostStartTimesteps = 30'940'000'000ULL;
-	inline constexpr std::uint64_t kDashBoostLengthTimesteps = 10'000'000'000ULL;
-	inline constexpr std::uint64_t kDashBoostEndTimesteps =
-		kDashBoostStartTimesteps + kDashBoostLengthTimesteps;
-	inline constexpr float kWaveDashWeightBoost = 20.0f;
-	inline constexpr float kWaveDashWeightNormal = 6.0f;
-	inline constexpr float kWallWaveDashWeightBoost = 10.0f;
-	inline constexpr float kWallWaveDashWeightNormal = 3.0f;
-
-	/// Boosts wave dash to 20.0 for [30.94B, 40.94B], then holds at 6.0.
-	constexpr float ScheduledWaveDashWeight(std::uint64_t totalTimesteps) {
-		return (totalTimesteps >= kDashBoostStartTimesteps && totalTimesteps < kDashBoostEndTimesteps)
-			? kWaveDashWeightBoost
-			: kWaveDashWeightNormal;
-	}
-
-	/// Boosts wall wavedash to 10.0 for [30.94B, 40.94B], then holds at 3.0.
-	constexpr float ScheduledWallWaveDashWeight(std::uint64_t totalTimesteps) {
-		return (totalTimesteps >= kDashBoostStartTimesteps && totalTimesteps < kDashBoostEndTimesteps)
-			? kWallWaveDashWeightBoost
-			: kWallWaveDashWeightNormal;
-	}
-
-	inline constexpr std::uint64_t kTeamSpiritRampStartTimesteps = 20'080'000'000ULL;
-	inline constexpr std::uint64_t kTeamSpiritRampLengthTimesteps = 7'500'000'000ULL;
-	inline constexpr std::uint64_t kTeamSpiritRampEndTimesteps =
-		kTeamSpiritRampStartTimesteps + kTeamSpiritRampLengthTimesteps;
-	inline constexpr float kTeamSpiritStart = 0.2f;
-	inline constexpr float kTeamSpiritEnd = 0.6f;
-
-	/// Linearly ramps team spirit from 0.2 to 0.6 over [20.08B, 27.58B] total timesteps, holding outside.
 	constexpr float ScheduledTeamSpirit(std::uint64_t totalTimesteps) {
-		if (totalTimesteps <= kTeamSpiritRampStartTimesteps)
-			return kTeamSpiritStart;
-		if (totalTimesteps >= kTeamSpiritRampEndTimesteps)
-			return kTeamSpiritEnd;
-		const double progress = static_cast<double>(totalTimesteps - kTeamSpiritRampStartTimesteps)
-			/ static_cast<double>(kTeamSpiritRampLengthTimesteps);
-		return static_cast<float>(
-			static_cast<double>(kTeamSpiritStart)
-			+ (static_cast<double>(kTeamSpiritEnd) - static_cast<double>(kTeamSpiritStart)) * progress
-		);
+		return GetPhaseHyperparameters(PhaseAtTimesteps(totalTimesteps)).teamSpirit;
 	}
 
-	inline constexpr std::uint64_t kMixedSplitChangeTimesteps = 27'580'000'000ULL;
-	inline constexpr double kMixed1v1FractionEarly = 0.4;
-	inline constexpr double kMixed1v1FractionLate = 0.5;
-
-	/// Returns the mixed-mode 1v1 arena fraction (40% before 27.58B, 50% at/after 27.58B).
 	constexpr double MixedMode1v1Fraction(std::uint64_t totalTimesteps) {
-		return totalTimesteps >= kMixedSplitChangeTimesteps
-			? kMixed1v1FractionLate
-			: kMixed1v1FractionEarly;
-	}
-
-	/// Computes the Phase 2 policy temperature linearly ramped over [kPhase2TempRampStartTimesteps, kPhase2TempRampEndTimesteps].
-	constexpr float Phase2PolicyTemperature(std::uint64_t totalTimesteps) {
-		if (totalTimesteps <= kPhase2TempRampStartTimesteps)
-			return kPhase2TempStart;
-		if (totalTimesteps >= kPhase2TempRampEndTimesteps)
-			return kPhase2TempEnd;
-		const double progress = static_cast<double>(totalTimesteps - kPhase2TempRampStartTimesteps)
-			/ static_cast<double>(kPhase2TempRampEndTimesteps - kPhase2TempRampStartTimesteps);
-		return static_cast<float>(kPhase2TempStart + (kPhase2TempEnd - kPhase2TempStart) * progress);
-	}
-
-	/// Steps Phase 2 critic LR instantaneously from 2.0e-4 to policyLR (1.5e-4) at 8B timesteps.
-	constexpr float Phase2CriticLR(std::uint64_t totalTimesteps) {
-		return totalTimesteps >= kPhase2CriticDropTimesteps
-			? kPhase2PolicyLR
-			: kPhase2EarlyCriticLR;
+		return 1.0 - GetPhaseHyperparameters(PhaseAtTimesteps(totalTimesteps)).twoVTwoShare;
 	}
 }

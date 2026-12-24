@@ -1272,17 +1272,109 @@ namespace RLGC {
 	};
 
 	/**
+	 * Rewards speed toward the ball strictly while the ball sits stationary at kickoff center.
+	 * In multi-car teams, only the closest non-demoed teammate to the ball qualifies.
+	 */
+	class KickoffSpeedReward : public Reward {
+	public:
+		float GetReward(const Player& player, const GameState& state, bool) override {
+			if (player.isDemoed)
+				return 0.f;
+			if (std::fabs(state.ball.pos.x) > 10.f
+				|| std::fabs(state.ball.pos.y) > 10.f
+				|| state.ball.vel.LengthSq() > 1.f) {
+				return 0.f;
+			}
+
+			const Vec toBall = state.ball.pos - player.pos;
+			const float myDistSq = toBall.LengthSq();
+			if (myDistSq <= 1e-4f)
+				return 0.f;
+
+			for (const auto& other : state.players) {
+				if (other.carId == player.carId || other.team != player.team || other.isDemoed)
+					continue;
+				if ((state.ball.pos - other.pos).LengthSq() + 1e-2f < myDistSq)
+					return 0.f;
+			}
+
+			return RS_CLAMP(
+				(toBall / std::sqrt(myDistSq)).Dot(player.vel) / CommonValues::CAR_MAX_SPEED,
+				0.f,
+				1.f
+			);
+		}
+	};
+
+	/**
+	 * Air dribble reward: pays from the second touch of one airborne flight,
+	 * only if the ball heads toward the opponent's goal.
+	 */
+	class AirDribbleReward : public Reward {
+		struct FlightState {
+			int airTouches = 0;
+			std::uint64_t lastTick = 0;
+		};
+		detail::InlineCarMap<FlightState> flights;
+
+	public:
+		void Reset(const GameState&) override {
+			flights.clear();
+		}
+
+		float GetReward(const Player& player, const GameState& state, bool) override {
+			auto& entry = flights.get_or_create(player);
+			if (state.lastTickCount < entry.lastTick)
+				entry = {};
+			entry.lastTick = state.lastTickCount;
+
+			if (player.isDemoed || player.isOnGround) {
+				entry.airTouches = 0;
+				return 0.f;
+			}
+
+			if (!player.ballTouchedStep)
+				return 0.f;
+
+			entry.airTouches++;
+			if (entry.airTouches < 2)
+				return 0.f;
+
+			const Vec targetGoal = (player.team == Team::BLUE)
+				? CommonValues::ORANGE_GOAL_CENTER
+				: CommonValues::BLUE_GOAL_CENTER;
+			const Vec toOppGoal = targetGoal - state.ball.pos;
+			if (toOppGoal.LengthSq() <= 1e-4f)
+				return 0.f;
+
+			const float goalVel = toOppGoal.Normalized().Dot(state.ball.vel);
+			if (goalVel <= 0.f)
+				return 0.f;
+
+			return RS_CLAMP(goalVel / CommonValues::CAR_MAX_SPEED, 0.f, 1.f);
+		}
+	};
+
+	/**
 	 * Standalone flip-reset reward: fires from any airborne state (without needing air dribbling)
 	 * whenever the car gains a fresh flip reset from touching the ball strictly above half goal-post height
-	 * (GOAL_HEIGHT * 0.5). Uncapped for chained resets after spending a flip.
+	 * (GOAL_HEIGHT * 0.5) and away from walls and ceiling. Uncapped for chained resets after spending a flip.
 	 */
 	class FlipResetReward : public Reward {
 		static constexpr float kMinBallZ = CommonValues::GOAL_HEIGHT * 0.5f;
+		static constexpr float kWallClearance = 250.f;
+		static constexpr float kCeilingClearance = 250.f;
 
 	public:
 		float GetReward(const Player& player, const GameState& state, bool) override {
 			if (!detail::IsFreshAirborneBallReset(player, state, kMinBallZ))
 				return 0.f;
+
+			if (std::fabs(state.ball.pos.x) >= CommonValues::SIDE_WALL_X - kWallClearance
+				|| std::fabs(state.ball.pos.y) >= CommonValues::BACK_WALL_Y - kWallClearance
+				|| state.ball.pos.z >= CommonValues::CEILING_Z - kCeilingClearance) {
+				return 0.f;
+			}
 
 			const Vec toOppGoal = detail::EnemyGoalCenter(player.team) - state.ball.pos;
 			float goalAlign = 0.f;
