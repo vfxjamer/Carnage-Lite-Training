@@ -37,7 +37,7 @@ int main() {
 	CHECK(kCheckpointTimesteps == 100'000'000ULL);
 	CHECK(kCheckpointsToKeep == 20);
 	CHECK(kMaxOldVersions == 32);
-	CHECK(kPPOEpochs == 1);
+	CHECK(kPPOEpochs == 2);
 	CHECK(kPPOMiniBatchSize == 25'000);
 	CHECK(std::abs(kPPOClipRange - 0.2f) < 1e-6f);
 	CHECK(std::abs(kGAELambda - 0.95f) < 1e-6f);

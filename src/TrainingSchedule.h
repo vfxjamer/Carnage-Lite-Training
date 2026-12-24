@@ -28,7 +28,7 @@ namespace Carnage::Training {
 	inline constexpr std::uint64_t kEvalTimesteps = 25'000'000ULL;
 	inline constexpr std::uint64_t kRewardMetricsIntervalTimesteps = 5'000'000ULL;
 
-	inline constexpr int kPPOEpochs = 1;
+	inline constexpr int kPPOEpochs = 2;
 	inline constexpr std::int64_t kPPOMiniBatchSize = 25'000;
 	inline constexpr float kPPOClipRange = 0.2f;
 	inline constexpr float kGAELambda = 0.95f;
