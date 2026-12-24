@@ -45,16 +45,25 @@ int main() {
 	CHECK(BoundedRunTimesteps(500'000'000) == 500'000'000ULL);
 	CHECK(BoundedRunTimesteps(600'000'000'000ULL) == kCurrentRunTimesteps);
 
-	// Verify P0-P9 hyperparameters against the 500B training plan table.
+	// Verify P0-P6 hyperparameters (with elevated P0 entropy decaying across P1).
 	const auto p0 = GetPhaseHyperparameters(0);
-	CHECK(p0.lr == 2e-4f && p0.gamma == 0.99f && p0.entropyScale == 0.035f);
+	CHECK(p0.lr == 2e-4f && p0.gamma == 0.99f && p0.entropyScale == 0.065f);
 	CHECK(p0.timestepsPerIteration == 50'000 && p0.oldVersionChance == 0.f && p0.teamSpirit == 0.f && p0.twoVTwoShare == 0.0);
 	CHECK(p0.tsPerVersion == 100'000'000ULL);
 
 	const auto p1 = GetPhaseHyperparameters(1);
-	CHECK(p1.lr == 1.5e-4f && p1.gamma == 0.99f && p1.entropyScale == 0.035f);
+	CHECK(p1.lr == 1.5e-4f && p1.gamma == 0.99f && p1.entropyScale == 0.065f);
 	CHECK(p1.timestepsPerIteration == 100'000 && p1.oldVersionChance == 0.f && p1.teamSpirit == 0.f && p1.twoVTwoShare == 0.0);
 	CHECK(p1.tsPerVersion == 100'000'000ULL);
+
+	// Verify smooth P1 entropy decay from 0.065 -> 0.035.
+	CHECK(std::abs(ScheduledEntropyScale(0, 0) - 0.065f) < 1e-6f);
+	CHECK(std::abs(ScheduledEntropyScale(0, kPhase0EndTimesteps - 1) - 0.065f) < 1e-6f);
+	CHECK(std::abs(ScheduledEntropyScale(1, kPhase0EndTimesteps) - 0.065f) < 1e-6f);
+	const std::uint64_t p1Mid = kPhase0EndTimesteps + (kPhase1EndTimesteps - kPhase0EndTimesteps) / 2ULL;
+	CHECK(std::abs(ScheduledEntropyScale(1, p1Mid) - 0.050f) < 1e-5f);
+	CHECK(std::abs(ScheduledEntropyScale(1, kPhase1EndTimesteps) - 0.035f) < 1e-6f);
+	CHECK(std::abs(ScheduledEntropyScale(2, kPhase1EndTimesteps) - 0.035f) < 1e-6f);
 
 	const auto p2 = GetPhaseHyperparameters(2);
 	CHECK(p2.lr == 1e-4f && p2.gamma == 0.993f && p2.entropyScale == 0.035f);
@@ -81,15 +90,16 @@ int main() {
 	CHECK(p6.timestepsPerIteration == 600'000 && p6.oldVersionChance == 0.20f && p6.teamSpirit == 0.f && p6.twoVTwoShare == 0.0);
 	CHECK(p6.tsPerVersion == 3'000'000'000ULL);
 
-	// Verify 1v1 and 2v2 reward weights against the 500B training plan tables.
+	// Verify 1v1 reward weights (including Jump 0.75f and Flip 0.5f in P0-P1).
 	const auto r0 = GetPhaseRewardWeights(0);
-	CHECK(r0.inAir == 0.15f && r0.faceBall == 1.0f && r0.speedTowardBall == 5.0f && r0.anyTouch == 50.0f && r0.goalWeight == 0.f);
+	CHECK(r0.inAir == 0.15f && r0.jump == 0.75f && r0.flip == 0.5f && r0.faceBall == 1.0f && r0.speedTowardBall == 5.0f && r0.anyTouch == 50.0f && r0.goalWeight == 0.f);
 
 	const auto r1 = GetPhaseRewardWeights(1);
-	CHECK(r1.inAir == 0.15f && r1.faceBall == 0.25f && r1.speedTowardBall == 4.0f && r1.anyTouch == 0.f);
+	CHECK(r1.inAir == 0.15f && r1.jump == 0.75f && r1.flip == 0.5f && r1.faceBall == 0.25f && r1.speedTowardBall == 4.0f && r1.anyTouch == 0.f);
 	CHECK(r1.strongTouch == 60.0f && r1.ballToGoal == 2.0f && r1.kickoffSpeed == 2.0f && r1.boostPickup == 10.0f && r1.saveBoost == 0.2f && r1.goalWeight == 100.0f);
 
 	const auto r2 = GetPhaseRewardWeights(2);
+	CHECK(r2.jump == 0.f && r2.flip == 0.f);
 	CHECK(r2.inAir == 0.10f && r2.faceBall == 0.25f && r2.speedTowardBall == 2.0f);
 	CHECK(r2.strongTouch == 50.0f && r2.airTouch == 20.0f && r2.aerialChase == 1.5f);
 	CHECK(r2.bump == 10.0f && r2.demo == 30.0f && r2.goalWeight == 150.0f);

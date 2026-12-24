@@ -35,6 +35,10 @@ namespace Carnage::Training {
 	inline constexpr float kGAELambda = 0.95f;
 	inline constexpr float kConcedeScale = -0.8f;
 
+	inline constexpr float kPhase0EntropyScale = 0.065f; // Targets ~0.60 normalized entropy in P0 (up from ~0.40 at 0.035).
+	inline constexpr float kPhase1EntropyStart = 0.065f;
+	inline constexpr float kPhase1EntropyEnd = 0.035f;
+
 	struct PhaseHyperparameters {
 		std::uint64_t startTimesteps;
 		std::uint64_t endTimesteps;
@@ -52,6 +56,8 @@ namespace Carnage::Training {
 
 	struct PhaseRewardWeights {
 		float inAir = 0.f;
+		float jump = 0.f;
+		float flip = 0.f;
 		float faceBall = 0.f;
 		float speedTowardBall = 0.f;
 		float anyTouch = 0.f;
@@ -97,8 +103,8 @@ namespace Carnage::Training {
 
 	constexpr PhaseHyperparameters GetPhaseHyperparameters(int phase) {
 		switch (phase) {
-		case 0: return { 0ULL, kPhase0EndTimesteps, 50'000, kPPOMiniBatchSize, kPPOEpochs, 2e-4f, 0.99f, 0.035f, 0.00f, 0.0f, 0.0, 100'000'000ULL };
-		case 1: return { kPhase0EndTimesteps, kPhase1EndTimesteps, 100'000, kPPOMiniBatchSize, kPPOEpochs, 1.5e-4f, 0.99f, 0.035f, 0.00f, 0.0f, 0.0, 100'000'000ULL };
+		case 0: return { 0ULL, kPhase0EndTimesteps, 50'000, kPPOMiniBatchSize, kPPOEpochs, 2e-4f, 0.99f, kPhase0EntropyScale, 0.00f, 0.0f, 0.0, 100'000'000ULL };
+		case 1: return { kPhase0EndTimesteps, kPhase1EndTimesteps, 100'000, kPPOMiniBatchSize, kPPOEpochs, 1.5e-4f, 0.99f, kPhase1EntropyStart, 0.00f, 0.0f, 0.0, 100'000'000ULL };
 		case 2: return { kPhase1EndTimesteps, kPhase2EndTimesteps, 200'000, kPPOMiniBatchSize, kPPOEpochs, 1e-4f, 0.993f, 0.035f, 0.15f, 0.0f, 0.0, 250'000'000ULL };
 		case 3: return { kPhase2EndTimesteps, kPhase3EndTimesteps, 300'000, kPPOMiniBatchSize, kPPOEpochs, 8e-5f, 0.995f, 0.035f, 0.15f, 0.0f, 0.0, 500'000'000ULL };
 		case 4: return { kPhase3EndTimesteps, kPhase4EndTimesteps, 300'000, kPPOMiniBatchSize, kPPOEpochs, 6e-5f, 0.996f, 0.035f, 0.15f, 0.0f, 0.0, 1'000'000'000ULL };
@@ -114,12 +120,16 @@ namespace Carnage::Training {
 		switch (phase) {
 		case 0: // Touch
 			w.inAir = 0.15f;
+			w.jump = 0.75f;
+			w.flip = 0.5f;
 			w.faceBall = 1.0f;
 			w.speedTowardBall = 5.0f;
 			w.anyTouch = 50.0f;
 			break;
 		case 1: // Score
 			w.inAir = 0.15f;
+			w.jump = 0.75f;
+			w.flip = 0.5f;
 			w.faceBall = 0.25f;
 			w.speedTowardBall = 4.0f;
 			w.strongTouch = 60.0f;
@@ -281,6 +291,21 @@ namespace Carnage::Training {
 
 	constexpr float ScheduledTeamSpirit(std::uint64_t) {
 		return 0.0f;
+	}
+
+	/// Returns scheduled entropyScale for (activePhase, totalTimesteps).
+	/// Holds P0 at 0.065 (~0.60 entropy) and linearly decays across P1 down to 0.035.
+	constexpr float ScheduledEntropyScale(int activePhase, std::uint64_t totalTimesteps) {
+		if (activePhase == 1) {
+			if (totalTimesteps <= kPhase0EndTimesteps)
+				return kPhase1EntropyStart;
+			if (totalTimesteps >= kPhase1EndTimesteps)
+				return kPhase1EntropyEnd;
+			const double span = static_cast<double>(kPhase1EndTimesteps - kPhase0EndTimesteps);
+			const double progress = static_cast<double>(totalTimesteps - kPhase0EndTimesteps) / span;
+			return static_cast<float>(kPhase1EntropyStart + progress * (kPhase1EntropyEnd - kPhase1EntropyStart));
+		}
+		return GetPhaseHyperparameters(activePhase).entropyScale;
 	}
 
 	constexpr double MixedMode1v1Fraction(std::uint64_t) {

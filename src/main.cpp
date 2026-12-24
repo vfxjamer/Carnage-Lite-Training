@@ -120,6 +120,8 @@ namespace {
 		};
 
 		add("InAir", new AirReward(), w.inAir);
+		add("Jump", new JumpReward(), w.jump);
+		add("Flip", new FlipReward(), w.flip);
 		add("FaceBall", new FaceBallReward(), w.faceBall);
 		add("SpeedTowardBall", new SpeedTowardBallReward(), w.speedTowardBall);
 		add("AnyTouch", new TouchBallReward(), w.anyTouch);
@@ -789,7 +791,9 @@ int main(int argc, char* argv[]) {
 		config.ppo.miniBatchSize = phaseSettings.miniBatchSize;
 		config.ppo.epochs = phaseHyper.epochs;
 		runtime.hasEntropyScaleOverride = entropyScaleOverride.has_value();
-		config.ppo.entropyScale = entropyScaleOverride.value_or(phaseHyper.entropyScale);
+		config.ppo.entropyScale = entropyScaleOverride.value_or(
+			Carnage::Training::ScheduledEntropyScale(activePhase, runtime.countedTimesteps)
+		);
 		config.ppo.maskEntropy = true;
 		runtime.hasPolicyTempOverride = policyTempOverride.has_value();
 		config.ppo.policyTemperature = policyTempOverride.value_or(1.0f);
@@ -816,12 +820,16 @@ int main(int argc, char* argv[]) {
 		Learner learner(envCreateFunc, config);
 		InitArenaMetricCache(&learner);
 		learner.SetFusedStepHooks(RecordArenaStepHook, FusedStepCallback);
-		learner.SetBeforeIterCallback([activePhase](Learner*, uint64_t, Report& report) {
+		learner.SetBeforeIterCallback([activePhase](Learner* activeLearner, uint64_t totalTs, Report& report) {
 			const float targetTeamSpirit = runtime.hasTeamSpiritOverride
 				? runtime.teamSpiritOverride
 				: Carnage::Training::GetPhaseHyperparameters(activePhase).teamSpirit;
 			UpdateTeamSpirit(targetTeamSpirit);
 			report["Training/TeamSpirit"] = targetTeamSpirit;
+			if (!runtime.hasEntropyScaleOverride && activeLearner) {
+				const float targetEntropyScale = Carnage::Training::ScheduledEntropyScale(activePhase, totalTs);
+				activeLearner->SetEntropyScale(targetEntropyScale);
+			}
 		});
 		runtime.countedTimesteps = learner.totalTimesteps;
 		UpdateTeamSpirit(activeTeamSpirit);

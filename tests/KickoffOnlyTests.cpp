@@ -346,5 +346,46 @@ int main() {
 		CHECK(std::abs(fr.GetReward(curP, frState, false)) < 1e-6f);
 	}
 
+	// Verify JumpReward and FlipReward are strictly edge-triggered.
+	{
+		RLGC::JumpReward jumpRew;
+		RLGC::FlipReward flipRew;
+		RLGC::GameState gs;
+		RLGC::Player prevP{}, curP{};
+
+		// No prev -> 0
+		CHECK(jumpRew.GetReward(curP, gs, false) == 0.f);
+		CHECK(flipRew.GetReward(curP, gs, false) == 0.f);
+
+		// Jump transition -> 1 once, then 0 while sustained
+		curP = prevP;
+		curP.prev = &prevP;
+		curP.hasJumped = true;
+		curP.isJumping = true;
+		CHECK(jumpRew.GetReward(curP, gs, false) == 1.f);
+		CHECK(flipRew.GetReward(curP, gs, false) == 0.f);
+
+		prevP = curP;
+		curP.prev = &prevP;
+		CHECK(jumpRew.GetReward(curP, gs, false) == 0.f);
+
+		// Flip transition -> 1 once, then 0 while sustained
+		curP.hasFlipped = true;
+		curP.isFlipping = true;
+		CHECK(flipRew.GetReward(curP, gs, false) == 1.f);
+		CHECK(jumpRew.GetReward(curP, gs, false) == 0.f);
+
+		prevP = curP;
+		curP.prev = &prevP;
+		CHECK(flipRew.GetReward(curP, gs, false) == 0.f);
+
+		// Demoed guard -> 0
+		prevP.hasJumped = false;
+		prevP.hasFlipped = false;
+		curP.isDemoed = true;
+		CHECK(jumpRew.GetReward(curP, gs, false) == 0.f);
+		CHECK(flipRew.GetReward(curP, gs, false) == 0.f);
+	}
+
 	return 0;
 }

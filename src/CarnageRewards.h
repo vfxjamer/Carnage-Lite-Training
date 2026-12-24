@@ -1985,4 +1985,28 @@ namespace RLGC {
 			return (player.team == ctx->winner) ? 1.f : concedeScale;
 		}
 	};
+
+	/// Edge-triggered reward that fires once when a car initiates a jump (prevents air-time farming).
+	class JumpReward : public Reward {
+	public:
+		float GetReward(const Player& player, const GameState&, bool) override {
+			if (!player.prev || player.isDemoed || player.prev->isDemoed)
+				return 0.f;
+			const bool jumped = (player.hasJumped && !player.prev->hasJumped)
+				|| (player.isJumping && !player.prev->isJumping);
+			return jumped ? 1.f : 0.f;
+		}
+	};
+
+	/// Edge-triggered reward that fires once when a car initiates a flip/dodge (prevents spin farming).
+	class FlipReward : public Reward {
+	public:
+		float GetReward(const Player& player, const GameState&, bool) override {
+			if (!player.prev || player.isDemoed || player.prev->isDemoed)
+				return 0.f;
+			const bool flipped = (player.hasFlipped && !player.prev->hasFlipped)
+				|| (player.isFlipping && !player.prev->isFlipping);
+			return flipped ? 1.f : 0.f;
+		}
+	};
 }
