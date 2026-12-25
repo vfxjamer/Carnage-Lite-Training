@@ -1,29 +1,49 @@
 [blue_loadout]
-team_color_id = 39
-custom_color_id = 44
-car_id = 23
-decal_id = 0
-wheels_id = 1950
-boost_id = 2394
+team_color_id = 29
+custom_color_id = 0
+car_id = 6939
+decal_id = 4989
+wheels_id = 7357
+boost_id = 62
 antenna_id = 0
 hat_id = 0
-paint_finish_id = 1681
-custom_finish_id = 1681
-engine_audio_id = 0
-trails_id = 3220
-goal_explosion_id = 2349
+paint_finish_id = 0
+custom_finish_id = 0
+engine_audio_id = 6919
+trails_id = 2695
+goal_explosion_id = 4118
 
 [orange_loadout]
-team_color_id = 39
-custom_color_id = 44
-car_id = 23
-decal_id = 0
-wheels_id = 1950
-boost_id = 2394
+team_color_id = 69
+custom_color_id = 0
+car_id = 6939
+decal_id = 4989
+wheels_id = 7357
+boost_id = 62
 antenna_id = 0
 hat_id = 0
 paint_finish_id = 1681
 custom_finish_id = 1681
-engine_audio_id = 0
-trails_id = 3220
-goal_explosion_id = 2349
+engine_audio_id = 5635
+trails_id = 2695
+goal_explosion_id = 4118
+
+[blue_loadout.paint]
+car_paint_id = 0
+decal_paint_id = 1
+wheels_paint_id = 0
+boost_paint_id = 1
+antenna_paint_id = 0
+hat_paint_id = 0
+trails_paint_id = 0
+goal_explosion_paint_id = 12
+
+[orange_loadout.paint]
+car_paint_id = 0
+decal_paint_id = 1
+wheels_paint_id = 0
+boost_paint_id = 1
+antenna_paint_id = 0
+hat_paint_id = 0
+trails_paint_id = 0
+goal_explosion_paint_id = 12
