@@ -37,6 +37,7 @@ namespace Carnage::Eval {
 	inline constexpr int kNextoQueryDim = 32;
 	inline constexpr int kNextoKVDim = 24;
 	inline constexpr int kNextoNumActions = 90;
+	inline constexpr int kNextoKickoffTicks = 168; // Exact 42x4 speedflip sequence from NectoFamily/nexto/bot.py
 
 	namespace nexto_detail {
 		// Exact feature indices from NectoFamily/nexto/nexto_obs.py
@@ -218,6 +219,39 @@ namespace Carnage::Eval {
 		inline const std::array<RLGC::Action, kNextoNumActions>& GetNextoActionTable() {
 			static const auto kTable = BuildNextoActionTable();
 			return kTable;
+		}
+
+		// Exact verbatim port of NectoFamily/nexto/bot.py:21-29 (168 ticks = 1.40s at 120Hz).
+		inline std::array<RLGC::Action, kNextoKickoffTicks> BuildNextoKickoffTable() {
+			std::array<RLGC::Action, kNextoKickoffTicks> seq{};
+			size_t idx = 0;
+			auto pushRun = [&](int steps, float throttle, float steer, float pitch, float yaw, float roll, float jump, float boost) {
+				RLGC::Action a = {};
+				a.throttle = throttle;
+				a.steer = steer;
+				a.pitch = pitch;
+				a.yaw = yaw;
+				a.roll = roll;
+				a.jump = jump;
+				a.boost = boost;
+				a.handbrake = 0.f;
+				for (int k = 0; k < steps * 4; k++)
+					seq[idx++] = a;
+			};
+			pushRun(11, 1.f,  0.f,  0.f,  0.f, 0.f, 0.f, 1.f);
+			pushRun( 4, 1.f, -1.f,  0.f,  0.f, 0.f, 0.f, 1.f);
+			pushRun( 2, 1.f,  0.f,  0.f,  0.f, 0.f, 1.f, 1.f);
+			pushRun( 1, 1.f,  0.f,  0.f,  0.f, 0.f, 0.f, 1.f);
+			pushRun( 1, 1.f,  0.f, -0.7f, 0.8f, 0.f, 1.f, 1.f);
+			pushRun(13, 1.f,  0.f,  1.f,  0.f, 0.f, 0.f, 1.f);
+			pushRun(10, 1.f,  0.f,  0.5f, 0.f, 1.f, 0.f, 0.f);
+			RG_ASSERT(idx == kNextoKickoffTicks);
+			return seq;
+		}
+
+		inline const std::array<RLGC::Action, kNextoKickoffTicks>& GetNextoKickoffTable() {
+			static const auto kSeq = BuildNextoKickoffTable();
+			return kSeq;
 		}
 
 		inline void BuildNextoObs1v1(
@@ -502,6 +536,7 @@ namespace Carnage::Eval {
 			const int oActionDelay = std::clamp(rung.actionDelay, 1, oTickSkip);
 			const int totalTicks = std::max(cTickSkip, static_cast<int>(std::lround(cfg.matchSeconds * 120.f)));
 			const auto& nextoActions = nexto_detail::GetNextoActionTable();
+			const auto& nextoKickoff = nexto_detail::GetNextoKickoffTable();
 
 			struct EvalArena {
 				Arena* arena = nullptr;
@@ -511,6 +546,7 @@ namespace Carnage::Eval {
 				bool hasPrev = false;
 				int carnageIdx = 0;
 				int oppIdx = 1;
+				int nextoKickoffTick = 0;
 				RLGC::Action carnageQueued{};
 				RLGC::Action carnageActive{};
 				RLGC::Action oppQueued{};
@@ -520,7 +556,6 @@ namespace Carnage::Eval {
 				int oppGoals = 0;
 			};
 
-			RLGC::FuzzedKickoffState kickoff;
 			std::vector<EvalArena> arenas(numArenas);
 			for (int i = 0; i < numArenas; i++) {
 				auto& a = arenas[i];
@@ -529,7 +564,7 @@ namespace Carnage::Eval {
 				a.cars[1] = a.arena->AddCar(Team::ORANGE);
 				a.carnageIdx = (i & 1);
 				a.oppIdx = 1 - a.carnageIdx;
-				kickoff.ResetArena(a.arena);
+				a.arena->ResetToRandomKickoff();
 				a.gs.UpdateFromArena(a.arena, a.stepActions, nullptr);
 			}
 
@@ -608,6 +643,18 @@ namespace Carnage::Eval {
 						a.carnageActive = a.carnageQueued;
 					if (applyO)
 						a.oppActive = a.oppQueued;
+					if (rung.isNexto && a.nextoKickoffTick >= 0) {
+						const bool isKickoff = (std::abs(a.gs.ball.pos.x) < 1.0f)
+							&& (std::abs(a.gs.ball.pos.y) < 1.0f)
+							&& (a.gs.ball.vel.LengthSq() < 1.0f);
+						if (isKickoff && a.nextoKickoffTick < kNextoKickoffTicks) {
+							a.oppActive = nextoKickoff[static_cast<size_t>(a.nextoKickoffTick)];
+							a.oppQueued = a.oppActive;
+							a.nextoKickoffTick++;
+						} else {
+							a.nextoKickoffTick = -1;
+						}
+					}
 					a.stepActions[a.carnageIdx] = a.carnageActive;
 					a.stepActions[a.oppIdx] = a.oppActive;
 					a.cars[0]->controls = nexto_detail::ToCarControls(a.stepActions[0]);
@@ -623,8 +670,9 @@ namespace Carnage::Eval {
 							a.carnageGoals++;
 						else
 							a.oppGoals++;
-						kickoff.ResetArena(a.arena);
+						a.arena->ResetToRandomKickoff();
 						a.hasPrev = false;
+						a.nextoKickoffTick = 0;
 						a.carnageActive = {};
 						a.carnageQueued = {};
 						a.oppActive = {};
@@ -675,7 +723,7 @@ namespace Carnage::Eval {
 					r->name = "Nexto";
 					r->anchorElo = cfg.anchorElo;
 					r->tickSkip = 8;
-					r->actionDelay = 1; // Immediate per Nexto tick_skip=8
+					r->actionDelay = 7; // Matches NectoFamily/nexto/bot.py:202 (ticks >= tick_skip - 1)
 					r->isNexto = true;
 					// Must stay on CPU: traced emb_convertor hardcodes CONSTANTS.c2 to device("cpu").
 					r->nextoModel = torch::jit::load(nextoPath.string(), torch::kCPU);
