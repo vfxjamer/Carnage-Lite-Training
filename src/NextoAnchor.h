@@ -575,14 +575,15 @@ namespace Carnage::Eval {
 								mBase + static_cast<size_t>(i) * kNextoNumEntities1v1
 							);
 						}
+						// nexto-model.pt hardcodes CONSTANTS.c2 on CPU inside its traced graph.
 						std::vector<torch::jit::IValue> inputs;
 						inputs.emplace_back(c10::ivalue::Tuple::create({
-							cpuQ.to(device),
-							cpuKV.to(device),
-							cpuMask.to(device)
+							cpuQ,
+							cpuKV,
+							cpuMask
 						}));
 						auto outTuple = rung.nextoModel.forward(inputs).toTuple();
-						torch::Tensor idxT = outTuple->elements()[0].toTensor().argmax(-1).to(torch::kCPU);
+						torch::Tensor idxT = outTuple->elements()[0].toTensor().argmax(-1).contiguous();
 						const int64_t* idxPtr = idxT.const_data_ptr<int64_t>();
 						for (int i = 0; i < numArenas; i++) {
 							const int64_t chosen = std::clamp<int64_t>(idxPtr[i], 0, kNextoNumActions - 1);
@@ -676,7 +677,8 @@ namespace Carnage::Eval {
 					r->tickSkip = 8;
 					r->actionDelay = 1; // Immediate per Nexto tick_skip=8
 					r->isNexto = true;
-					r->nextoModel = torch::jit::load(nextoPath.string(), device);
+					// Must stay on CPU: traced emb_convertor hardcodes CONSTANTS.c2 to device("cpu").
+					r->nextoModel = torch::jit::load(nextoPath.string(), torch::kCPU);
 					r->nextoModel.eval();
 					rungs.push_back(std::move(r));
 					RG_LOG("[AnchorLadder] Loaded Rung 1: Nexto (Elo " << cfg.anchorElo << ") from " << nextoPath.string());
