@@ -620,7 +620,7 @@ int main(int argc, char* argv[]) {
 	}
 
 	if (!Carnage::Training::IsEnabledPhase(phase) || numGames <= 0 || rewardMetricsInterval <= 0) {
-		RG_LOG("--phase must be between 1 and 3; --games and --reward-metrics-interval must be positive");
+		RG_LOG("--phase must be between 1 and 4; --games and --reward-metrics-interval must be positive");
 		return EXIT_FAILURE;
 	}
 	if (deviceStr != "cpu" && deviceStr != "cuda" && deviceStr != "auto") {
@@ -758,10 +758,11 @@ int main(int argc, char* argv[]) {
 		} else if (activePhase == 3) {
 			RG_LOG("State setter: 50% RandomState / 25% AerialShot / 25% WallAirDribble");
 		} else if (activePhase == 4) {
-			if (Carnage::Training::Phase4SubStage(runtime.countedTimesteps) == 0)
+			if (Carnage::Training::Phase4SubStage(runtime.countedTimesteps) == 0) {
 				RG_LOG("State setter: 50% RandomState / 50% KickoffState (P4 Transition 11B->12B)");
-			else
+			} else {
 				RG_LOG("State setter: 100% KickoffState (P4 GCO+GoalSpeed)");
+			}
 		}
 
 		const uint64_t stageStartTimesteps = runtime.countedTimesteps;
