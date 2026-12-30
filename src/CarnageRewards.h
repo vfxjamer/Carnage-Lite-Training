@@ -833,10 +833,10 @@ namespace RLGC {
 	};
 	/**
 	 * Rewards the scoring team linearly interpolated by ball speed at goal time
-	 * between 1 km/h (0.0) and 216 km/h (1.0; yields 10.0 at weight 10.0).
+	 * between 0 km/h (0.0) and 216 km/h (1.0; yields 8.0 at weight 8.0).
 	 */
 	class GoalSpeedReward : public Reward {
-		static constexpr float kMinSpeedKph = 1.f;
+		static constexpr float kMinSpeedKph = 0.f;
 		static constexpr float kMaxSpeedKph = 216.f;
 
 	public:
@@ -2321,6 +2321,10 @@ namespace RLGC {
 
 		Reward* Child() const {
 			return child;
+		}
+
+		void SetWeight(float newWeight) {
+			weight = newWeight;
 		}
 
 		Carnage::Metrics::EpisodeRewardStats TakeEpisodeStats() {
