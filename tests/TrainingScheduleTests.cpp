@@ -160,6 +160,10 @@ int main() {
 
 	const auto p4 = GetPhaseHyperparameters(4);
 	CHECK(std::abs(p4.lr - 0.8e-4f) < 1e-8f);
+	CHECK(std::abs(ScheduledLR(4, kPhase3EndTimesteps) - 0.8e-4f) < 1e-8f);
+	CHECK(std::abs(ScheduledLR(4, kPhase4LRDropTimesteps - 1) - 0.8e-4f) < 1e-8f);
+	CHECK(std::abs(ScheduledLR(4, kPhase4LRDropTimesteps) - 0.5e-4f) < 1e-8f);
+	CHECK(std::abs(ScheduledLR(4, kPhase4LRDropTimesteps + 50'000'000'000ULL) - 0.5e-4f) < 1e-8f);
 	CHECK(ScheduledBatchSize(4, kPhase3EndTimesteps) == 400'000);
 	CHECK(ScheduledBatchSize(4, kPhase4TransitionEndTimesteps) == 400'000);
 	CHECK(ScheduledBatchSize(4, kPhase4BatchBumpTimesteps) == 800'000);

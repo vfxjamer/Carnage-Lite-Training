@@ -24,6 +24,7 @@ namespace Carnage::Training {
 	inline constexpr std::uint64_t kPhase3EndTimesteps = 11'000'000'000ULL;         // 11B
 	inline constexpr std::uint64_t kPhase4TransitionEndTimesteps = 12'000'000'000ULL;// 12B (1B transition)
 	inline constexpr std::uint64_t kPhase4BatchBumpTimesteps = 22'000'000'000ULL;   // 22B (10B into pure P4)
+	inline constexpr std::uint64_t kPhase4LRDropTimesteps = 50'000'000'000ULL;      // 50B (LR 0.8e-4 -> 0.5e-4)
 
 	inline constexpr std::uint64_t kOneVOneTimesteps = kPhase3EndTimesteps;
 	inline constexpr std::uint64_t kTwoVTwoTimesteps = 0ULL;
@@ -47,6 +48,7 @@ namespace Carnage::Training {
 	inline constexpr std::int64_t kPhase4BatchStart = 400'000;
 	inline constexpr std::int64_t kPhase4BatchLate = 800'000;
 	inline constexpr float kPhase4LR = 0.8e-4f;
+	inline constexpr float kPhase4LRLate = 0.5e-4f;
 	inline constexpr float kPhase4GammaStart = 0.993f;
 	inline constexpr float kPhase4GammaEnd = 0.999f;
 	inline constexpr float kPhase4GoalWeight = 40.0f;
@@ -218,6 +220,13 @@ namespace Carnage::Training {
 		if (activePhase == 4)
 			return Phase4SubStage(totalTimesteps) >= 2 ? kPhase4BatchLate : kPhase4BatchStart;
 		return GetPhaseHyperparameters(activePhase).timestepsPerIteration;
+	}
+
+	/// Effective policy/critic LR: P4 uses 0.8e-4 from 11B->50B and 0.5e-4 at 50B+.
+	constexpr float ScheduledLR(int activePhase, std::uint64_t totalTimesteps) {
+		if (activePhase == 4 && totalTimesteps >= kPhase4LRDropTimesteps)
+			return kPhase4LRLate;
+		return GetPhaseHyperparameters(activePhase).lr;
 	}
 
 	/// Effective GAE lambda (0.95 in P1-P3, 0.97 in P4).

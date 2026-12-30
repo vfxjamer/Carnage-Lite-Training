@@ -43,7 +43,7 @@ Current latest installed checkpoint: **`3,900,093,712`** (`v3445`, `Shadow-Necro
 | **P3 (`Plat-Diamond Mechs`)** | `1B -> 11B` | `100,000` | `1.0e-4` | `0.993` | `0.95` | Closed-loop (`0.60 -> 0.45`) | `0.15` | `500M` | `50%` Random / `25%` Aerial / `25%` Wall |
 | **P4 Transition (`Ramp`)** | `11B -> 12B` | `400,000` | `0.8e-4` | Linear `0.993 -> 0.999` | `0.97` | Closed-loop (`0.50`) | `0.15` | `500M` | `50%` Random / `50%` Kickoff |
 | **P4a (`GCO + GoalSpeed`)** | `12B -> 22B` | `400,000` | `0.8e-4` | `0.999` | `0.97` | Closed-loop (`0.45`) | `0.15` | `500M` | `100%` Kickoff |
-| **P4b (`GCO + GoalSpeed`)** | `22B+` (no cap) | `800,000` | `0.8e-4` | `0.999` | `0.97` | Closed-loop (`0.45`) | `0.15` | `500M` | `100%` Kickoff |
+| **P4b (`GCO + GoalSpeed`)** | `22B+` (no cap) | `800,000` | `0.8e-4` (`0.5e-4` at `50B+`) | `0.999` | `0.97` | Closed-loop (`0.45`) | `0.15` | `500M` | `100%` Kickoff |
 
 ## Closed-Loop Entropy Controller (`P2` & `P3`)
 

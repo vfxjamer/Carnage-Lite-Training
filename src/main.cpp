@@ -105,8 +105,9 @@ namespace {
 			throw std::invalid_argument("Phase must be between 1 and 4");
 		const auto h = Carnage::Training::GetPhaseHyperparameters(phase);
 		const int64_t batchSize = Carnage::Training::ScheduledBatchSize(phase, totalTimesteps);
+		const float lr = Carnage::Training::ScheduledLR(phase, totalTimesteps);
 		const float gamma = Carnage::Training::ScheduledGamma(phase, totalTimesteps);
-		return { batchSize, h.miniBatchSize, h.lr, h.lr, gamma };
+		return { batchSize, h.miniBatchSize, lr, lr, gamma };
 	}
 
 	std::vector<WeightedReward> MakeRewards(
@@ -903,6 +904,12 @@ int main(int argc, char* argv[]) {
 				activeLearner->config.ppo.gaeLambda = Carnage::Training::ScheduledGAELambda(activePhase);
 				report["Training/Gamma"] = targetGamma;
 				report["Training/GAELambda"] = activeLearner->config.ppo.gaeLambda;
+
+				if (!runtime.hasPolicyLROverride) {
+					const float targetLR = Carnage::Training::ScheduledLR(activePhase, totalTs);
+					activeLearner->SetLearningRates(targetLR, targetLR);
+					report["Training/LR"] = targetLR;
+				}
 
 				if (activePhase == 4) {
 					const float nonGoalMult = Carnage::Training::ScheduledPhase4NonGoalMultiplier(totalTs);
