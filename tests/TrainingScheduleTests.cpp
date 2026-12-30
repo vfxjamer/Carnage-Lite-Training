@@ -157,6 +157,10 @@ int main() {
 	CHECK(Phase4SubStage(kPhase4TransitionEndTimesteps) == 1);
 	CHECK(Phase4SubStage(kPhase4BatchBumpTimesteps - 1) == 1);
 	CHECK(Phase4SubStage(kPhase4BatchBumpTimesteps) == 2);
+	CHECK(Phase4SubStage(kPhase4LRDropTimesteps - 1) == 2);
+	CHECK(Phase4SubStage(kPhase4LRDropTimesteps) == 3);
+	CHECK(Phase4SubStage(kPhase4BatchBump65BTimesteps - 1) == 3);
+	CHECK(Phase4SubStage(kPhase4BatchBump65BTimesteps) == 4);
 
 	const auto p4 = GetPhaseHyperparameters(4);
 	CHECK(std::abs(p4.lr - 0.8e-4f) < 1e-8f);
@@ -167,7 +171,11 @@ int main() {
 	CHECK(ScheduledBatchSize(4, kPhase3EndTimesteps) == 400'000);
 	CHECK(ScheduledBatchSize(4, kPhase4TransitionEndTimesteps) == 400'000);
 	CHECK(ScheduledBatchSize(4, kPhase4BatchBumpTimesteps) == 800'000);
+	CHECK(ScheduledBatchSize(4, kPhase4LRDropTimesteps) == 1'500'000);
+	CHECK(ScheduledBatchSize(4, kPhase4BatchBump65BTimesteps) == 2'000'000);
 	CHECK(ScheduledBatchSize(4, kPhase4BatchBumpTimesteps) % kPPOMiniBatchSize == 0);
+	CHECK(ScheduledBatchSize(4, kPhase4LRDropTimesteps) % kPPOMiniBatchSize == 0);
+	CHECK(ScheduledBatchSize(4, kPhase4BatchBump65BTimesteps) % kPPOMiniBatchSize == 0);
 	CHECK(std::abs(ScheduledGAELambda(3) - 0.95f) < 1e-6f);
 	CHECK(std::abs(ScheduledGAELambda(4) - 0.97f) < 1e-6f);
 
@@ -195,7 +203,9 @@ int main() {
 	CHECK(PhaseRunLimitTimesteps(3, kCurrentRunTimesteps, true, kPhase2EndTimesteps) == kPhase3EndTimesteps);
 	CHECK(PhaseRunLimitTimesteps(4, kCurrentRunTimesteps, true, kPhase3EndTimesteps) == kPhase4TransitionEndTimesteps);
 	CHECK(PhaseRunLimitTimesteps(4, kCurrentRunTimesteps, true, kPhase4TransitionEndTimesteps) == kPhase4BatchBumpTimesteps);
-	CHECK(PhaseRunLimitTimesteps(4, kCurrentRunTimesteps, true, kPhase4BatchBumpTimesteps) == 0ULL);
+	CHECK(PhaseRunLimitTimesteps(4, kCurrentRunTimesteps, true, kPhase4BatchBumpTimesteps) == kPhase4LRDropTimesteps);
+	CHECK(PhaseRunLimitTimesteps(4, kCurrentRunTimesteps, true, kPhase4LRDropTimesteps) == kPhase4BatchBump65BTimesteps);
+	CHECK(PhaseRunLimitTimesteps(4, kCurrentRunTimesteps, true, kPhase4BatchBump65BTimesteps) == 0ULL);
 
 	CHECK(std::abs(ScheduledTargetEntropy(4, kPhase3EndTimesteps) - 0.50f) < 1e-6f);
 	CHECK(std::abs(ScheduledTargetEntropy(4, kPhase4TransitionEndTimesteps) - 0.45f) < 1e-6f);

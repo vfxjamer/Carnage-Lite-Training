@@ -18,13 +18,16 @@ namespace Carnage::Training {
 	// P1 (0->100M): Touch | P2 (100M->1B): Score & Defend | P3 (1B->11B): Plat-Diamond Mechs
 	// P4 Transition (11B->12B): 1B ramp stripping non-goal/speed rewards 1->0, gamma 0.993->0.999, 50/50 Random/Kickoff
 	// P4a (12B->22B): GCO + GoalSpeed (8.0), 400k batch, 100% Kickoff
-	// P4b (22B+): open-ended GCO + GoalSpeed (8.0), 800k batch, 100% Kickoff
+	// P4b (22B->50B): GCO + GoalSpeed (8.0), 800k batch, LR 0.8e-4
+	// P4c (50B->65B): GCO + GoalSpeed (8.0), 1.5M batch, LR 0.5e-4
+	// P4d (65B+): open-ended GCO + GoalSpeed (8.0), 2.0M batch, LR 0.5e-4
 	inline constexpr std::uint64_t kPhase1EndTimesteps = 100'000'000ULL;            // 100M
 	inline constexpr std::uint64_t kPhase2EndTimesteps = 1'000'000'000ULL;          // 1B
 	inline constexpr std::uint64_t kPhase3EndTimesteps = 11'000'000'000ULL;         // 11B
 	inline constexpr std::uint64_t kPhase4TransitionEndTimesteps = 12'000'000'000ULL;// 12B (1B transition)
 	inline constexpr std::uint64_t kPhase4BatchBumpTimesteps = 22'000'000'000ULL;   // 22B (10B into pure P4)
-	inline constexpr std::uint64_t kPhase4LRDropTimesteps = 50'000'000'000ULL;      // 50B (LR 0.8e-4 -> 0.5e-4)
+	inline constexpr std::uint64_t kPhase4LRDropTimesteps = 50'000'000'000ULL;      // 50B (LR 0.8e-4 -> 0.5e-4, batch -> 1.5M)
+	inline constexpr std::uint64_t kPhase4BatchBump65BTimesteps = 65'000'000'000ULL;// 65B (batch -> 2.0M)
 
 	inline constexpr std::uint64_t kOneVOneTimesteps = kPhase3EndTimesteps;
 	inline constexpr std::uint64_t kTwoVTwoTimesteps = 0ULL;
@@ -47,6 +50,8 @@ namespace Carnage::Training {
 	// Phase 4 hyperparameters.
 	inline constexpr std::int64_t kPhase4BatchStart = 400'000;
 	inline constexpr std::int64_t kPhase4BatchLate = 800'000;
+	inline constexpr std::int64_t kPhase4Batch50B = 1'500'000;
+	inline constexpr std::int64_t kPhase4Batch65B = 2'000'000;
 	inline constexpr float kPhase4LR = 0.8e-4f;
 	inline constexpr float kPhase4LRLate = 0.5e-4f;
 	inline constexpr float kPhase4GammaStart = 0.993f;
@@ -124,11 +129,15 @@ namespace Carnage::Training {
 		return -1;
 	}
 
-	/// Sub-stage inside Phase 4: 0 = Transition (11B->12B), 1 = P4a 400k (12B->22B), 2 = P4b 800k (22B+).
+	/// Sub-stage inside Phase 4:
+	/// 0 = Transition (11B->12B, 400k), 1 = P4a (12B->22B, 400k), 2 = P4b (22B->50B, 800k),
+	/// 3 = P4c (50B->65B, 1.5M), 4 = P4d (65B+, 2.0M).
 	constexpr int Phase4SubStage(std::uint64_t totalTimesteps) {
 		if (totalTimesteps < kPhase4TransitionEndTimesteps) return 0;
 		if (totalTimesteps < kPhase4BatchBumpTimesteps) return 1;
-		return 2;
+		if (totalTimesteps < kPhase4LRDropTimesteps) return 2;
+		if (totalTimesteps < kPhase4BatchBump65BTimesteps) return 3;
+		return 4;
 	}
 
 	constexpr const char* PhaseDisplayName(int phase, std::uint64_t totalTimesteps = 0) {
@@ -140,7 +149,9 @@ namespace Carnage::Training {
 			switch (Phase4SubStage(totalTimesteps)) {
 			case 0: return "4 Transition (Ramp -> GCO+GoalSpeed)";
 			case 1: return "4a (GCO+GoalSpeed, 400k, 100% Kickoff)";
-			default: return "4b (GCO+GoalSpeed, 800k, 100% Kickoff)";
+			case 2: return "4b (GCO+GoalSpeed, 800k, 100% Kickoff)";
+			case 3: return "4c (GCO+GoalSpeed, 1.5M, 100% Kickoff)";
+			default: return "4d (GCO+GoalSpeed, 2.0M, 100% Kickoff)";
 			}
 		default: return "unknown";
 		}
@@ -215,10 +226,17 @@ namespace Carnage::Training {
 		return std::clamp(static_cast<float>(1.0 - progress), 0.0f, 1.0f);
 	}
 
-	/// Effective batch size per phase/sub-stage (400k in Transition/P4a -> 800k at 22B+ in P4b).
+	/// Effective batch size per phase/sub-stage (400k -> 800k @ 22B -> 1.5M @ 50B -> 2.0M @ 65B+).
 	constexpr std::int64_t ScheduledBatchSize(int activePhase, std::uint64_t totalTimesteps) {
-		if (activePhase == 4)
-			return Phase4SubStage(totalTimesteps) >= 2 ? kPhase4BatchLate : kPhase4BatchStart;
+		if (activePhase == 4) {
+			switch (Phase4SubStage(totalTimesteps)) {
+			case 0:
+			case 1: return kPhase4BatchStart;
+			case 2: return kPhase4BatchLate;
+			case 3: return kPhase4Batch50B;
+			default: return kPhase4Batch65B;
+			}
+		}
 		return GetPhaseHyperparameters(activePhase).timestepsPerIteration;
 	}
 
@@ -287,7 +305,9 @@ namespace Carnage::Training {
 			const int sub = Phase4SubStage(currentTimesteps);
 			if (sub == 0) stageEnd = kPhase4TransitionEndTimesteps;
 			else if (sub == 1) stageEnd = kPhase4BatchBumpTimesteps;
-			else stageEnd = 0ULL; // Open-ended P4b.
+			else if (sub == 2) stageEnd = kPhase4LRDropTimesteps;
+			else if (sub == 3) stageEnd = kPhase4BatchBump65BTimesteps;
+			else stageEnd = 0ULL; // Open-ended P4d.
 		}
 		if (stageEnd > 0ULL && (runMaxTimesteps == 0ULL || runMaxTimesteps > stageEnd))
 			return stageEnd;
