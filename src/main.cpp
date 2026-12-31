@@ -39,7 +39,7 @@ using namespace RLGC;
 namespace {
 	// Optional W&B API key slot for private builds (leave empty on public remotes).
 	constexpr const char* kDefaultWandbApiKey = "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";
-	constexpr const char* kDefaultWandbRunID = "Shadow-Necromancer";
+	constexpr const char* kDefaultWandbRunID = "carnage-gco-v2";
 
 	void SetEnvVar(const char* name, const std::string& value) {
 #ifdef _WIN32
@@ -539,8 +539,8 @@ int main(int argc, char* argv[]) {
 	bool autoPhase = true;
 	bool disableWandb = false;
 	bool writeCsvMetrics = false;
-	std::string wandbProject = "Carnage-Lite-Training";
-	std::string wandbRunName = "Shadow-Necromancer";
+	std::string wandbProject = "Carnage-Phase4-Training";
+	std::string wandbRunName = "Carnage-GCO-v2";
 	std::string wandbRunID;
 	std::string wandbApiKey;
 	std::optional<bool> precisionAmpOverride;
@@ -817,7 +817,7 @@ int main(int argc, char* argv[]) {
 		config.addRewardsToMetrics = true;
 		config.sendMetrics = !disableWandb;
 		config.metricsProjectName = wandbProject;
-		config.metricsGroupName = "carnage-lite";
+		config.metricsGroupName = "carnage-phase4";
 		config.metricsRunName = wandbRunName;
 		config.metricsRunID = wandbRunID;
 		config.writeCsvMetrics = resolvedWriteCsv;
