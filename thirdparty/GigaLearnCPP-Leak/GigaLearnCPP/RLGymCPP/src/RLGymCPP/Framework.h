@@ -1,9 +1,8 @@
 #pragma once
 
-#include "../RocketSim/src/RocketSim.h"
-#include "../RocketSim/src/Sim/GameEventTracker/GameEventTracker.h"
+#include "RocketGPUCompat.h"
 
-// Use RocketSim namespace
+// Use RocketGPU-backed RocketSim compatibility namespace
 using namespace RocketSim;
 
 // Define our own log

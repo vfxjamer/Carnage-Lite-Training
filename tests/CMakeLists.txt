@@ -27,6 +27,19 @@ add_executable(CarnageScheduleTests TrainingScheduleTests.cpp)
 target_include_directories(CarnageScheduleTests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../src")
 add_test(NAME CarnageScheduleTests COMMAND CarnageScheduleTests)
 
+if(CUDAToolkit_FOUND)
+    set(ROCKETGPU_USE_CUDA ON CACHE BOOL "" FORCE)
+else()
+    set(ROCKETGPU_USE_CUDA OFF CACHE BOOL "" FORCE)
+endif()
+set(ROCKETGPU_BUILD_PYTHON OFF CACHE BOOL "" FORCE)
+set(ROCKETGPU_BUILD_BENCH OFF CACHE BOOL "" FORCE)
+set(ROCKETGPU_BUILD_RUST OFF CACHE BOOL "" FORCE)
+add_subdirectory(
+    "${CMAKE_CURRENT_LIST_DIR}/../thirdparty/RocketGPU"
+    "${CMAKE_CURRENT_BINARY_DIR}/RocketGPU"
+)
+
 add_subdirectory(
     "${CMAKE_CURRENT_LIST_DIR}/../thirdparty/GigaLearnCPP-Leak/GigaLearnCPP"
     "${CMAKE_CURRENT_BINARY_DIR}/GigaLearnCPP"
@@ -42,6 +55,9 @@ add_executable(CarnageReplayStateTests ReplayStateSetterTests.cpp)
 target_include_directories(CarnageReplayStateTests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../src")
 target_link_libraries(CarnageReplayStateTests PRIVATE RLGymCPP)
 add_test(NAME CarnageReplayStateTests COMMAND CarnageReplayStateTests)
+set_tests_properties(CarnageReplayStateTests PROPERTIES
+    ENVIRONMENT "ROCKETGPU_COLLISION_MESH_DIR=${CMAKE_CURRENT_LIST_DIR}/../collision_meshes"
+)
 
 add_executable(KickoffOnlyTests KickoffOnlyTests.cpp)
 target_include_directories(KickoffOnlyTests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../src")
