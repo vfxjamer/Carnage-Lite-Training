@@ -1146,6 +1146,46 @@ int main() {
 		prevP.boost = 0.f;
 		curP.boost = 33.f;
 		CHECK(std::abs(boostPickup.GetReward(curP, state, false)) < 1e-6f);
+
+		// Explicit P3 override: big pad weight = 5.0, small pad payout = 8.0 (ratio 1.6).
+		RLGC::CarnageBoostPickupReward p3Boost(5.0f, 8.0f);
+		prevP.isDemoed = false;
+		RLGC::GameState prevState, curState;
+		curState.prev = &prevState;
+
+		// Big pad 0 -> 100 pays 1.0 (5.0 at weight 5.0), NOT 1.6.
+		prevP.boost = 0.f;
+		curP.boost = 100.f;
+		curP.pos = RLGC::CommonValues::BOOST_LOCATIONS[3]; // big pad
+		prevState.boostPads[3] = true;
+		curState.boostPads[3] = false;
+		CHECK(std::abs(p3Boost.GetReward(curP, curState, false) - 1.0f) < 1e-5f);
+
+		// Small pad +12 pays 1.6 (8.0 at weight 5.0).
+		prevState.boostPads[3] = true;
+		curState.boostPads[3] = true;
+		prevState.boostPads[0] = true;
+		curState.boostPads[0] = false;
+		curP.pos = RLGC::CommonValues::BOOST_LOCATIONS[0]; // small pad
+		prevP.boost = 50.f;
+		curP.boost = 62.f;
+		CHECK(std::abs(p3Boost.GetReward(curP, curState, false) - 1.6f) < 1e-5f);
+
+		// Partial small pad top-off 96 -> 100 (+4) scales linearly (1.6 / 3).
+		prevP.boost = 96.f;
+		curP.boost = 100.f;
+		CHECK(std::abs(p3Boost.GetReward(curP, curState, false) - (1.6f / 3.f)) < 1e-5f);
+
+		// Small top-off (90 -> 100) on a deactivated BIG pad uses big-pad sqrt delta, not small-pad 1.6.
+		prevState.boostPads[0] = true;
+		curState.boostPads[0] = true;
+		prevState.boostPads[3] = true;
+		curState.boostPads[3] = false;
+		curP.pos = RLGC::CommonValues::BOOST_LOCATIONS[3];
+		prevP.boost = 90.f;
+		curP.boost = 100.f;
+		const float expectedBigTopOff = std::sqrt(1.0f) - std::sqrt(0.9f);
+		CHECK(std::abs(p3Boost.GetReward(curP, curState, false) - expectedBigTopOff) < 1e-5f);
 	}
 
 	{

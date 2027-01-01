@@ -78,17 +78,17 @@ int main() {
 	CHECK(r2.touchAccel == 6.0f && r2.strongTouch == 4.0f);
 	CHECK(r2.ballToGoal == 3.0f && r2.speedTowardBall == 1.0f && r2.ballToGoal > r2.speedTowardBall);
 	CHECK(r2.faceBall == 0.25f && r2.inAir == 0.15f);
-	CHECK(r2.boostPickup == 2.5f && r2.saveBoost == 0.f);
+	CHECK(r2.boostPickup == 2.5f && r2.smallPadPickup == 0.f && r2.saveBoost == 0.f);
 	CHECK(r2.airTouch == 5.0f && r2.goalWeight == 30.0f && r2.aerialGoalBonus == 0.f);
 
 	const auto r3 = GetPhaseRewardWeights(3);
-	CHECK(r3.anyTouch == 0.f && r3.touchCooldown == 0.f && r3.touchCooldownStrength == 12.0f);
-	CHECK(r3.touchAccel == 4.0f && r3.strongTouch == 0.f);
+	CHECK(r3.anyTouch == 0.f && r3.touchCooldown == 0.f && r3.touchCooldownStrength == 0.f);
+	CHECK(r3.touchAccel == 8.0f && r3.strongTouch == 0.f);
 	CHECK(r3.speedTowardBall == 0.f && r3.faceBall == 0.f && r3.ballToGoal == 0.f);
-	CHECK(r3.inAir == 0.05f && r3.boostPickup == 2.5f && std::abs(r3.saveBoost - 0.12f) < 1e-6f);
-	CHECK(r3.airTouch == 12.0f && std::abs(r3.aerialChase - 0.35f) < 1e-6f);
-	CHECK(r3.waveDash == 5.0f && r3.wallWaveDash == 5.0f && r3.speedFlip == 2.0f);
-	CHECK(r3.demoBump == 5.0f && r3.goalSpeed == 10.0f && r3.goalWeight == 40.0f);
+	CHECK(r3.inAir == 0.f && r3.boostPickup == 5.0f && r3.smallPadPickup == 8.0f && std::abs(r3.saveBoost - 0.12f) < 1e-6f);
+	CHECK(r3.airTouch == 8.0f && r3.aerialChase == 0.f);
+	CHECK(r3.waveDash == 2.5f && r3.wallWaveDash == 5.0f && r3.speedFlip == 2.0f);
+	CHECK(r3.demoBump == 8.0f && r3.goalSpeed == 10.0f && r3.goalWeight == 40.0f);
 	CHECK(std::abs(r3.aerialGoalBonus - 16.0f) < 1e-5f); // 40% of 40.0 max at ceiling
 
 	// Verify ScheduledTargetEntropy curve (P1 off, P2 0.60 -> 0.45, P3 0.60 -> 0.45).
@@ -176,7 +176,9 @@ int main() {
 	CHECK(ScheduledBatchSize(4, kPhase4BatchBumpTimesteps) % kPPOMiniBatchSize == 0);
 	CHECK(ScheduledBatchSize(4, kPhase4LRDropTimesteps) % kPPOMiniBatchSize == 0);
 	CHECK(ScheduledBatchSize(4, kPhase4BatchBump65BTimesteps) % kPPOMiniBatchSize == 0);
-	CHECK(std::abs(ScheduledGAELambda(3) - 0.95f) < 1e-6f);
+	CHECK(std::abs(ScheduledGAELambda(1) - 0.95f) < 1e-6f);
+	CHECK(std::abs(ScheduledGAELambda(2) - 0.95f) < 1e-6f);
+	CHECK(std::abs(ScheduledGAELambda(3) - 0.97f) < 1e-6f);
 	CHECK(std::abs(ScheduledGAELambda(4) - 0.97f) < 1e-6f);
 
 	const std::uint64_t p4Mid = kPhase3EndTimesteps + (kPhase4TransitionEndTimesteps - kPhase3EndTimesteps) / 2ULL;
@@ -192,7 +194,7 @@ int main() {
 	CHECK(r4.goalWeight == 40.0f);
 	CHECK(std::abs(r4.goalSpeed - 8.0f) < 1e-6f); // 20% of 40.0
 	CHECK(r4.aerialGoalBonus == 0.f);
-	CHECK(r4.touchCooldownStrength == 0.f && r4.waveDash == 0.f && r4.speedFlip == 0.f && r4.demoBump == 0.f);
+	CHECK(r4.touchCooldownStrength == 0.f && r4.waveDash == 0.f && r4.speedFlip == 0.f && r4.demoBump == 0.f && r4.smallPadPickup == 0.f);
 
 	CHECK(EffectivePhaseAt(1, kPhase1EndTimesteps, true) == 2);
 	CHECK(EffectivePhaseAt(3, kPhase1EndTimesteps, true) == 3);

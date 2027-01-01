@@ -103,7 +103,8 @@ namespace Carnage::Training {
 		float waveDash = 0.f;              // WaveDashReward
 		float wallWaveDash = 0.f;          // WallWaveDashReward
 		float speedFlip = 0.f;             // SpeedFlipReward
-		float boostPickup = 0.f;           // CarnageBoostPickupReward
+		float boostPickup = 0.f;           // CarnageBoostPickupReward (big pad weight)
+		float smallPadPickup = 0.f;        // Optional small-pad payout (0 = legacy 0.35 floor)
 		float saveBoost = 0.f;             // BoostAmountReward (P3)
 		float demoBump = 0.f;              // DemoBumpReward (single combined reward)
 		float goalSpeed = 0.f;             // GoalSpeedReward (0-216 km/h)
@@ -190,18 +191,16 @@ namespace Carnage::Training {
 			w.goalWeight = 30.0f;
 			break;
 		case 3: // Plat-Diamond Mechs
-			w.touchCooldownStrength = 12.0f;
-			w.touchAccel = 4.0f;
-			w.inAir = 0.05f;
-			w.boostPickup = 2.5f;
+			w.touchAccel = 8.0f;
+			w.boostPickup = 5.0f;
+			w.smallPadPickup = 8.0f;
 			w.saveBoost = 0.12f;
-			w.airTouch = 12.0f;
-			w.aerialChase = 0.35f;
-			w.waveDash = 5.0f;
+			w.airTouch = 8.0f;
+			w.waveDash = 2.5f;
 			w.wallWaveDash = 5.0f;
 			w.speedFlip = 2.0f;
 			w.goalSpeed = 10.0f;
-			w.demoBump = 5.0f;
+			w.demoBump = 8.0f;
 			w.goalWeight = 40.0f;
 			w.aerialGoalBonus = kAerialGoalBonusFraction * w.goalWeight; // 16.0f max at ceiling
 			break;
@@ -247,9 +246,9 @@ namespace Carnage::Training {
 		return GetPhaseHyperparameters(activePhase).lr;
 	}
 
-	/// Effective GAE lambda (0.95 in P1-P3, 0.97 in P4).
+	/// Effective GAE lambda (0.95 in P1-P2, 0.97 in P3-P4).
 	constexpr float ScheduledGAELambda(int activePhase) {
-		return activePhase == 4 ? kPhase4GAELambda : kGAELambda;
+		return activePhase >= 3 ? kPhase4GAELambda : kGAELambda;
 	}
 
 	/// Effective GAE gamma: P1=0.990, P2=0.990, P3=0.993, P4 ramps linearly 0.993->0.999 over 11B->12B then holds 0.999.

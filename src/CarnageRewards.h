@@ -797,17 +797,31 @@ namespace RLGC {
 	};
 
 	/**
-	 * Boost pickup reward with a small-pad floor: preserves PickupBoostReward's
-	 * sqrt(boost / 100) delta while lifting 12-boost small pads to at least
-	 * kMinSmallPadReward (0.35 of a 0 -> 100 big pad, scaled linearly for partial
-	 * top-offs under 12 boost) so bots actively route over small pads.
+	 * Boost pickup reward with configurable small-pad payout:
+	 * - Default (smallPadWeight <= 0): preserves PickupBoostReward's sqrt(boost / 100)
+	 *   delta while lifting 12-boost small pads to at least kMinSmallPadReward (0.35).
+	 * - Override (bigPadWeight > 0 && smallPadWeight > 0): pays sqrt(boost / 100) delta
+	 *   for big pads (weighted to bigPadWeight on 0 -> 100) and
+	 *   (smallPadWeight / bigPadWeight) * clamp(gain / 12, 0, 1) for small pads.
 	 */
 	class CarnageBoostPickupReward : public Reward {
 		static constexpr float kSmallPadAmount = 12.f;
 		static constexpr float kMinSmallPadReward = 0.35f;
+		static constexpr float kBigPadMinZ = 72.f;
+
+		float smallPadScale = kMinSmallPadReward;
+		bool useExplicitSmallPad = false;
 
 	public:
-		float GetReward(const Player& player, const GameState&, bool) override {
+		CarnageBoostPickupReward() = default;
+		CarnageBoostPickupReward(float bigPadWeight, float smallPadWeight) {
+			if (bigPadWeight > 0.f && smallPadWeight > 0.f) {
+				smallPadScale = smallPadWeight / bigPadWeight;
+				useExplicitSmallPad = true;
+			}
+		}
+
+		float GetReward(const Player& player, const GameState& state, bool) override {
 			if (!player.prev || player.isDemoed || player.prev->isDemoed)
 				return 0.f;
 
@@ -818,8 +832,29 @@ namespace RLGC {
 				return 0.f;
 
 			const float sqrtGain = std::sqrt(curBoost / 100.f) - std::sqrt(prevBoost / 100.f);
-			const float padFloor = kMinSmallPadReward * RS_CLAMP(gain / kSmallPadAmount, 0.f, 1.f);
-			return RS_MAX(sqrtGain, padFloor);
+			const float padScaled = smallPadScale * RS_CLAMP(gain / kSmallPadAmount, 0.f, 1.f);
+			if (!useExplicitSmallPad)
+				return RS_MAX(sqrtGain, padScaled);
+
+			bool isSmallPad = (gain <= kSmallPadAmount + 1e-3f);
+			if (isSmallPad && state.prev) {
+				float bestSmallDistSq = 1e30f;
+				float bestBigDistSq = 1e30f;
+				bool foundDeactivated = false;
+				for (int i = 0; i < CommonValues::BOOST_LOCATIONS_AMOUNT; i++) {
+					if (state.prev->boostPads[i] && !state.boostPads[i]) {
+						foundDeactivated = true;
+						const float dSq = player.pos.DistSq2D(CommonValues::BOOST_LOCATIONS[i]);
+						if (CommonValues::BOOST_LOCATIONS[i].z >= kBigPadMinZ)
+							bestBigDistSq = RS_MIN(bestBigDistSq, dSq);
+						else
+							bestSmallDistSq = RS_MIN(bestSmallDistSq, dSq);
+					}
+				}
+				if (foundDeactivated && bestBigDistSq < bestSmallDistSq)
+					isSmallPad = false;
+			}
+			return isSmallPad ? padScaled : sqrtGain;
 		}
 	};
 	/** Dense reward: sqrt of current boost, normalized to [0, 1]. */
@@ -871,10 +906,10 @@ namespace RLGC {
 			Vec preDashPos = {};
 		};
 
-		static constexpr int kPeakCombo = 5;
-		static constexpr int kMaxRewardedCombo = 6;
+		static constexpr int kPeakCombo = 10;
+		static constexpr int kMaxRewardedCombo = 11;
 		static constexpr float kMinMultiplier = 1.0f;
-		static constexpr float kMaxMultiplier = 4.0f;
+		static constexpr float kMaxMultiplier = 10.0f;
 		static constexpr float kPostCapMultiplier = 0.002f;
 		static constexpr float kStationaryScale = 0.05f;
 		static constexpr float kMinMeaningfulSpeedGain = 150.f;
@@ -894,6 +929,7 @@ namespace RLGC {
 		detail::InlineCarMap<ComboState> combos;
 
 		virtual bool AcceptsDash(const Player& player) const = 0;
+		virtual float DashScale(const Player&) const { return 1.0f; }
 
 		static bool IsStateSupersonic(const Player& player) {
 			return player.isSupersonic || player.vel.Length() >= CommonValues::SUPERSONIC_THRESHOLD;
@@ -999,7 +1035,7 @@ namespace RLGC {
 				combo.lastDashTick = state.lastTickCount;
 				combo.groundTimeSinceDash = 0.f;
 				const float speedScale = RS_CLAMP(speedGain / kPeakSpeedGain, kMinSpeedGainScale, 1.f);
-				const float reward = ComboMultiplier(combo.count) * speedScale;
+				const float reward = ComboMultiplier(combo.count) * speedScale * DashScale(player);
 				if (IsStateSupersonic(player))
 					ClearComboChain(combo);
 				return reward;
@@ -1018,7 +1054,7 @@ namespace RLGC {
 		}
 	};
 
-	/** "wave dash": flat-floor wavedash combo only (1x -> 4x, then 0.002x). */
+	/** "wave dash": flat-floor wavedash combo only (1x -> 10x, max rewarded combo 11, then 0.002x). */
 	class WaveDashReward : public ComboDashRewardBase {
 	protected:
 		bool AcceptsDash(const Player& player) const override {
@@ -1026,19 +1062,23 @@ namespace RLGC {
 		}
 	};
 
-	/** "wall wavedash": boostless curve & wall wavedash combo (1x -> 4x, then 0.002x). */
+	/** "wall wavedash": curve & wall wavedash combo (1x -> 10x, max rewarded combo 11, then 0.002x); 1/16x while boosting. */
 	class WallWaveDashReward : public ComboDashRewardBase {
 	protected:
+		static constexpr float kBoostedDashScale = 1.0f / 16.0f;
+
 		bool AcceptsDash(const Player& player) const override {
-			const bool onCurveOrWall = player.rotMat.up.z < kFlatFloorNormalZMin
+			return player.rotMat.up.z < kFlatFloorNormalZMin
 				&& player.rotMat.up.z >= kWallOrCurveNormalZMin
 				&& player.pos.z > kWallMinZ
 				&& player.pos.z < CommonValues::CEILING_Z - 150.f;
+		}
+
+		float DashScale(const Player& player) const override {
 			const bool usedBoost =
 				(player.boost > 0.f && (player.timeSpentBoosting > 0.f || player.lastControls.boost))
-				|| (player.prev->boost > 0.f && (player.prev->timeSpentBoosting > 0.f || player.prev->lastControls.boost));
-
-			return onCurveOrWall && !usedBoost;
+				|| (player.prev && player.prev->boost > 0.f && (player.prev->timeSpentBoosting > 0.f || player.prev->lastControls.boost));
+			return usedBoost ? kBoostedDashScale : 1.0f;
 		}
 	};
 

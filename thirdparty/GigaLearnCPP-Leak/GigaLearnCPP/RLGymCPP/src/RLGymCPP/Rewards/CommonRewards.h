@@ -157,14 +157,18 @@ namespace RLGC {
 	class TouchAccelReward : public Reward {
 	public:
 		constexpr static float MAX_REWARDED_BALL_SPEED = RLGC::Math::KPHToVel(110);
+		float maxRewardedBallSpeed;
+
+		explicit TouchAccelReward(float maxSpeedKPH = 110.f)
+			: maxRewardedBallSpeed(RLGC::Math::KPHToVel(maxSpeedKPH)) {}
 
 		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) override {
-			if (!state.prev)
+			if (!state.prev || maxRewardedBallSpeed <= 0.f)
 				return 0;
 
 			if (player.ballTouchedStep) {
-				float prevSpeedFrac = RS_MIN(1, state.prev->ball.vel.Length() / MAX_REWARDED_BALL_SPEED);
-				float curSpeedFrac = RS_MIN(1, state.ball.vel.Length() / MAX_REWARDED_BALL_SPEED);
+				float prevSpeedFrac = RS_MIN(1, state.prev->ball.vel.Length() / maxRewardedBallSpeed);
+				float curSpeedFrac = RS_MIN(1, state.ball.vel.Length() / maxRewardedBallSpeed);
 
 				if (curSpeedFrac > prevSpeedFrac) {
 					return (curSpeedFrac - prevSpeedFrac);

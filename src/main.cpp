@@ -143,26 +143,34 @@ namespace {
 			result.emplace_back(new EpisodeMetricReward(name, reward, effectiveWeight), effectiveWeight);
 		};
 
-		// Uniform zero-sum (opponentScale = 0.8) for every non-native reward.
+		const bool p3OrP4 = (phase >= 3);
+		auto addP3Solo = [&](const char* name, Reward* reward, float baseWeight, bool keptInP4 = false) {
+			if (p3OrP4)
+				addNative(name, reward, baseWeight, keptInP4);
+			else
+				addZeroSum(name, reward, baseWeight, keptInP4);
+		};
+
+		// P1-P2 keep ZeroSum(0.8); P3/P4 use Solo where configured below.
 		addZeroSum("InAir", new AirReward(), w.inAir);
 		addZeroSum("FaceBall", new FaceBallReward(), w.faceBall);
 		addZeroSum("SpeedTowardBall", new SpeedTowardBallReward(), w.speedTowardBall);
 		addZeroSum("AnyTouch", new TouchBallReward(), w.anyTouch);
 		addZeroSum("TouchCooldown", new TouchCooldownReward(64ULL, 0.01f, false), w.touchCooldown);
 		addZeroSum("TouchCooldownStrength", new TouchCooldownReward(64ULL, 0.01f, true, 130.f), w.touchCooldownStrength);
-		addZeroSum("TouchAccel", new TouchAccelReward(), w.touchAccel);
+		addP3Solo("TouchAccel", new TouchAccelReward(p3OrP4 ? 216.f : 110.f), w.touchAccel);
 		addZeroSum("StrongTouch", new StrongTouchReward(), w.strongTouch);
 		addZeroSum("BallToGoal", new VelocityBallToGoalReward(), w.ballToGoal);
 		addZeroSum("AirTouch", new AirTouchReward(), w.airTouch);
 		addZeroSum("AerialChase", new AirApproachReward(), w.aerialChase);
-		addZeroSum("WaveDash", new WaveDashReward(), w.waveDash);
-		addZeroSum("WallWaveDash", new WallWaveDashReward(), w.wallWaveDash);
-		addZeroSum("SpeedFlip", new SpeedFlipReward(), w.speedFlip);
-		addZeroSum("BoostPickup", new CarnageBoostPickupReward(), w.boostPickup);
+		addP3Solo("WaveDash", new WaveDashReward(), w.waveDash);
+		addP3Solo("WallWaveDash", new WallWaveDashReward(), w.wallWaveDash);
+		addP3Solo("SpeedFlip", new SpeedFlipReward(), w.speedFlip);
+		addP3Solo("BoostPickup", new CarnageBoostPickupReward(w.boostPickup, w.smallPadPickup), w.boostPickup);
 		addZeroSum("SaveBoost", new BoostAmountReward(), w.saveBoost);
 		addZeroSum("DemoBump", new DemoBumpReward(), w.demoBump);
 		const float goalSpeedWeight = isP4Transition ? Carnage::Training::kPhase4GoalSpeedWeight : w.goalSpeed;
-		addZeroSum("GoalSpeed", new GoalSpeedReward(), goalSpeedWeight, /*keptInP4=*/true);
+		addP3Solo("GoalSpeed", new GoalSpeedReward(), goalSpeedWeight, /*keptInP4=*/true);
 
 		// Native +scale / -0.8*scale rewards (not double-wrapped in ZeroSumReward).
 		// AerialGoalBonus is explicitly stripped to 0 during P4 Transition (11B->12B).
