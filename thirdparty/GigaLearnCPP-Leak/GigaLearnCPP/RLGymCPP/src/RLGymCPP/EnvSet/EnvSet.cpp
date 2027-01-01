@@ -72,7 +72,17 @@ RLGC::EnvSet::EnvSet(const EnvSetConfig& config) : config(config) {
 	actionParsers.resize(config.numArenas, nullptr);
 	stateSetters.resize(config.numArenas, nullptr);
 
+	bool useHostOnlyArenas = false;
+#ifdef RLGC_ROCKETGPU_SUPPORT
+	if (config.numArenas >= 64 && std::getenv("ROCKETGPU_COLLISION_MESH_DIR")) {
+		int devCount = 0;
+		if (cudaGetDeviceCount(&devCount) == cudaSuccess && devCount > 0)
+			useHostOnlyArenas = true;
+	}
+#endif
+
 	auto fnCreateArenas = [&](int idx) {
+		RocketSim::ScopedHostOnlyArenaCreation hostGuard(useHostOnlyArenas);
 		auto createResult = config.envCreateFn(idx);
 		auto arena = createResult.arena;
 

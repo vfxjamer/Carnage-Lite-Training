@@ -622,31 +622,99 @@ namespace RocketSim {
 	using CarBumpEventFn = std::function<void(Arena*, class Car*, class Car*, bool, void*)>;
 	using GoalScoreEventFn = std::function<void(Arena*, Team, void*)>;
 
+	inline bool& HostOnlyArenaFlag() {
+		thread_local bool hostOnly = false;
+		return hostOnly;
+	}
+
+	inline void SetHostOnlyArenaCreation(bool enabled) {
+		HostOnlyArenaFlag() = enabled;
+	}
+
+	inline bool IsHostOnlyArenaCreation() {
+		return HostOnlyArenaFlag();
+	}
+
+	struct ScopedHostOnlyArenaCreation {
+		bool prev;
+		explicit ScopedHostOnlyArenaCreation(bool enabled) : prev(HostOnlyArenaFlag()) {
+			HostOnlyArenaFlag() = enabled;
+		}
+		~ScopedHostOnlyArenaCreation() {
+			HostOnlyArenaFlag() = prev;
+		}
+	};
+
+	namespace detail {
+		inline constexpr Vec kSoccarBoostPads[34] = {
+			{0.f, -4240.0f, 70.0f}, {-1792.0f, -4184.0f, 70.0f}, {1792.0f, -4184.0f, 70.0f},
+			{-3072.0f, -4096.0f, 73.0f}, {3072.0f, -4096.0f, 73.0f}, {-940.0f, -3308.0f, 70.0f},
+			{940.0f, -3308.0f, 70.0f}, {0.0f, -2816.0f, 70.0f}, {-3584.0f, -2484.0f, 70.0f},
+			{3584.0f, -2484.0f, 70.0f}, {-1788.0f, -2300.0f, 70.0f}, {1788.0f, -2300.0f, 70.0f},
+			{-2048.0f, -1036.0f, 70.0f}, {0.0f, -1024.0f, 70.0f}, {2048.0f, -1036.0f, 70.0f},
+			{-3584.0f, 0.0f, 73.0f}, {-1024.0f, 0.0f, 70.0f}, {1024.0f, 0.0f, 70.0f},
+			{3584.0f, 0.0f, 73.0f}, {-2048.0f, 1036.0f, 70.0f}, {0.0f, 1024.0f, 70.0f},
+			{2048.0f, 1036.0f, 70.0f}, {-1788.0f, 2300.0f, 70.0f}, {1788.0f, 2300.0f, 70.0f},
+			{-3584.0f, 2484.0f, 70.0f}, {3584.0f, 2484.0f, 70.0f}, {0.0f, 2816.0f, 70.0f},
+			{-940.0f, 3310.0f, 70.0f}, {940.0f, 3308.0f, 70.0f}, {-3072.0f, 4096.0f, 73.0f},
+			{3072.0f, 4096.0f, 73.0f}, {-1792.0f, 4184.0f, 70.0f}, {1792.0f, 4184.0f, 70.0f},
+			{0.0f, 4240.0f, 70.0f}
+		};
+
+		struct KickoffSpot { float x, y, z, yaw; };
+		inline constexpr KickoffSpot kSoccarKickoffSpots[5] = {
+			{-2048.f, -2560.f, 17.f,  0.78539816f},
+			{ 2048.f, -2560.f, 17.f,  2.35619449f},
+			{ -256.f, -3840.f, 17.f,  1.57079633f},
+			{  256.f, -3840.f, 17.f,  1.57079633f},
+			{    0.f, -4608.f, 17.f,  1.57079633f}
+		};
+	}
+
 	class Car {
 	public:
 		uint32_t id = 0;
 		Team team = Team::BLUE;
 		CarControls controls{};
 
-		CarState GetState() const { return CarState::FromRG(inner_->GetState()); }
-		void SetState(const CarState& state) { inner_->SetState(state.ToRG()); }
-		void SetControls(const CarControls& c) { controls = c; inner_->SetControls(c.ToRG()); }
+		CarState GetState() const { return inner_ ? CarState::FromRG(inner_->GetState()) : hostState_; }
+		void SetState(const CarState& state) {
+			if (inner_) inner_->SetState(state.ToRG());
+			else hostState_ = state;
+		}
+		void SetControls(const CarControls& c) {
+			controls = c;
+			if (inner_) inner_->SetControls(c.ToRG());
+		}
 
 	private:
 		friend class Arena;
 		Car(rocketgpu::compat::Car* inner) : id(inner->id), team(static_cast<Team>(inner->team)), inner_(inner) {}
+		Car(uint32_t carId, Team carTeam) : id(carId), team(carTeam), inner_(nullptr) {
+			hostState_.boost = 33.333332f;
+			hostState_.isOnGround = true;
+			for (bool& w : hostState_.wheelsWithContact) w = true;
+		}
 		rocketgpu::compat::Car* inner_ = nullptr;
+		CarState hostState_{};
 	};
 
 	class Ball {
 	public:
-		BallState GetState() const { return BallState::FromRG(inner_->GetState()); }
-		void SetState(const BallState& state) { inner_->SetState(state.ToRG()); }
+		BallState GetState() const { return inner_ ? BallState::FromRG(inner_->GetState()) : hostState_; }
+		void SetState(const BallState& state) {
+			if (inner_) inner_->SetState(state.ToRG());
+			else hostState_ = state;
+		}
 
 	private:
 		friend class Arena;
 		explicit Ball(rocketgpu::compat::Ball* inner) : inner_(inner) {}
+		Ball() : inner_(nullptr) {
+			hostState_.pos = Vec(0.f, 0.f, 93.15f);
+		}
 		rocketgpu::compat::Ball* inner_ = nullptr;
+		BallState hostState_{};
 	};
 
 	class BoostPad {
@@ -654,6 +722,7 @@ namespace RocketSim {
 		BoostPadConfig config{};
 
 		BoostPadState GetState() const {
+			if (!inner_) return hostState_;
 			auto s = inner_->GetState();
 			BoostPadState out{};
 			out.isActive = s.is_active != 0;
@@ -664,6 +733,10 @@ namespace RocketSim {
 		}
 
 		void SetState(const BoostPadState& s) {
+			if (!inner_) {
+				hostState_ = s;
+				return;
+			}
 			rocketgpu::BoostPadState rg{};
 			rg.is_active = s.isActive ? 1 : 0;
 			rg.cooldown = s.cooldown;
@@ -678,7 +751,9 @@ namespace RocketSim {
 			config.pos = inner->config.pos;
 			config.isBig = inner->config.isBig;
 		}
+		explicit BoostPad(const BoostPadConfig& cfg) : config(cfg), inner_(nullptr) {}
 		rocketgpu::compat::BoostPad* inner_ = nullptr;
+		BoostPadState hostState_{};
 	};
 
 	class Arena {
@@ -691,6 +766,23 @@ namespace RocketSim {
 		std::vector<BoostPad*> _boostPads;
 
 		static Arena* Create(GameMode mode = GameMode::SOCCAR, const ArenaConfig& config = ArenaConfig{}, float tickRate = 120.f) {
+			if (IsHostOnlyArenaCreation()) {
+				auto* a = new Arena();
+				a->inner_ = nullptr;
+				a->hostOnly_ = true;
+				a->gameMode = mode;
+				a->arenaConfig_ = config;
+				a->ball = new Ball();
+				if (config.useCustomBoostPads) {
+					for (const auto& p : config.customBoostPads)
+						a->_boostPads.push_back(new BoostPad(p));
+				} else {
+					for (const auto& pos : detail::kSoccarBoostPads)
+						a->_boostPads.push_back(new BoostPad(BoostPadConfig{ pos, pos.z >= 72.f }));
+				}
+				return a;
+			}
+
 			rocketgpu::compat::ArenaConfig rgCfg{};
 			rgCfg.noBallRot = config.noBallRot;
 			rgCfg.useCustomBoostPads = config.useCustomBoostPads;
@@ -704,6 +796,7 @@ namespace RocketSim {
 			auto* inner = rocketgpu::compat::Arena::Create(static_cast<rocketgpu::compat::GameMode>(mode), rgCfg, tickRate);
 			auto* a = new Arena();
 			a->inner_ = inner;
+			a->hostOnly_ = false;
 			a->gameMode = mode;
 			a->arenaConfig_ = config;
 			a->ball = new Ball(inner->ball);
@@ -720,17 +813,26 @@ namespace RocketSim {
 		}
 
 		const ArenaConfig& GetArenaConfig() const { return arenaConfig_; }
+		bool IsHostOnly() const { return hostOnly_; }
 
 		Car* AddCar(Team team, const CarConfig& config = CAR_CONFIG_OCTANE) {
-			auto* rgCar = inner_->AddCar(static_cast<rocketgpu::Team>(team), config.rgConfig);
-			auto* car = new Car(rgCar);
+			Car* car = nullptr;
+			if (hostOnly_) {
+				car = new Car(nextHostCarId_++, team);
+			} else {
+				auto* rgCar = inner_->AddCar(static_cast<rocketgpu::Team>(team), config.rgConfig);
+				car = new Car(rgCar);
+				rgToWrapCar_[rgCar] = car;
+			}
 			_carsVec.push_back(car);
 			_cars.insert(car);
-			rgToWrapCar_[rgCar] = car;
 			return car;
 		}
 
 		void Step(int ticksToSimulate = 1) {
+			if (hostOnly_) {
+				throw std::runtime_error("RocketSim::Arena::Step called on a host-only template arena");
+			}
 			for (auto* car : _carsVec)
 				car->inner_->SetControls(car->controls.ToRG());
 			inner_->Step(ticksToSimulate);
@@ -738,15 +840,51 @@ namespace RocketSim {
 		}
 
 		void ResetToRandomKickoff(int seed = -1) {
+			if (hostOnly_) {
+				tickCount = 0;
+				BallState bs{};
+				bs.pos = Vec(0.f, 0.f, 93.15f);
+				bs.rotMat = RotMat::GetIdentity();
+				ball->SetState(bs);
+
+				for (auto* pad : _boostPads)
+					pad->SetState(BoostPadState{ true, 0.f, 0u, 0u });
+
+				std::array<int, 5> order = { 0, 1, 2, 3, 4 };
+				std::mt19937 rng = (seed >= 0) ? std::mt19937(static_cast<uint32_t>(seed)) : Math::ThreadRng();
+				std::shuffle(order.begin(), order.end(), rng);
+
+				int blueSlot = 0, orangeSlot = 0;
+				for (auto* car : _carsVec) {
+					const bool isOrange = (car->team == Team::ORANGE);
+					const int spotIdx = order[(isOrange ? orangeSlot++ : blueSlot++) % 5];
+					const auto& sp = detail::kSoccarKickoffSpots[spotIdx];
+					CarState cs{};
+					cs.pos = isOrange ? Vec(-sp.x, -sp.y, sp.z) : Vec(sp.x, sp.y, sp.z);
+					const float yaw = isOrange ? (sp.yaw + static_cast<float>(M_PI)) : sp.yaw;
+					cs.rotMat = Angle(yaw, 0.f, 0.f).ToRotMat();
+					cs.boost = 33.333332f;
+					cs.isOnGround = true;
+					for (bool& w : cs.wheelsWithContact) w = true;
+					car->SetState(cs);
+				}
+				return;
+			}
 			inner_->ResetToRandomKickoff(seed);
 			tickCount = inner_->GetTickCount();
 		}
 
-		bool IsBallScored() const { return inner_->IsBallScored(); }
+		bool IsBallScored() const {
+			if (hostOnly_)
+				return std::fabs(ball->GetState().pos.y) > (5120.f + 92.75f);
+			return inner_->IsBallScored();
+		}
 
 		void SetCarBumpCallback(CarBumpEventFn fn, void* userInfo = nullptr) {
 			bumpCallback_ = std::move(fn);
 			bumpUserInfo_ = userInfo;
+			if (hostOnly_)
+				return;
 			if (!bumpCallback_) {
 				inner_->SetCarBumpCallback(nullptr, nullptr);
 				return;
@@ -766,6 +904,8 @@ namespace RocketSim {
 	private:
 		Arena() = default;
 		rocketgpu::compat::Arena* inner_ = nullptr;
+		bool hostOnly_ = false;
+		uint32_t nextHostCarId_ = 1;
 		ArenaConfig arenaConfig_{};
 		CarBumpEventFn bumpCallback_{};
 		void* bumpUserInfo_ = nullptr;
