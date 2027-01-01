@@ -445,6 +445,7 @@ namespace RocketSim {
 		Vec vel{};
 		Vec angVel{};
 		uint64_t tickCountSinceUpdate = 0;
+		uint64_t updateCounter = 0;
 	};
 
 	struct BallHitInfo {
@@ -474,6 +475,7 @@ namespace RocketSim {
 			out.vel = s.vel;
 			out.angVel = s.angVel;
 			out.tickCountSinceUpdate = s.tickCountSinceUpdate;
+			out.updateCounter = s.tickCountSinceUpdate;
 			return out;
 		}
 	};
@@ -514,7 +516,6 @@ namespace RocketSim {
 		float demoRespawnTimer = 0.f;
 		BallHitInfo ballHitInfo{};
 		CarControls lastControls{};
-		uint64_t updateCounter = 0;
 
 		bool HasFlipOrJump() const {
 			return isOnGround || (!hasFlipped && !hasDoubleJumped && airTimeSinceJump < 1.25f);
@@ -633,7 +634,7 @@ namespace RocketSim {
 
 	private:
 		friend class Arena;
-		Car(rocketgpu::compat::Car* inner) : inner_(inner), id(inner->id), team(static_cast<Team>(inner->team)) {}
+		Car(rocketgpu::compat::Car* inner) : id(inner->id), team(static_cast<Team>(inner->team)), inner_(inner) {}
 		rocketgpu::compat::Car* inner_ = nullptr;
 	};
 

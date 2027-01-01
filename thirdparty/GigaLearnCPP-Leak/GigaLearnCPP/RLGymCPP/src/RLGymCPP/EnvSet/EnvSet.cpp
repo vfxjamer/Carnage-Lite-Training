@@ -11,7 +11,6 @@
 #include <rocketgpu/rocketgpu.h>
 #include <rocketgpu/rocketsim_compat.h>
 #include <rocketgpu/rlbotv5.h>
-#include <rocketgpu/detail/math.hpp>
 #endif
 
 template<bool RLGC::PlayerEventState::* DATA_VAR>
@@ -950,7 +949,7 @@ struct RLGC::RocketGPUEnvBackend {
 				bool supersonic = hc.is_supersonic != 0;
 				if (hc.reported_flags & rocketgpu::CarState::kReportedValid) {
 					rocketgpu::detail::CarVelAfterCaps(hc, gs.simCfg.mutator, rVel, rAngVel);
-					supersonic = rocketgpu::detail::LengthSq(rVel) >= ssThreshSq;
+					supersonic = FromRGVec(rVel).LengthSq() >= ssThreshSq;
 				}
 				pl.vel = FromRGVec(rVel);
 				pl.angVel = FromRGVec(rAngVel);
@@ -1309,7 +1308,7 @@ void RLGC::EnvSet::AdvanceRangeFused(
 			g_ThreadPool.StartBatchedJobsRange(
 				arenaStart,
 				arenaCount,
-				[=, &truncCount, &rg](int arenaIdx) {
+				[=, this, &truncCount, &rg](int arenaIdx) {
 					rgpuBackend->UnpackArenaFromHost(rg, *this, arenaIdx, ssThreshSq);
 					EvaluatePostStepArena(arenaIdx, playerOffset, &bufs, writePostObsOnTerminal);
 
@@ -1387,7 +1386,7 @@ void RLGC::EnvSet::AdvanceRangeFused(
 	g_ThreadPool.StartBatchedJobsRange(
 		arenaStart,
 		arenaCount,
-		[=, &truncCount](int arenaIdx) {
+		[=, this, &truncCount](int arenaIdx) {
 			StepArenaSecondHalf(arenaIdx, playerOffset, &bufs, nullptr, writePostObsOnTerminal);
 
 			const uint8_t envTerm = state.terminals[arenaIdx];

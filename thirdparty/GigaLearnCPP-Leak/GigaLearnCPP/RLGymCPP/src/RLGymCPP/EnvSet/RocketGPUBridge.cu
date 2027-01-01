@@ -1,5 +1,6 @@
 #ifdef RLGC_ROCKETGPU_SUPPORT
 
+#define ROCKETGPU_CUDA_SPLIT_TU 1
 #include "RocketGPUBridge.h"
 #include <rocketgpu/detail/step.hpp>
 #include <rocketgpu/detail/car_buffer.hpp>
